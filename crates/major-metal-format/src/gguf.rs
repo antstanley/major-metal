@@ -260,14 +260,26 @@ fn validate_block(dir: &Directory) -> Result<()> {
     assert!(dir.contains_key("output.weight"));
     Ok(())
 }
+/// Elementwise kernels load direct controls as f32. Only matrix projections
+/// pass through the GGML dequantizer and can accept a mixed-precision row.
+fn control(dir: &Directory, name: &str, dims: &[u64], projection: bool) -> Result<()> {
+    let t = shape(dir, name, dims)?;
+    if !projection && t.tag != 0 {
+        return Err(Error::Type);
+    }
+    assert_eq!(t.dims, dims);
+    assert!(projection || t.length == 4 * dims.iter().product::<u64>());
+    Ok(())
+}
 fn validate_controls(dir: &Directory) -> Result<()> {
     for name in ["output_res_query", "token_embd_norm", "output_norm"] {
-        shape(dir, &format!("{name}.weight"), &[2304])?;
+        control(dir, &format!("{name}.weight"), &[2304], false)?;
     }
     for i in 0..LAYERS {
         let check = |slot: &str, dims: &[u64]| -> Result<()> {
-            shape(dir, &format!("blk.{i}.{slot}.weight"), dims)?;
-            Ok(())
+            let matrix =
+                matches!(slot, "ffn_gate_inp" | "attn_sink_proj") || slot.contains("_ctrl_");
+            control(dir, &format!("blk.{i}.{slot}.weight"), dims, matrix)
         };
         check("ffn_res_query", &[2304])?;
         check("attn_sink_proj", &[2304, 24])?;
@@ -282,7 +294,7 @@ fn validate_controls(dir: &Directory) -> Result<()> {
         }
         check("ffn_gate_inp", &[2304, 128])?;
         check("ffn_norm", &[2304])?;
-        shape(dir, &format!("blk.{i}.exp_probs_b.bias"), &[128])?;
+        control(dir, &format!("blk.{i}.exp_probs_b.bias"), &[128], false)?;
         if i % 6 == 5 {
             check("attn_res_query", &[2304, 3])?;
             for axis in ["q", "k", "v"] {
@@ -324,6 +336,18 @@ mod tests {
         }
         data.resize(data.len().next_multiple_of(align as usize) + payload, 0);
         data
+    }
+    #[test]
+    fn controls_require_the_kernel_element_width() {
+        let t = Tensor {
+            tag: 1,
+            dims: vec![128],
+            offset: 32,
+            length: 256,
+        };
+        let d = Directory::from([("control".into(), t)]);
+        assert_eq!(control(&d, "control", &[128], false), Err(Error::Type));
+        assert!(control(&d, "control", &[128], true).is_ok());
     }
     #[test]
     fn directory_guards() {

@@ -32,7 +32,7 @@ kernel void k_trellis_embed(device float *dst [[buffer(0)]],
         float basis = j == 0 ? 1.0f : MM_DCT[(2 * g.x + 1) * j % 36];
         x += basis * float(lut[d[3] + scalar_index(state, d)]);
     }
-    v[t] = had32(x, t % MM_SIMD);
+    v[t] = butterfly(x, t % MM_SIMD, MM_SIMD);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     higher(v, 256, 256, t);
     uint i = g.x * 256 + t;

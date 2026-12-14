@@ -168,3 +168,89 @@ fn prefill_tiles() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires Apple Silicon and Metal"]
+fn ggml_block_quant_vectors() {
+    let g = Metal::new(Bytes(8 * MIB)).unwrap();
+    // Force both high scale fields and alternate nibbles in the two halves.
+    let mut q4 = [0x42; 144];
+    q4[..4].copy_from_slice(&[0, 0x38, 0, 0x34]);
+    q4[4..8].fill(0x41);
+    q4[8..12].fill(0x83);
+    q4[12..16].fill(0x32);
+    let mut q6 = [0x52; 210];
+    q6[128..192].fill(0xe4);
+    q6[192..208].fill(0xfe);
+    q6[208..].copy_from_slice(&[0, 0x38]);
+    let mut src = vec![0u8; 8 * 256 * 4];
+    for i in 0..8 {
+        let index = (256 + 32) * i * 4;
+        src[index..index + 4].copy_from_slice(&1f32.to_le_bytes());
+    }
+    let x = buf(&g, &src);
+    let ids = buf(&g, &[0; 32]);
+    for (name, tag, weight, expected) in [
+        (
+            "k_q4k_mm_dec",
+            12,
+            q4.as_slice(),
+            [0.25, 1.25, 0.25, 1.25, 9.25, 27.25, 9.25, 27.25],
+        ),
+        (
+            "k_q6k_head",
+            14,
+            q6.as_slice(),
+            [30., 14., -5., -21., 30., 14., -5., -21.],
+        ),
+    ] {
+        let args = Args {
+            width: 256,
+            height: 1,
+            experts: 1,
+            batch: 8,
+            tag,
+            length: weight.len() as u64,
+            ..Default::default()
+        };
+        let dst = launch(&g, name, args, &[x.clone(), buf(&g, weight), ids.clone()]);
+        let got: Vec<_> = words(&g, dst).into_iter().map(f32::from_bits).collect();
+        assert_eq!(got, expected);
+        assert!(Args { width: 255, ..args }.signature(name).is_err());
+    }
+}
+#[test]
+#[ignore = "requires Apple Silicon and Metal"]
+fn paley_rotation_preserves_basis_norm() {
+    let g = Metal::new(Bytes(8 * MIB)).unwrap();
+    for width in [320u32, 640, 1280, 2560] {
+        let args = Args {
+            width,
+            height: 32,
+            experts: 1,
+            parts: 1,
+            block: width,
+            batch: 1,
+            ..Default::default()
+        };
+        let mut src = vec![0; 4 * width as usize];
+        src[..4].copy_from_slice(&1f32.to_le_bytes());
+        let zero = buf(&g, &[0; 32]);
+        let dst = launch(
+            &g,
+            "k_trellis_rot_in",
+            args,
+            &[
+                buf(&g, &src),
+                buf(&g, &[0xff; 324]),
+                zero.clone(),
+                zero.clone(),
+                zero,
+            ],
+        );
+        let expected = 1. / (width as f32).sqrt();
+        for v in words(&g, dst) {
+            assert!((f32::from_bits(v) - expected).abs() < 1e-6);
+        }
+    }
+}

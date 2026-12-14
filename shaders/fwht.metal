@@ -17,8 +17,8 @@ static inline float factor(uint n, uint i, uint j) {
     return -1;
 }
 
-static inline float had32(float x, uint lane) {
-    for (uint step = 1; step < MM_SIMD; step *= 2) {
+static inline float butterfly(float x, uint lane, uint size) {
+    for (uint step = 1; step < size; step *= 2) {
         float other = simd_shuffle_xor(x, step);
         x = other + (lane & step ? -x : x);
     }
@@ -59,7 +59,8 @@ static inline void rotate(device float *dst, device const float *src,
             x *= sign_at(signs, sign_base + i);
             if (a.flags & 1) { x *= io[sign_base + i]; }
         }
-        v[i] = had32(x, tid % MM_SIMD);
+        // An order-20 block of 320 has two independent butterflies per SIMD group.
+        v[i] = butterfly(x, tid % MM_SIMD, min(radix, uint(MM_SIMD)));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     higher(v, n, radix, tid);
