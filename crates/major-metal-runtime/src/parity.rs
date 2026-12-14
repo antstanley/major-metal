@@ -68,3 +68,52 @@ impl ParityReport {
         Ok(())
     }
 }
+
+/// Read exact little-endian (input token, usable logits) rows in prefix order.
+/// The caller selects the oracle. The model always consumes the reference prefix.
+pub fn check_dump(
+    model: &crate::Weights,
+    cache: &mut crate::KvCache,
+    mut input: impl std::io::Read,
+    engine: ReferenceEngine,
+    max_kl: f64,
+) -> Result<ParityReport> {
+    use major_metal_core::{SystemIds, WeightFamily};
+    if !cache.is_empty()
+        || !(0.0..=0.01).contains(&max_kl)
+        || matches!(
+            (model.manifest.weight_family, engine),
+            (WeightFamily::Trellis, ReferenceEngine::LlamaCpp)
+                | (WeightFamily::BlockQuant, ReferenceEngine::LlamaCppMach)
+        )
+    {
+        return Err(Error::Reference);
+    }
+    let mut report = ParityReport::new(engine, &SystemIds);
+    let mut bytes = vec![0; VOCAB as usize * 4];
+    let mut commands = crate::Commands::new(model)?;
+    for _ in 0..=cache.config.max_context_tokens.0 {
+        let mut id = [0u8; 4];
+        if input.read(&mut id[..1]).map_err(|_| Error::Reference)? == 0 {
+            if report.tokens_checked.0 == 0 {
+                return Err(Error::Reference);
+            }
+            return Ok(report);
+        }
+        input
+            .read_exact(&mut id[1..])
+            .map_err(|_| Error::Reference)?;
+        input.read_exact(&mut bytes).map_err(|_| Error::Reference)?;
+        let reference: Vec<_> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::from_le_bytes(*v))
+            .collect();
+        let logits = commands.forward(cache, u32::from_le_bytes(id), true, 0.)?;
+        report.compare(&reference, &logits, max_kl)?;
+        assert_eq!(report.tokens_checked.0, cache.len());
+        assert_eq!(logits.len(), reference.len());
+    }
+    Err(Error::Context)
+}

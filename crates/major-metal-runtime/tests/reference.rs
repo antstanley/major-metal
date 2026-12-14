@@ -72,3 +72,52 @@ fn live_trellis_projections() {
         close(&c.read(b).unwrap(), n);
     }
 }
+#[test]
+#[ignore = "requires a Majorana-1S GGUF and CPU reference tensors for Hello"]
+fn live_forward() {
+    let w = load();
+    let mut c = Commands::new(&w).unwrap();
+    let mut kv = KvCache::new(
+        &w,
+        KvCacheConfig {
+            kv_mode: KvMode::Fp16,
+            max_context_tokens: Tokens(64),
+            kv_disk_spill: false,
+        },
+    )
+    .unwrap();
+    let y = c.forward(&mut kv, 32269, false, 0.).unwrap();
+    let mut report = ParityReport::new(ReferenceEngine::LlamaCppMach, &SystemIds);
+    let reference: Vec<_> = trace(10480)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|a| f32::from_le_bytes(*a))
+        .collect();
+    report.compare(&reference, &y, 0.01).unwrap();
+    eprintln!(
+        "CPU {}, Metal {}, {report:?}",
+        argmax(&reference).unwrap(),
+        argmax(&y).unwrap()
+    );
+    assert!(report.passed);
+}
+
+#[test]
+#[ignore = "requires MAJOR_METAL_DUMP containing teacher-forced CPU logits"]
+fn live_prefix() {
+    let w = load();
+    let mut cache = KvCache::new(
+        &w,
+        KvCacheConfig {
+            kv_mode: KvMode::Fp16,
+            max_context_tokens: Tokens(64),
+            kv_disk_spill: false,
+        },
+    )
+    .unwrap();
+    let dump = std::fs::File::open(std::env::var_os("MAJOR_METAL_DUMP").unwrap()).unwrap();
+    let report = check_dump(&w, &mut cache, dump, ReferenceEngine::LlamaCppMach, 0.01).unwrap();
+    eprintln!("{report:?}");
+    assert!(report.passed);
+}

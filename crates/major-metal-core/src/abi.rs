@@ -136,7 +136,12 @@ impl Args {
             | "k_trellis_mm_moe_b1"
             | "k_trellis_mm_head_b1"
             | "k_trellis_mm_moe_simt" => self.matrix(),
-            _ => Err(BackendError::Binding),
+            "k_q4k_embed" => self.quant(true),
+            "k_q4k_mm_dec" | "k_q4k_moe_dec" | "k_q6k_head" => self.quant(false),
+            "k_kv_wht4_pack" | "k_attn_swa_dec" | "k_attn_full_dec" | "k_attn_prefill" => {
+                self.kv(name)
+            }
+            _ => self.inkling(name),
         }
     }
     fn geometry(&self) -> Result<(u64, u64, u64, u64)> {
@@ -209,6 +214,170 @@ impl Args {
                 2544,
                 rbs,
                 4 * u64::from(self.batch),
+            ],
+        )
+    }
+}
+
+impl Args {
+    fn quant(&self, embed: bool) -> Result<Signature> {
+        let (w, h, e, n) = (
+            u64::from(self.width),
+            u64::from(self.height),
+            u64::from(self.experts),
+            u64::from(self.batch),
+        );
+        if !(1..=4608).contains(&w) || !(1..=201024).contains(&h) || !matches!(e, 1 | 128) {
+            return Err(BackendError::Bounds);
+        }
+        let (block, stride) = match self.tag {
+            0 => (1, 4),
+            1 | 30 => (1, 2),
+            6 => (32, 22),
+            8 => (32, 34),
+            12 => (256, 144),
+            14 => (256, 210),
+            _ => return Err(BackendError::Binding),
+        };
+        if !w.is_multiple_of(block) || self.length != w / block * stride {
+            return Err(BackendError::Bounds);
+        }
+        let payload = self.length * h * e;
+        if embed {
+            if self.width != EMBEDDING || self.height != PADDED_VOCAB || e != 1 {
+                return Err(BackendError::Bounds);
+            }
+            return Signature::groups(
+                self.width / 32,
+                self.batch,
+                32,
+                vec![w * n * 4, n * 4, payload],
+            );
+        }
+        Signature::groups(
+            self.height,
+            self.batch,
+            32,
+            vec![h * n * 4, w * n * 4, payload, n * 4],
+        )
+    }
+    fn inkling(&self, name: &str) -> Result<Signature> {
+        let e = 4 * u64::from(EMBEDDING);
+        let w = u64::from(self.width);
+        let n = u64::from(self.batch);
+        let h = u64::from(self.height);
+        match name {
+            "k_depth_mix" if (1..=5).contains(&w) && n <= 4 => {
+                Signature::groups(1, self.batch, 256, vec![e * n, e * n, e, e, e, e, e])
+            }
+            "k_rms" if matches!(w, 2304 | 128 | 16) && self.tag <= 3 => Signature::groups(
+                1,
+                self.batch,
+                32,
+                vec![
+                    w * n * 4,
+                    w * n * 4,
+                    if matches!(self.tag, 1 | 3) {
+                        4
+                    } else {
+                        w * n * 4
+                    },
+                ],
+            ),
+            "k_sum" | "k_gate" if w > 0 && w <= 4096 => {
+                Signature::groups(self.width.div_ceil(32), 1, 32, vec![w * 4, w * 4, w * 4])
+            }
+            "k_copy" if w > 0 && w <= 1048576 => {
+                Signature::groups(self.width.div_ceil(32), 1, 32, vec![w * 4, w * 4])
+            }
+            "k_expand" if matches!(h, 8 | 16) => {
+                Signature::groups(72, self.height, 32, vec![e * h, e])
+            }
+            "k_loop_ctrl" => Signature::groups(72, 1, 32, vec![e, e, e, e, e]),
+            "k_concat" => Signature::groups(72, 1, 32, vec![2 * e, e, e]),
+            "k_situ_moe_route" => Signature::groups(1, 1, 128, vec![64, 512, 512]),
+            "k_situ" => Signature::groups(36, 8, 32, vec![8 * 1152 * 4, 8 * 2304 * 4]),
+            "k_trellis_moe_comb_dec" => Signature::groups(72, 1, 32, vec![e, 8 * e, 64]),
+            "k_conv4_kv_clip"
+                if matches!(w, 1024 | 2304)
+                    && self.flags <= 1
+                    && (self.flags == 0 || w == 1024) =>
+            {
+                Signature::groups(
+                    self.width / 32,
+                    1,
+                    32,
+                    vec![w * 4, w * 4, w * 16, w * 4, w * 4, w * 4, 128],
+                )
+            }
+            "k_trellis_head_dense" => Signature::groups(58, 1, 32, vec![58 * 4, e, e * 58]),
+            "k_trellis_head_gather" => Signature::groups(
+                VOCAB.div_ceil(32),
+                1,
+                32,
+                vec![
+                    4 * 200058,
+                    4 * 138224,
+                    4 * 32544,
+                    4 * 29232,
+                    4 * 58,
+                    4 * 200000,
+                    4 * 201024,
+                ],
+            ),
+            "k_softcap" => {
+                Signature::groups(VOCAB.div_ceil(32), 1, 32, vec![4 * 200058, 4 * 200058])
+            }
+            _ => Err(BackendError::Binding),
+        }
+    }
+}
+
+impl Args {
+    fn kv(&self, name: &str) -> Result<Signature> {
+        let row = u64::from(self.tag);
+        if !matches!(row, 68 | 128 | 256) {
+            return Err(BackendError::Bounds);
+        }
+        if name == "k_kv_wht4_pack" {
+            return Signature::groups(16, 1, 32, vec![row * 16, 4096, 4096]);
+        }
+        if !matches!(self.parts, 8 | 40)
+            || self.experts >= self.parts
+            || self.length == 0
+            || self.length > CONTEXT_TOKENS_MAX
+            || self.width == 0
+            || self.width > self.length.try_into().map_err(|_| BackendError::Bounds)?
+            || (self.parts == 40 && u64::from(self.width) > KV_SWA_WINDOW_TOKENS)
+            || self.offset > CONTEXT_TOKENS_MAX
+            || self.flags > 1
+        {
+            return Err(BackendError::Bounds);
+        }
+        let rows = row * 16 * u64::from(self.parts);
+        let count = u64::from(self.width);
+        let prefix = self.offset;
+        if self.flags == 1 && (self.height == 0 || u64::from(self.height) > count + prefix) {
+            return Err(BackendError::Bounds);
+        }
+        let selected = if self.flags == 1 {
+            4 * 8 * u64::from(self.height)
+        } else {
+            4
+        };
+        Signature::groups(
+            24,
+            1,
+            32,
+            vec![
+                12288,
+                12288,
+                1536,
+                65536,
+                96,
+                rows * count,
+                (prefix * rows).max(4),
+                selected,
             ],
         )
     }

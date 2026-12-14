@@ -1,3 +1,15 @@
+// sqrt(2) * cos(pi * k / 18) for the inverse 9-way embedding transform.
+constant float MM_DCT[36] = {
+    1.4142135624f, 1.3927284806f, 1.3289260488f, 1.2247448714f,
+    1.0833504408f, 0.9090389553f, 0.7071067812f, 0.4836895253f,
+    0.2455756079f, 0, -0.2455756079f, -0.4836895253f,
+    -0.7071067812f, -0.9090389553f, -1.0833504408f, -1.2247448714f,
+    -1.3289260488f, -1.3927284806f, -1.4142135624f, -1.3927284806f,
+    -1.3289260488f, -1.2247448714f, -1.0833504408f, -0.9090389553f,
+    -0.7071067812f, -0.4836895253f, -0.2455756079f, 0,
+    0.2455756079f, 0.4836895253f, 0.7071067812f, 0.9090389553f,
+    1.0833504408f, 1.2247448714f, 1.3289260488f, 1.3927284806f,
+};
 kernel void k_trellis_embed(device float *dst [[buffer(0)]],
     device const uint *ids [[buffer(1)]], device const ushort *codes [[buffer(2)]],
     device const uint *rows [[buffer(3)]], device const uint *descs [[buffer(4)]],
@@ -17,7 +29,7 @@ kernel void k_trellis_embed(device float *dst [[buffer(0)]],
     float x = 0;
     for (uint j = 0; j < 9; j++) {
         uint state = stream_state(codes + word + j * 16 * bits, 16 * bits, t * bits);
-        float basis = j == 0 ? 1.0f : M_SQRT2_F * cospi((float(g.x) + 0.5f) * float(j) / 9);
+        float basis = j == 0 ? 1.0f : MM_DCT[(2 * g.x + 1) * j % 36];
         x += basis * float(lut[d[3] + scalar_index(state, d)]);
     }
     v[t] = had32(x, t % MM_SIMD);

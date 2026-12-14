@@ -60,7 +60,7 @@ pub struct Commands<'a> {
 const OPS_MAX: usize = 8192;
 pub const UNIFORM_BYTES: u64 = OPS_MAX as u64 * ARG_BYTES;
 pub const INPUT_BYTES: u64 = 4 * MIB;
-pub const ARENA_BYTES: u64 = 16 * MIB;
+pub const ARENA_BYTES: u64 = 64 * MIB;
 impl<'a> Commands<'a> {
     /// Allocate one lane after reservation. Scratch is recycled only after a drain.
     pub fn new(model: &'a Weights) -> Result<Self> {
@@ -128,7 +128,21 @@ impl<'a> Commands<'a> {
             return Err(Error::Limit);
         }
         let output = self.scratch(signature.bytes[0])?;
-        let mut bindings = vec![output.clone()];
+        self.encode_into(name, args, inputs, output.clone())?;
+        Ok(output)
+    }
+    pub(crate) fn encode_into(
+        &mut self,
+        name: &str,
+        args: Args,
+        inputs: &[BufferBinding],
+        output: BufferBinding,
+    ) -> Result<()> {
+        if self.ops.len() >= OPS_MAX {
+            return Err(Error::Limit);
+        }
+        let signature = args.signature(name)?;
+        let mut bindings = vec![output];
         bindings.extend_from_slice(inputs);
         bindings.push(BufferBinding {
             handle: self.uniforms.clone(),
@@ -155,7 +169,7 @@ impl<'a> Commands<'a> {
         self.ops.push((plan, bindings));
         assert!(self.params.len() as u64 <= UNIFORM_BYTES);
         assert!(self.cursor <= self.size);
-        Ok(output)
+        Ok(())
     }
     fn submit(&mut self) -> Result<Milliseconds> {
         let gpu = &self.model.gpu;

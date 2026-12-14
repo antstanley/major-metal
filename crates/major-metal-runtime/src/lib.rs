@@ -54,3 +54,7 @@ type Result<T> = std::result::Result<T, Error>;
 mod compute;
 mod trellis_ops;
 pub use compute::*;
+mod engine;
+mod kv_cache;
+mod q4k_ops;
+pub use kv_cache::*;
