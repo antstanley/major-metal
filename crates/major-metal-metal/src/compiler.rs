@@ -10,6 +10,8 @@ const SOURCE: &str = concat!(
     include_str!("../../../shaders/inkling_ops.metal"),
     include_str!("../../../shaders/kv_wht4.metal"),
     include_str!("../../../shaders/attn_decode.metal"),
+    include_str!("../../../shaders/sparse_wht2.metal"),
+    include_str!("../../../shaders/emeans_ivf.metal"),
     include_str!("../../../shaders/trellis_prefill.metal"),
     include_str!("../../../shaders/quant_q4k.metal"),
     include_str!("../../../shaders/fwht.metal"),
@@ -50,6 +52,12 @@ const KERNELS: &[&str] = &[
     "k_attn_prefill",
     "k_kv_wht4_pack",
     "k_argmax",
+    "k_emeans_ivf",
+    "k_sparse_score_pages",
+    "k_sparse_split",
+    "k_sparse_top",
+    "k_sparse_background",
+    "k_attn_sparse",
 ];
 
 fn compile(device: &ProtocolDevice, accelerate: bool) -> Result<Pipelines> {

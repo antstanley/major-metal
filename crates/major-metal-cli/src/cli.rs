@@ -98,6 +98,46 @@ pub struct Model {
     /// Mount one immutable cartridge under the same model and KV format.
     #[arg(long)]
     pub ikv: Option<PathBuf>,
+    #[command(flatten)]
+    pub sparse: SparseOptions,
+}
+#[derive(Args)]
+pub struct SparseOptions {
+    #[arg(long)]
+    pub sparse: bool,
+    #[arg(long,default_value="8",value_parser=["8","4","cross_pass_4"])]
+    sparse_leaders: String,
+    #[arg(long,default_value_t=SPARSE_TOP_K_PAGES_DEFAULT)]
+    top_k_pages: u32,
+    #[arg(long)]
+    centroids: bool,
+    #[arg(long, requires = "ivf_nprobe")]
+    ivf_clusters: Option<u32>,
+    #[arg(long, requires = "ivf_clusters")]
+    ivf_nprobe: Option<u32>,
+}
+impl SparseOptions {
+    pub fn config(&self) -> Result<major_metal_runtime::SparseIndexConfig> {
+        use major_metal_runtime::{SparseIndexConfig, SparseLeaderMode::*};
+        let cfg = SparseIndexConfig {
+            enabled: self.sparse,
+            top_k_pages: self.top_k_pages,
+            leader_mode: match self.sparse_leaders.as_str() {
+                "8" => Full8,
+                "4" => Basin4,
+                "cross_pass_4" => CrossPass4,
+                _ => return Err("unknown sparse leader schedule".into()),
+            },
+            use_centroids: self.centroids,
+            ivf_clusters: self.ivf_clusters,
+            ivf_nprobe: self.ivf_nprobe,
+        };
+        cfg.validate()?;
+        if self.centroids && !self.sparse {
+            return Err("centroids require sparse selection".into());
+        }
+        Ok(cfg)
+    }
 }
 impl Model {
     pub fn config(&self) -> KvCacheConfig {

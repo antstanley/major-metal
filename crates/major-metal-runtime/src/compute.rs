@@ -60,6 +60,7 @@ impl Weights {
 /// Uploads happen before encoding, so even disjoint GPU ranges cannot race CPU writes.
 pub struct Commands<'a> {
     pub(crate) model: &'a Weights,
+    pub(crate) selections: [Option<BufferBinding>; 8],
     arena: BufferHandle,
     upload: BufferHandle,
     uniforms: BufferHandle,
@@ -79,6 +80,7 @@ impl<'a> Commands<'a> {
         let gpu = &model.gpu;
         Ok(Self {
             model,
+            selections: Default::default(),
             arena: gpu.alloc_shared(Bytes(ARENA_BYTES))?,
             upload: gpu.alloc_shared(Bytes(INPUT_BYTES))?,
             uniforms: gpu.alloc_shared(Bytes(UNIFORM_BYTES))?,

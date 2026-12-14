@@ -54,6 +54,12 @@ pub const KV_SWA_WINDOW_TOKENS: u64 = 1024;
 pub const KV_WHT4_ROW_BYTES: u64 = 68;
 /// Tokens per `KvPageWht2` page.
 pub const SPARSE_PAGE_TOKENS: u64 = 128;
+/// Independent page lists in the two-stage exact Top-K.
+pub const SPARSE_SPLITS: u32 = 32;
+/// Separate code planes, eight f32 scales, optional K/V means and IVF labels.
+pub const fn card_bytes(centroids: bool, ivf: bool) -> u64 {
+    8 * (32 + 4) + if centroids { 136 } else { 0 } + if ivf { 16 } else { 0 }
+}
 /// Default far pages attended per global head.
 pub const SPARSE_TOP_K_PAGES_DEFAULT: u32 = 64;
 /// Hard upper bound on selected far pages per head.

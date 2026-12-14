@@ -68,6 +68,7 @@ pub struct KvCache {
     pub(crate) swa: B,
     pub(crate) prefix: Option<SharedPrefix>,
     pub(crate) tokens: Vec<u32>,
+    pub(crate) sparse: Option<crate::sparse::Sparse>,
 }
 /// Immutable device views can be cloned across lanes without duplicating the prefix.
 #[derive(Clone)]
@@ -96,6 +97,7 @@ impl KvCache {
             full: allocate(model, group * 8)?,
             swa: allocate(model, group * 40)?,
             tokens: Vec::new(),
+            sparse: None,
             prefix: None,
         })
     }
@@ -111,6 +113,7 @@ impl KvCache {
         if self.len() >= self.config.max_context_tokens.0 {
             return Err(Error::Context);
         }
+        self.index_completed(c.model)?;
         let n = (self.tokens.len() as u64 + 1).next_multiple_of(KV_GROW_STEP_TOKENS);
         let bytes = 16 * self.config.kv_mode.row_bytes();
         for (buffer, needed) in [
@@ -214,19 +217,42 @@ impl KvCache {
             ..Args::default()
         };
         c.encode_into("k_kv_wht4_pack", args, &kv, dest)?;
-        let op = if prefill {
-            "k_attn_prefill"
-        } else if layer.global {
-            "k_attn_full_dec"
-        } else {
-            "k_attn_swa_dec"
-        };
+        let op = attention_kernel(prefill, layer.global);
         let [q, r, bias, sink, placeholder] = input;
+        if layer.global
+            && let Some(s) = &self.sparse
+            && let Some(p) = s.select(c, self.len() + 1, layer, &q, &sink)?
+        {
+            let mut inputs = vec![q, r, bias, sink, cache.clone(), prefix.clone(), p.ids];
+            let flags = if let Some(bg) = p.background {
+                inputs.push(bg);
+                2
+            } else {
+                1
+            };
+            let name = if flags == 2 { "k_attn_sparse" } else { op };
+            return c.op(
+                name,
+                Args {
+                    flags,
+                    height: p.height,
+                    ..args
+                },
+                &inputs,
+            );
+        }
         c.op(
             op,
             args,
             &[q, r, bias, sink, cache.clone(), prefix.clone(), placeholder],
         )
+    }
+}
+fn attention_kernel(prefill: bool, global: bool) -> &'static str {
+    match (prefill, global) {
+        (true, _) => "k_attn_prefill",
+        (false, true) => "k_attn_full_dec",
+        (false, false) => "k_attn_swa_dec",
     }
 }
 impl Commands<'_> {

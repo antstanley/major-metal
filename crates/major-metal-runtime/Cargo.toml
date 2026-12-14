@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 major-metal-core.workspace = true
 major-metal-format.workspace = true
+half = "2.7"
 
 [dev-dependencies]
 proptest.workspace = true

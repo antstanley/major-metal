@@ -101,3 +101,29 @@ fn parity_checks_every_logit() {
     assert!(r.compare(&a, &b, 0.01).is_err());
     assert!(r.compare(&a, &a, 0.011).is_err());
 }
+
+#[test]
+fn sparse_boundary() {
+    use major_metal_runtime::SparseIndexConfig;
+    let mut config = SparseIndexConfig {
+        enabled: true,
+        ivf_clusters: Some(1024),
+        ivf_nprobe: Some(128),
+        ..Default::default()
+    };
+    assert!(config.validate().is_ok());
+    for (k, p) in [(1, 2), (1025, 128), (1024, 129), (0, 0)] {
+        config.ivf_clusters = Some(k);
+        config.ivf_nprobe = Some(p);
+        assert!(config.validate().is_err())
+    }
+    config.ivf_clusters = None;
+    assert!(config.validate().is_err());
+    config.ivf_nprobe = None;
+    for k in [0, 257] {
+        config.top_k_pages = k;
+        assert!(config.validate().is_err())
+    }
+    config.top_k_pages = 256;
+    assert!(config.validate().is_ok());
+}

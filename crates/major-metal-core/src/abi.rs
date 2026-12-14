@@ -136,11 +136,15 @@ impl Args {
             | "k_trellis_mm_moe_b1"
             | "k_trellis_mm_head_b1"
             | "k_trellis_mm_moe_simt" => self.matrix(),
+            "k_sparse_score_pages"
+            | "k_sparse_split"
+            | "k_sparse_top"
+            | "k_emeans_ivf"
+            | "k_sparse_background" => self.sparse(name),
             "k_q4k_embed" => self.quant(true),
             "k_q4k_mm_dec" | "k_q4k_moe_dec" | "k_q6k_head" => self.quant(false),
-            "k_kv_wht4_pack" | "k_attn_swa_dec" | "k_attn_full_dec" | "k_attn_prefill" => {
-                self.kv(name)
-            }
+            "k_attn_sparse" | "k_kv_wht4_pack" | "k_attn_swa_dec" | "k_attn_full_dec"
+            | "k_attn_prefill" => self.kv(name),
             _ => self.inkling(name),
         }
     }
@@ -350,35 +354,89 @@ impl Args {
             || self.width > self.length.try_into().map_err(|_| BackendError::Bounds)?
             || (self.parts == 40 && u64::from(self.width) > KV_SWA_WINDOW_TOKENS)
             || self.offset > CONTEXT_TOKENS_MAX
-            || self.flags > 1
+            || self.flags > 2
+            || (name == "k_attn_sparse") != (self.flags == 2)
         {
             return Err(BackendError::Bounds);
         }
         let rows = row * 16 * u64::from(self.parts);
         let count = u64::from(self.width);
         let prefix = self.offset;
-        if self.flags == 1 && (self.height == 0 || u64::from(self.height) > count + prefix) {
+        if self.flags != 0
+            && (self.parts != 8
+                || self.height == 0
+                || u64::from(self.height) > (count + prefix).div_ceil(SPARSE_PAGE_TOKENS))
+        {
             return Err(BackendError::Bounds);
         }
-        let selected = if self.flags == 1 {
+        let selected = if self.flags != 0 {
             4 * 8 * u64::from(self.height)
         } else {
             4
         };
-        Signature::groups(
-            24,
-            1,
-            32,
-            vec![
-                12288,
-                12288,
-                1536,
-                65536,
-                96,
-                rows * count,
-                (prefix * rows).max(4),
-                selected,
-            ],
-        )
+        let mut sizes = vec![
+            12288,
+            12288,
+            1536,
+            65536,
+            96,
+            rows * count,
+            (prefix * rows).max(4),
+            selected,
+        ];
+        if self.flags == 2 {
+            sizes.push(24 * 130 * 4)
+        }
+        Signature::groups(24, 1, 32, sizes)
+    }
+}
+
+impl Args {
+    fn sparse(&self, name: &str) -> Result<Signature> {
+        let max = CONTEXT_TOKENS_MAX / SPARSE_PAGE_TOKENS;
+        let (prefix, tail) = (u64::from(self.parts), u64::from(self.block));
+        let end = u64::from(self.width);
+        let k = u64::from(self.experts);
+        let clusters = u64::from(self.param[0]);
+        if self.length > CONTEXT_TOKENS_MAX
+            || prefix + tail > max
+            || end > prefix + tail
+            || self.flags > 1
+            || !(1..=SPARSE_TOP_K_PAGES_MAX).contains(&self.experts)
+            || end < 2 + k
+            || self.length.saturating_sub(KV_SWA_WINDOW_TOKENS) / SPARSE_PAGE_TOKENS != end
+            || self.length.div_ceil(SPARSE_PAGE_TOKENS) - end + 2 + k != u64::from(self.height)
+            || clusters > u64::from(EMEANS_CLUSTERS_MAX)
+            || self.param[1] > EMEANS_NPROBE_MAX
+            || self.param[1] > self.param[0]
+            || (clusters > 0) != (self.param[1] > 0)
+        {
+            return Err(BackendError::Bounds);
+        }
+        let stride = card_bytes(self.flags == 1, clusters > 0) * 8;
+        let a = (prefix * stride).max(4);
+        let b = (tail * stride).max(4);
+        let split = 8 * 8 * k * u64::from(SPARSE_SPLITS);
+        let sel = 8 * 4 * u64::from(self.height);
+        let scores = 8 * end * 4;
+        assert!(end > 0);
+        assert!(sel >= 8 * 4 * k);
+        match name {
+            "k_sparse_score_pages" => Signature::groups(
+                self.width,
+                8,
+                32,
+                vec![scores, 12288, a, b, (8 * 4 * clusters).max(4)],
+            ),
+            "k_sparse_split" => Signature::groups(SPARSE_SPLITS, 8, 32, vec![split, scores]),
+            "k_sparse_top" => Signature::groups(1, 8, 32, vec![sel, split]),
+            "k_sparse_background" if self.flags == 1 => {
+                Signature::groups(1, 24, 32, vec![24 * 130 * 4, 12288, a, b, sel, 96])
+            }
+            "k_emeans_ivf" if clusters > 0 => {
+                Signature::groups(1, 8, 32, vec![8 * 4 * clusters, 12288, 8 * 512 * clusters])
+            }
+            _ => Err(BackendError::Binding),
+        }
     }
 }
