@@ -1,6 +1,8 @@
 # Change: Engine Domain Model, GGUF/Trellis Loader, Tokenizer, and Unified-Memory Budget
 
-**Status:** Proposed · **Date:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+**Status:** Merged · **Date:** 2026-12-14 · **Merged:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+
+**Merge note:** Merged into the canonical engine pages ahead of implementation by owner decision. No code has shipped. The `Scope summary` replacement rows that read "Implemented in …" and the global-page blocks that remove "absent from this branch" statements were not applied; they take effect when the code lands. The `development-guidelines.md` → Limits and bounds block was applied.
 
 Introduce the core domain model (`01-domain-model.md`), the safe-Rust zero-copy GGUF v3 and bitshift-trellis metadata loader, the GPT-4o byte-level BPE tokenizer and Inkling chat/tool codec (`02-gguf-and-tokenizer.md`), and the Apple Silicon unified-memory budget planner (`8 GB` to `192 GB`) in `major-metal-core`, `major-metal-format`, and `major-metal-text`.
 
@@ -20,10 +22,10 @@ Memory admission must include weight mappings, runtime overhead, KV cache, stagi
 |---|---|
 | Adds `.specs/engine/specs/01-domain-model.md` | Create engine domain model: ID scheme, core entities, relationships, session lifecycle, and query/access patterns |
 | Adds `.specs/engine/specs/02-gguf-and-tokenizer.md` | Create GGUF v3 / trellis loader, `MemoryBudget` planner, BPE tokenizer, and Inkling chat/tool codec spec |
-| [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `01-domain-model.md` and `02-gguf-and-tokenizer.md` |
-| [`.specs/architecture-principles.md`](../architecture-principles.md) | Remove the workspace from the components listed as absent from the branch |
-| [`.specs/development-guidelines.md`](../development-guidelines.md) | Remove the Cargo workspace from the artifacts listed as absent from the branch |
-| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `AppleSiliconDevice`, `MemoryBudget`, `TrellisTensorDesc`, `QuantTensorDesc`, `ModelManifest`, `TokenizerVocab`, `ChatTurn`, `SessionState` |
+| [`.specs/engine/specs/00-overview.md`](../../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `01-domain-model.md` and `02-gguf-and-tokenizer.md` |
+| [`.specs/architecture-principles.md`](../../architecture-principles.md) | Remove the workspace from the components listed as absent from the branch |
+| [`.specs/development-guidelines.md`](../../development-guidelines.md) | Remove the Cargo workspace from the artifacts listed as absent from the branch |
+| [`.specs/engine/specs/canonical-types.schema.json`](../../engine/specs/canonical-types.schema.json) | Add `$defs` for `AppleSiliconDevice`, `MemoryBudget`, `TrellisTensorDesc`, `QuantTensorDesc`, `ModelManifest`, `TokenizerVocab`, `ChatTurn`, `SessionState` |
 
 ---
 
@@ -37,7 +39,7 @@ This proposal establishes the base contracts. Paths for new pages are relative t
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global conventions live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Wire and storage shapes are formalized in [`canonical-types.schema.json`](../engine/specs/canonical-types.schema.json).
+> **Read first:** Global conventions live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Wire and storage shapes are formalized in [`canonical-types.schema.json`](../../engine/specs/canonical-types.schema.json).
 >
 > This page defines the core entities managed by `major-metal-core`, `major-metal-format`, and `major-metal-text`, their identifiers, relationships, lifecycles, and explicit domain limits.
 >
@@ -238,7 +240,7 @@ This proposal establishes the base contracts. Paths for new pages are relative t
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Domain entities live in `01-domain-model.md`.
+> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in `01-domain-model.md`.
 >
 > This page defines `major-metal-format`'s GGUF v3 and trellis parser, `major-metal-core`'s Apple Silicon `MemoryBudget` planner, and `major-metal-text`'s BPE tokenizer and Inkling chat/tool codec.
 >

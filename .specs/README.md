@@ -1,6 +1,6 @@
 # Specifications Index (`.specs/`)
 
-Canonical design specifications, repo-wide policies, and pending design change specs for `major-metal`.
+Canonical design specifications, repo-wide policies, and change specs for `major-metal`.
 
 ## Global Specs (Repo-Wide)
 
@@ -16,15 +16,15 @@ Schema consumers enable `date-time` format validation and preserve unsigned inte
 
 | Package | Index | Overview |
 |---|---|---|
-| `engine` (`crates/*`) | [`engine/README.md`](engine/README.md) | [`engine/specs/00-overview.md`](engine/specs/00-overview.md) · [Engine schema](engine/specs/canonical-types.schema.json) |
+| `engine` (`crates/*`) | [`engine/README.md`](engine/README.md) | [`engine/specs/00-overview.md`](engine/specs/00-overview.md) · pages `01`–`06` · [Engine schema](engine/specs/canonical-types.schema.json) |
 
 ## Change Specs
 
-The table lists pending designs in dependency order. Proposed changes do not establish an implementation. The archive for merged history is `changes/merged/`.
+No change specs are pending. New design deltas go under `changes/`. The table lists merged history in merge order. These four were merged into engine pages 01–06 ahead of implementation; they do not establish that code exists.
 
 | Change Spec | Status | Target | Summary |
 |---|---|---|---|
-| [`changes/2026-12-14-domain_model_gguf_and_tokenizer.md`](changes/2026-12-14-domain_model_gguf_and_tokenizer.md) | `Proposed` | `crates/*` | Engine domain model, safe GGUF v3 / trellis loader, GPT-4o BPE tokenizer, Inkling chat codec, and Apple Silicon `MemoryBudget` |
-| [`changes/2026-12-14-metal_trellis_and_inkling_runtime.md`](changes/2026-12-14-metal_trellis_and_inkling_runtime.md) | `Proposed` | `crates/*` | Isolated `major-metal-metal` adapter, Metal 3 & Metal 4 bitshift-trellis and `Q4_K` MSL kernels, `inkling2_loop` scheduler, batching, sampler, parity harness |
-| [`changes/2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md`](changes/2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md) | `Proposed` | `crates/*` | `WHT-KV4`, `KvPageWht2` Lossless #3 sparse + 4L + `e-means` IVF, `IKV1` cartridges, `SharedPrefix`, `Router v2` (`IRX1`), Apple Silicon Paged-KV slab |
-| [`changes/2026-12-14-cli_and_openai_http_server.md`](changes/2026-12-14-cli_and_openai_http_server.md) | `Proposed` | `crates/*` | `major-metal-cli` composition root, OpenAI HTTP/SSE server, bounded limits, and macOS memory-pressure guard |
+| [`changes/merged/2026-12-14-domain_model_gguf_and_tokenizer.md`](changes/merged/2026-12-14-domain_model_gguf_and_tokenizer.md) | `Merged` | `crates/*` | Engine domain model, safe GGUF v3 / trellis loader, GPT-4o BPE tokenizer, Inkling chat codec, and Apple Silicon `MemoryBudget` |
+| [`changes/merged/2026-12-14-metal_trellis_and_inkling_runtime.md`](changes/merged/2026-12-14-metal_trellis_and_inkling_runtime.md) | `Merged` | `crates/*` | Isolated `major-metal-metal` adapter, Metal 3 & Metal 4 bitshift-trellis and `Q4_K` MSL kernels, `inkling2_loop` scheduler, batching, sampler, parity harness |
+| [`changes/merged/2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md`](changes/merged/2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md) | `Merged` | `crates/*` | `WHT-KV4`, `KvPageWht2` Lossless #3 sparse + 4L + `e-means` IVF, `IKV1` cartridges, `SharedPrefix`, `Router v2` (`IRX1`), Apple Silicon Paged-KV slab |
+| [`changes/merged/2026-12-14-cli_and_openai_http_server.md`](changes/merged/2026-12-14-cli_and_openai_http_server.md) | `Merged` | `crates/*` | `major-metal-cli` composition root, OpenAI HTTP/SSE server, bounded limits, and macOS memory-pressure guard |

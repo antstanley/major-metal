@@ -1,6 +1,8 @@
 # Change: CLI Surface, OpenAI-Compatible HTTP/SSE Server, and macOS Memory-Pressure Guard
 
-**Status:** Proposed · **Date:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+**Status:** Merged · **Date:** 2026-12-14 · **Merged:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+
+**Merge note:** Merged into the canonical engine pages ahead of implementation by owner decision. No code has shipped. The `Scope summary` replacement rows that read "Implemented in …" and the global-page blocks that remove "absent from this branch" statements were not applied; they take effect when the code lands. The `development-guidelines.md` → Limits and bounds block was applied.
 
 Introduce the `major-metal-cli` composition root binary covering interactive CLI subcommands (`run`, `chat`, `bench`, `pack`, `check`, `serve`, `serve-pool`), the bounded OpenAI-compatible HTTP/1.1 + Server-Sent Events (SSE) server, structured diagnostics, and macOS Grand Central Dispatch memory-pressure protection (`06-cli-and-http-server.md`).
 
@@ -19,10 +21,10 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 | Canonical page | Nature of change |
 |---|---|
 | Adds `.specs/engine/specs/06-cli-and-http-server.md` | Create CLI subcommand contract, OpenAI HTTP/SSE route table, bounded limits, and macOS memory-pressure lifecycle spec |
-| [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `06-cli-and-http-server.md` |
-| [`.specs/architecture-principles.md`](../architecture-principles.md) | Remove the statement that binaries are absent from the branch |
-| [`.specs/development-guidelines.md`](../development-guidelines.md) | Remove the pointer that places engine limit values under `.specs/changes/` |
-| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `CliSubcommand`, `MemoryPressureState`, `GenerateRequest`, `GenerateResponse`, `ChatCompletionRequest`, `ChatCompletionChunk`, `ServerHealth`, `FunctionTool`, `FunctionCall`, `ChatMessage`, `CompletionRequest`, `ChatCompletionResponse`, `CompletionChunk`, `CompletionResponse`, `ModelList`, `ServerInfo`, `ApiError` |
+| [`.specs/engine/specs/00-overview.md`](../../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `06-cli-and-http-server.md` |
+| [`.specs/architecture-principles.md`](../../architecture-principles.md) | Remove the statement that binaries are absent from the branch |
+| [`.specs/development-guidelines.md`](../../development-guidelines.md) | Remove the pointer that places engine limit values under `.specs/changes/` |
+| [`.specs/engine/specs/canonical-types.schema.json`](../../engine/specs/canonical-types.schema.json) | Add `$defs` for `CliSubcommand`, `MemoryPressureState`, `GenerateRequest`, `GenerateResponse`, `ChatCompletionRequest`, `ChatCompletionChunk`, `ServerHealth`, `FunctionTool`, `FunctionCall`, `ChatMessage`, `CompletionRequest`, `ChatCompletionResponse`, `CompletionChunk`, `CompletionResponse`, `ModelList`, `ServerInfo`, `ApiError` |
 
 ---
 
@@ -36,7 +38,7 @@ Merge after the domain, runtime and retrieval proposals (pages 01–05). Paths f
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Domain entities live in `01-domain-model.md`, Metal runtime in `03-metal-trellis-runtime.md`, and Macro-RAG pool in `05-macro-rag-and-router.md`.
+> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in `01-domain-model.md`, Metal runtime in `03-metal-trellis-runtime.md`, and Macro-RAG pool in `05-macro-rag-and-router.md`.
 >
 > This page defines the `major-metal-cli` composition root (`#![forbid(unsafe_code)]`): CLI subcommands, HTTP/SSE endpoints, explicit network and payload bounds, and macOS memory-pressure response.
 >

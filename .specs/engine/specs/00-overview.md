@@ -4,7 +4,7 @@
 
 **Read first:** This spec set layers on top of [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Global layering, `#![forbid(unsafe_code)]` boundaries, Tiger Style rules, and clean-room licensing are defined there and not restated here.
 
-This page is the entry point for the Apple Silicon inference engine specification. The [specifications index](../../README.md#change-specs) distinguishes pending proposals from canonical material. The scope table records the implementation status of each area.
+This page is the entry point for the Apple Silicon inference engine specification. Pages 01–06 are design contracts for code that is not yet on the branch. The scope table records the implementation status of each area. The [specifications index](../../README.md#change-specs) links the merged change specs that introduced them.
 
 ---
 
@@ -19,7 +19,7 @@ The design problem is to support different weight formats across `M1` through `M
 ## Goals
 
 1. Establish shared architectural and development policy for the engine.
-2. Separate the checked-in contracts from pending design changes and identify their dependencies.
+2. Hold the engine design in numbered canonical pages, state the implementation status of each area, and identify the dependencies between pages.
 3. Record the `8 GB` entry-level target separately from measured model and context fit.
 
 ## Non-goals
@@ -52,11 +52,13 @@ Architecture policy + development rules + shared schema
 |---|---|---|
 | [`../../architecture-principles.md`](../../architecture-principles.md) | Canonical (Draft) | Hexagonal layering, `#![forbid(unsafe_code)]`, Metal 3/4 tiers, licensing |
 | [`../../development-guidelines.md`](../../development-guidelines.md) | Canonical (Draft) | Tiger Style, safe Rust + MSL conventions, `jj` workflow, Definition of Done |
-| [`canonical-types.schema.json`](canonical-types.schema.json) | Canonical | Engine types from merged changes only |
-| [`../../changes/2026-12-14-domain_model_gguf_and_tokenizer.md`](../../changes/2026-12-14-domain_model_gguf_and_tokenizer.md) | Proposed change spec | Adds `01-domain-model.md` and `02-gguf-and-tokenizer.md` |
-| [`../../changes/2026-12-14-metal_trellis_and_inkling_runtime.md`](../../changes/2026-12-14-metal_trellis_and_inkling_runtime.md) | Proposed change spec | Adds `03-metal-trellis-runtime.md` |
-| [`../../changes/2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md`](../../changes/2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md) | Proposed change spec | Adds `04-kv-sparse-and-ikv.md` and `05-macro-rag-and-router.md` |
-| [`../../changes/2026-12-14-cli_and_openai_http_server.md`](../../changes/2026-12-14-cli_and_openai_http_server.md) | Proposed change spec | Adds `06-cli-and-http-server.md` |
+| [`canonical-types.schema.json`](canonical-types.schema.json) | Canonical (Draft) | Engine entity shapes for pages 01–06 |
+| [`01-domain-model.md`](01-domain-model.md) | Canonical (Draft) | Domain entities and session lifecycle |
+| [`02-gguf-and-tokenizer.md`](02-gguf-and-tokenizer.md) | Canonical (Draft) | Loader, memory budget and tokenizer |
+| [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md) | Canonical (Draft) | Metal dispatch, scheduler, sampling and parity |
+| [`04-kv-sparse-and-ikv.md`](04-kv-sparse-and-ikv.md) | Canonical (Draft) | KV formats, sparse attention and cartridge mounts |
+| [`05-macro-rag-and-router.md`](05-macro-rag-and-router.md) | Canonical (Draft) | Routing and paged retrieval |
+| [`06-cli-and-http-server.md`](06-cli-and-http-server.md) | Canonical (Draft) | CLI, HTTP/SSE and pressure handling |
 
 ---
 
@@ -65,10 +67,10 @@ Architecture policy + development rules + shared schema
 | Area | Current branch state | Specification |
 |---|---|---|
 | Repo-wide architecture & coding policy | Adopted | [Architecture](../../architecture-principles.md) and [development](../../development-guidelines.md) |
-| Domain model, GGUF/trellis loader, tokenizer, memory budget | Not yet implemented | `2026-12-14-domain_model_gguf_and_tokenizer.md` |
-| Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness | Not yet implemented | `2026-12-14-metal_trellis_and_inkling_runtime.md` |
-| `WHT-KV4`, Lossless #3 sparse, 4L/IVF, `IKV1` cartridges, `Router v2` Macro-RAG | Not yet implemented | `2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md` |
-| CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard | Not yet implemented | `2026-12-14-cli_and_openai_http_server.md` |
+| Domain model, GGUF/trellis loader, tokenizer, memory budget | Not yet implemented | [`01-domain-model.md`](01-domain-model.md), [`02-gguf-and-tokenizer.md`](02-gguf-and-tokenizer.md) |
+| Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness | Not yet implemented | [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md) |
+| `WHT-KV4`, Lossless #3 sparse, 4L/IVF, `IKV1` cartridges, `Router v2` Macro-RAG | Not yet implemented | [`04-kv-sparse-and-ikv.md`](04-kv-sparse-and-ikv.md), [`05-macro-rag-and-router.md`](05-macro-rag-and-router.md) |
+| CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard | Not yet implemented | [`06-cli-and-http-server.md`](06-cli-and-http-server.md) |
 
 ---
 
@@ -81,10 +83,10 @@ Architecture policy + development rules + shared schema
 
 **Decisions**
 
-- *Spec layering.* **Separate canonical policy from proposed engine behavior.** This keeps each implementation claim traceable to the branch.
+- *Design-first canonical pages.* **Merged the four engine change specs into pages 01–06 before implementation.** The owner chose one canonical home for the design over holding it in pending change specs. Each page carries an `Implementation` line and the scope summary records status, so no page claims shipped code. The "absent from this branch" statements on the global pages stay until the corresponding code lands.
 - *Model scope.* **One specification for trellis and block quantization.** Their common loop topology motivates shared contracts. Cartridge interoperability needs independent verification.
 
 **Open questions**
 
 - *Hardware validation.* Which model, cache and context combinations fit the entry-level target in measured runs?
-- *DSpark speculative decoding.* `Majorana-1` supports Inkling 2 Mini's official DSpark drafter (`mtp.safetensors`) in `llama.cpp-mach`; should DSpark speculative decoding become a fifth change spec after the base runtime lands?
+- *DSpark speculative decoding.* `Majorana-1` supports Inkling 2 Mini's official DSpark drafter (`mtp.safetensors`) in `llama.cpp-mach`; should DSpark speculative decoding become a change spec after the base runtime lands?

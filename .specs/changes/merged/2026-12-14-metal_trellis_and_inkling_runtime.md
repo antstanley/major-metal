@@ -1,6 +1,8 @@
 # Change: Metal 3 & Metal 4 Compute Adapter, Bitshift-Trellis & Inkling Runtime, and Parity Harness
 
-**Status:** Proposed · **Date:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+**Status:** Merged · **Date:** 2026-12-14 · **Merged:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+
+**Merge note:** Merged into the canonical engine pages ahead of implementation by owner decision. No code has shipped. The `Scope summary` replacement rows that read "Implemented in …" and the global-page blocks that remove "absent from this branch" statements were not applied; they take effect when the code lands. The `development-guidelines.md` → Limits and bounds block was applied.
 
 Introduce the isolated `major-metal-metal` GPU adapter (`objc2-metal`, zero-copy page-aligned `mmap`, runtime MSL compilation), the dual Metal 3 (`simdgroup_matrix`) and Metal 4 (`matmul2d` neural accelerator) bitshift-trellis and `Q4_K`/`Q6_K` compute kernels, the `inkling2_loop` 24-to-48 looped hybrid MoE forward scheduler, multi-lane continuous batching, LoopCD, token sampler, and numerical parity verification (`03-metal-trellis-runtime.md`).
 
@@ -19,10 +21,10 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 | Canonical page | Nature of change |
 |---|---|
 | Adds `.specs/engine/specs/03-metal-trellis-runtime.md` | Create Metal adapter, MSL kernel suite, `inkling2_loop` execution schedule, continuous batching, sampler, and parity harness spec |
-| [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `03-metal-trellis-runtime.md` |
-| [`.specs/architecture-principles.md`](../architecture-principles.md) | Remove the GPU adapter from the components listed as absent from the branch |
-| [`.specs/development-guidelines.md`](../development-guidelines.md) | Remove shaders from the artifacts listed as absent from the branch |
-| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `MetalCapabilityTier`, `KernelDispatchPlan`, `SamplingParams`, `PrefillStats`, `DecodeStepStats`, `ParityReport` |
+| [`.specs/engine/specs/00-overview.md`](../../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `03-metal-trellis-runtime.md` |
+| [`.specs/architecture-principles.md`](../../architecture-principles.md) | Remove the GPU adapter from the components listed as absent from the branch |
+| [`.specs/development-guidelines.md`](../../development-guidelines.md) | Remove shaders from the artifacts listed as absent from the branch |
+| [`.specs/engine/specs/canonical-types.schema.json`](../../engine/specs/canonical-types.schema.json) | Add `$defs` for `MetalCapabilityTier`, `KernelDispatchPlan`, `SamplingParams`, `PrefillStats`, `DecodeStepStats`, `ParityReport` |
 
 ---
 
@@ -36,7 +38,7 @@ Merge after the domain, GGUF and tokenizer proposal (pages 01–02). Paths for n
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global unsafe quarantine, Metal tiering, and Tiger Style MSL rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Domain entities live in `01-domain-model.md`.
+> **Read first:** Global unsafe quarantine, Metal tiering, and Tiger Style MSL rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in `01-domain-model.md`.
 >
 > This page defines the `major-metal-metal` GPU adapter, the MSL shader suite for bitshift-trellis and `Q4_K`/`Q6_K` weights, the `inkling2_loop` 48-layer forward schedule in `major-metal-runtime`, multi-lane continuous batching, sampling, and the reference parity harness.
 >

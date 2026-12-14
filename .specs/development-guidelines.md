@@ -93,7 +93,7 @@ Because MSL compute shaders cannot panic cleanly without faulting the GPU comman
 
 Every limit is **declared as a named constant**, named with its units, and referenced everywhere it applies. No magic numbers.
 
-The *existence* of a limit is non-negotiable; concrete values are engine concerns and live in the engine specification pages (proposed under `.specs/changes/`), not here. Each limit names the domain it bounds — maximum GGUF tensor count, maximum prompt byte size, maximum context tokens, maximum concurrent HTTP connections, maximum concurrent batch lanes, maximum Metal threadgroup memory bytes, maximum prefill chunk tokens, maximum KV cache wired bytes, maximum router posting depth, and maximum retry count.
+The *existence* of a limit is non-negotiable; concrete values are engine concerns and live in the engine specification pages, not here. Each limit names the domain it bounds — maximum GGUF tensor count, maximum prompt byte size, maximum context tokens, maximum concurrent HTTP connections, maximum concurrent batch lanes, maximum Metal threadgroup memory bytes, maximum prefill chunk tokens, maximum KV cache wired bytes, maximum router posting depth, and maximum retry count.
 
 Reaching a limit is an **observable event**: log it in structured form, increment a diagnostic counter, and emit an explicit warning or typed error. Reaching a hard limit either rejects the input or backpressures the producer; it never silently truncates or drops data.
 

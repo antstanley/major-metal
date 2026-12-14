@@ -1,6 +1,8 @@
 # Change: WHT-KV4 Compression, Lossless Sparse & e-means IVF, IKV1 Cartridges, and Apple Silicon Macro-RAG
 
-**Status:** Proposed · **Date:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+**Status:** Merged · **Date:** 2026-12-14 · **Merged:** 2026-12-14 · **Owner:** antstanley · **Target:** crates/*
+
+**Merge note:** Merged into the canonical engine pages ahead of implementation by owner decision. No code has shipped. The `Scope summary` replacement rows that read "Implemented in …" and the global-page blocks that remove "absent from this branch" statements were not applied; they take effect when the code lands. The `development-guidelines.md` → Limits and bounds block was applied.
 
 Introduce orthogonal `WHT-KV4` KV cache compression, Split-SoA `KvPageWht2` Lossless #3 sparse attention with 4-leader cross-pass basin-lock sharing and GPU `e-means` subblock IVF, position-free `IKV1` context cartridges with zero-copy `SharedPrefix` (`04-kv-sparse-and-ikv.md`), and stacked Tier-1 `Router v2` (`IRX1` BLAKE3 binary index) plus Tier-2 Paged-KV GPU LRU Slab Macro-RAG adapted for Apple Silicon unified memory and APFS/NVMe storage (`05-macro-rag-and-router.md`).
 
@@ -20,8 +22,8 @@ A `16.74M`-token reference corpus motivates a two-stage search. The router narro
 |---|---|
 | Adds `.specs/engine/specs/04-kv-sparse-and-ikv.md` | Create `WHT-KV4`, `KvPageWht2` Lossless #3, `4L` leader sharing, `e-means` IVF, `IKV1` cartridges, and `SharedPrefix` spec |
 | Adds `.specs/engine/specs/05-macro-rag-and-router.md` | Create Tier-1 `Router v2` (`IRX1` + BLAKE3) and Tier-2 Apple Silicon unified-memory / NVMe Paged-KV LRU slab spec |
-| [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `04-kv-sparse-and-ikv.md` and `05-macro-rag-and-router.md` |
-| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `KvCacheConfig`, `SparseIndexConfig`, `IkvCartridgeHeader`, `SharedPrefixMount`, `RouterIndexHeader`, `ChunkPoolConfig`, `RouteDecision`, `SlabCacheStats` |
+| [`.specs/engine/specs/00-overview.md`](../../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `04-kv-sparse-and-ikv.md` and `05-macro-rag-and-router.md` |
+| [`.specs/engine/specs/canonical-types.schema.json`](../../engine/specs/canonical-types.schema.json) | Add `$defs` for `KvCacheConfig`, `SparseIndexConfig`, `IkvCartridgeHeader`, `SharedPrefixMount`, `RouterIndexHeader`, `ChunkPoolConfig`, `RouteDecision`, `SlabCacheStats` |
 
 ---
 
@@ -35,7 +37,7 @@ Merge after the domain and runtime proposals (pages 01–03). Paths for new page
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Domain entities live in `01-domain-model.md` and Metal execution in `03-metal-trellis-runtime.md`.
+> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in `01-domain-model.md` and Metal execution in `03-metal-trellis-runtime.md`.
 >
 > This page defines KV cache modes (`fp16`, `kv8`, `wht_kv4`), `KvPageWht2` Lossless #3 sparse indexing with 4-leader sharing and `e-means` subblock IVF, position-free `IKV1` binary cartridges, and zero-copy `SharedPrefix` multi-lane cascade.
 >
@@ -144,7 +146,7 @@ Merge after the domain and runtime proposals (pages 01–03). Paths for new page
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). KV cartridges and sparse attention live in `04-kv-sparse-and-ikv.md`.
+> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). KV cartridges and sparse attention live in `04-kv-sparse-and-ikv.md`.
 >
 > This page defines Tier-1 lexical/structural routing (`Router v2` backed by the BLAKE3-verified `IRX1` binary index) stacked over Tier-2 Paged-KV GPU LRU Slab execution adapted for Apple Silicon unified memory and APFS/NVMe storage.
 >

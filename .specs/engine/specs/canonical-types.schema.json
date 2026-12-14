@@ -2,6 +2,2248 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://major-metal.dev/schemas/engine-canonical-types.schema.json",
   "title": "major-metal engine canonical types",
-  "description": "Authoritative entity shapes for the major-metal engine. Populated as proposed change specs under .specs/changes/ are implemented and merged.",
-  "$defs": {}
+  "description": "Authoritative entity shapes for the major-metal engine design pages 01-06. The shapes are design contracts; no implementing crate is on the branch yet.",
+  "$defs": {
+    "AppleSiliconDevice": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "unified_memory_bytes",
+        "recommended_working_set_bytes",
+        "wired_limit_override_bytes",
+        "max_threadgroup_memory_bytes",
+        "supports_metal4",
+        "page_size_bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^dev_"
+        },
+        "name": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "unified_memory_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 1
+        },
+        "recommended_working_set_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 1
+        },
+        "wired_limit_override_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "max_threadgroup_memory_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 1
+        },
+        "supports_metal4": {
+          "type": "boolean"
+        },
+        "page_size_bytes": {
+          "type": "integer",
+          "enum": [
+            4096,
+            16384
+          ]
+        }
+      }
+    },
+    "MemoryBudget": {
+      "type": "object",
+      "required": [
+        "id",
+        "device_id",
+        "effective_wired_cap_bytes",
+        "weights_bytes",
+        "params_bytes",
+        "kv_and_index_bytes",
+        "prefill_scratch_bytes",
+        "headroom_bytes",
+        "prefill_chunk_tokens"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^bud_"
+        },
+        "device_id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^dev_"
+        },
+        "effective_wired_cap_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "weights_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "params_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "kv_and_index_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "prefill_scratch_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "headroom_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "prefill_chunk_tokens": {
+          "type": "integer",
+          "enum": [
+            32,
+            64,
+            128,
+            256,
+            512,
+            1024
+          ]
+        }
+      }
+    },
+    "TrellisTensorDesc": {
+      "type": "object",
+      "required": [
+        "weight_name",
+        "rot_in",
+        "rot_out",
+        "codes_offset_bytes",
+        "codes_bytes",
+        "desc_offset_bytes",
+        "gamma_offset_bytes",
+        "signs_offset_bytes",
+        "scale_offset_bytes",
+        "rbs_offset_bytes",
+        "kind",
+        "bit_rate_min",
+        "bit_rate_max"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "weight_name": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "rot_in": {
+          "enum": [
+            256,
+            384,
+            768,
+            3072
+          ]
+        },
+        "rot_out": {
+          "enum": [
+            1,
+            32,
+            384,
+            768,
+            1024,
+            3072
+          ]
+        },
+        "codes_offset_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "codes_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 1
+        },
+        "desc_offset_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "gamma_offset_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "signs_offset_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "scale_offset_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "rbs_offset_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "hash",
+            "nvfp4",
+            "vhash"
+          ]
+        },
+        "bit_rate_min": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        },
+        "bit_rate_max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "bit_rate_min": {
+                "const": 2
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "bit_rate_max": {
+                "minimum": 2
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "bit_rate_min": {
+                "const": 3
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "bit_rate_max": {
+                "minimum": 3
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "bit_rate_min": {
+                "const": 4
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "bit_rate_max": {
+                "minimum": 4
+              }
+            }
+          }
+        }
+      ]
+    },
+    "QuantTensorDesc": {
+      "type": "object",
+      "required": [
+        "name",
+        "ggml_type",
+        "dims",
+        "data_offset_bytes",
+        "byte_length"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "ggml_type": {
+          "type": "string",
+          "enum": [
+            "f32",
+            "f16",
+            "bf16",
+            "q4_k",
+            "q6_k",
+            "q8_0",
+            "q5_0"
+          ]
+        },
+        "dims": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 18446744073709551615
+          }
+        },
+        "data_offset_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "byte_length": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 1
+        }
+      }
+    },
+    "ModelManifest": {
+      "type": "object",
+      "required": [
+        "id",
+        "file_path",
+        "file_size_bytes",
+        "gguf_version",
+        "architecture",
+        "weight_family",
+        "bits_per_weight",
+        "block_count",
+        "loop_start",
+        "loop_end",
+        "loop_count",
+        "embedding_dim",
+        "head_count",
+        "kv_head_count",
+        "head_dim",
+        "expert_count",
+        "expert_used_count",
+        "expert_ffn_dim",
+        "vocab_size_padded",
+        "vocab_size_unpadded",
+        "trellis_tensors",
+        "quant_tensors"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^mdl_"
+        },
+        "file_path": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "file_size_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 1
+        },
+        "gguf_version": {
+          "type": "integer",
+          "const": 3
+        },
+        "architecture": {
+          "type": "string",
+          "const": "inkling2_loop"
+        },
+        "weight_family": {
+          "type": "string",
+          "enum": [
+            "trellis",
+            "block_quant"
+          ]
+        },
+        "bits_per_weight": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "block_count": {
+          "type": "integer",
+          "const": 24
+        },
+        "loop_start": {
+          "type": "integer",
+          "const": 6
+        },
+        "loop_end": {
+          "type": "integer",
+          "const": 18
+        },
+        "loop_count": {
+          "type": "integer",
+          "const": 3
+        },
+        "embedding_dim": {
+          "type": "integer",
+          "const": 2304
+        },
+        "head_count": {
+          "type": "integer",
+          "const": 24
+        },
+        "kv_head_count": {
+          "type": "integer",
+          "const": 8
+        },
+        "head_dim": {
+          "type": "integer",
+          "const": 128
+        },
+        "expert_count": {
+          "type": "integer",
+          "const": 128
+        },
+        "expert_used_count": {
+          "type": "integer",
+          "const": 8
+        },
+        "expert_ffn_dim": {
+          "type": "integer",
+          "const": 1152
+        },
+        "vocab_size_padded": {
+          "const": 201024
+        },
+        "vocab_size_unpadded": {
+          "const": 200058
+        },
+        "trellis_tensors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TrellisTensorDesc"
+          }
+        },
+        "quant_tensors": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/QuantTensorDesc"
+          },
+          "minItems": 1,
+          "maxItems": 8192
+        }
+      },
+      "if": {
+        "properties": {
+          "weight_family": {
+            "const": "trellis"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "trellis_tensors": {
+            "minItems": 201,
+            "maxItems": 201
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "trellis_tensors": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    "TokenizerVocab": {
+      "type": "object",
+      "required": [
+        "id",
+        "vocab_size",
+        "bos_token_id",
+        "eos_token_id",
+        "eot_token_id",
+        "think_start_token_id",
+        "think_end_token_id",
+        "merge_count",
+        "pre_tokenizer"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^tok_"
+        },
+        "vocab_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "bos_token_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "eos_token_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "eot_token_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "think_start_token_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "think_end_token_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "merge_count": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "pre_tokenizer": {
+          "type": "string",
+          "const": "gpt4o_bpe"
+        }
+      }
+    },
+    "ChatTurn": {
+      "type": "object",
+      "required": [
+        "role",
+        "content"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": [
+            "system",
+            "user",
+            "assistant",
+            "tool"
+          ]
+        },
+        "content": {
+          "type": "string"
+        },
+        "thinking": {
+          "type": "string"
+        },
+        "tool_calls": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "type",
+              "function"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+              },
+              "type": {
+                "const": "function"
+              },
+              "function": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "arguments"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+                  },
+                  "arguments": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "tool_call_id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "assistant"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "tool_calls": false,
+              "thinking": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "tool"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "tool_call_id"
+            ]
+          },
+          "else": {
+            "properties": {
+              "tool_call_id": false
+            }
+          }
+        }
+      ]
+    },
+    "SessionState": {
+      "type": "object",
+      "required": [
+        "id",
+        "model_id",
+        "phase",
+        "context_tokens",
+        "max_context_tokens",
+        "turns",
+        "created_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^ses_"
+        },
+        "model_id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^mdl_"
+        },
+        "phase": {
+          "type": "string",
+          "enum": [
+            "idle",
+            "prefilling",
+            "decoding",
+            "paused",
+            "closed",
+            "failed"
+          ]
+        },
+        "context_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens"
+        },
+        "max_context_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "minimum": 1
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChatTurn"
+          }
+        },
+        "created_at": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Timestamp"
+        },
+        "error": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/ErrorEnvelope"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "const": "failed"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "error"
+            ]
+          },
+          "else": {
+            "properties": {
+              "error": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "enum": [
+                  "idle",
+                  "closed"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "context_tokens": {
+                "const": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "MetalCapabilityTier": {
+      "type": "string",
+      "enum": [
+        "metal3_simdgroup",
+        "metal4_tensor_ops"
+      ]
+    },
+    "KernelDispatchPlan": {
+      "type": "object",
+      "required": [
+        "id",
+        "kernel_name",
+        "grid_size",
+        "threadgroup_size",
+        "threadgroup_memory_bytes",
+        "buffer_binding_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^dsp_"
+        },
+        "kernel_name": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "grid_size": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        },
+        "threadgroup_size": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        },
+        "threadgroup_memory_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "maximum": 32768
+        },
+        "buffer_binding_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31
+        }
+      }
+    },
+    "SamplingParams": {
+      "type": "object",
+      "required": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed",
+        "loopcd_omega"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "temperature": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "top_p": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024
+        },
+        "seed": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "loopcd_omega": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 2.0
+        }
+      }
+    },
+    "PrefillStats": {
+      "type": "object",
+      "required": [
+        "prompt_tokens",
+        "chunk_tokens",
+        "prefill_ms",
+        "prefill_tok_s"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "prompt_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens"
+        },
+        "chunk_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "enum": [
+            32,
+            64,
+            128,
+            256,
+            512,
+            1024
+          ]
+        },
+        "prefill_ms": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Milliseconds"
+        },
+        "prefill_tok_s": {
+          "type": "number",
+          "minimum": 0.0
+        }
+      }
+    },
+    "DecodeStepStats": {
+      "type": "object",
+      "required": [
+        "generated_tokens",
+        "active_lanes",
+        "decode_ms",
+        "decode_tok_s",
+        "agg_decode_tok_s"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "generated_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens"
+        },
+        "active_lanes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "decode_ms": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Milliseconds"
+        },
+        "decode_tok_s": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "agg_decode_tok_s": {
+          "type": "number",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ParityReport": {
+      "type": "object",
+      "required": [
+        "id",
+        "reference_engine",
+        "tokens_checked",
+        "exact_argmax_matches",
+        "max_logit_diff",
+        "max_kl_divergence",
+        "passed"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^par_"
+        },
+        "reference_engine": {
+          "type": "string",
+          "enum": [
+            "llama_cpp_mach",
+            "llama_cpp",
+            "erisinky"
+          ]
+        },
+        "tokens_checked": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "minimum": 1
+        },
+        "exact_argmax_matches": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens"
+        },
+        "max_logit_diff": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "max_kl_divergence": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "passed": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "passed": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "max_logit_diff": {
+            "maximum": 0.05
+          },
+          "max_kl_divergence": {
+            "maximum": 0.01
+          },
+          "exact_argmax_matches": {
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "KvCacheConfig": {
+      "type": "object",
+      "required": [
+        "kv_mode",
+        "max_context_tokens",
+        "grow_step_tokens",
+        "kv_disk_spill"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kv_mode": {
+          "type": "string",
+          "enum": [
+            "fp16",
+            "kv8",
+            "wht_kv4"
+          ]
+        },
+        "max_context_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "minimum": 1
+        },
+        "grow_step_tokens": {
+          "type": "integer",
+          "const": 64
+        },
+        "kv_disk_spill": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "kv_disk_spill": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "kv_mode": {
+            "const": "fp16"
+          }
+        }
+      }
+    },
+    "SparseIndexConfig": {
+      "type": "object",
+      "required": [
+        "enabled",
+        "page_tokens",
+        "top_k_pages",
+        "local_window_tokens",
+        "pin_header_pages",
+        "leader_mode",
+        "use_centroids"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "page_tokens": {
+          "type": "integer",
+          "const": 128
+        },
+        "top_k_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "local_window_tokens": {
+          "type": "integer",
+          "const": 1024
+        },
+        "pin_header_pages": {
+          "const": 2
+        },
+        "leader_mode": {
+          "type": "string",
+          "enum": [
+            "full_8",
+            "basin_4",
+            "cross_pass_4"
+          ]
+        },
+        "use_centroids": {
+          "type": "boolean"
+        },
+        "ivf_clusters": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "ivf_nprobe": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        }
+      },
+      "dependentRequired": {
+        "ivf_clusters": [
+          "ivf_nprobe"
+        ],
+        "ivf_nprobe": [
+          "ivf_clusters"
+        ]
+      },
+      "if": {
+        "required": [
+          "ivf_clusters"
+        ]
+      },
+      "then": {
+        "properties": {
+          "enabled": {
+            "const": true
+          }
+        }
+      }
+    },
+    "IkvCartridgeHeader": {
+      "type": "object",
+      "required": [
+        "id",
+        "magic",
+        "version",
+        "kv_mode",
+        "n_tokens",
+        "swa_len",
+        "bos_stripped",
+        "n_swa",
+        "n_full",
+        "row_bytes",
+        "content_hash_u64",
+        "kv_full_off",
+        "kv_swa_off",
+        "cs_off",
+        "toks_off",
+        "label"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "magic": {
+          "const": "IKV1\u0000\u0000\u0000\u0000"
+        },
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^ikv_"
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "kv_mode": {
+          "type": "string",
+          "enum": [
+            "fp16",
+            "kv8",
+            "wht_kv4"
+          ]
+        },
+        "n_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "minimum": 1
+        },
+        "swa_len": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024
+        },
+        "bos_stripped": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "n_swa": {
+          "type": "integer",
+          "const": 40
+        },
+        "n_full": {
+          "type": "integer",
+          "const": 8
+        },
+        "row_bytes": {
+          "type": "integer",
+          "enum": [
+            68,
+            128,
+            256
+          ]
+        },
+        "content_hash_u64": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "kv_full_off": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 4096,
+          "multipleOf": 4096
+        },
+        "kv_swa_off": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 4096,
+          "multipleOf": 4096
+        },
+        "cs_off": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 4096,
+          "multipleOf": 4096
+        },
+        "toks_off": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes",
+          "minimum": 4096,
+          "multipleOf": 4096
+        },
+        "label": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString",
+          "maxLength": 256
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "kv_mode": {
+              "const": "wht_kv4"
+            },
+            "row_bytes": {
+              "const": 68
+            }
+          }
+        },
+        {
+          "properties": {
+            "kv_mode": {
+              "const": "kv8"
+            },
+            "row_bytes": {
+              "const": 128
+            }
+          }
+        },
+        {
+          "properties": {
+            "kv_mode": {
+              "const": "fp16"
+            },
+            "row_bytes": {
+              "const": 256
+            }
+          }
+        }
+      ]
+    },
+    "SharedPrefixMount": {
+      "type": "object",
+      "required": [
+        "id",
+        "cartridge_id",
+        "prefix_tokens",
+        "prefix_vram_bytes",
+        "shared_lanes_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^pfx_"
+        },
+        "cartridge_id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^ikv_"
+        },
+        "prefix_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "minimum": 1
+        },
+        "prefix_vram_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "shared_lanes_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        }
+      }
+    },
+    "RouterIndexHeader": {
+      "type": "object",
+      "required": [
+        "id",
+        "magic",
+        "version",
+        "corpus_label",
+        "chunk_count",
+        "note_count",
+        "region_count",
+        "term_count",
+        "index_blake3",
+        "chunk_blake3"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "magic": {
+          "const": "IRX1\u0000\u0000\u0000\u0000"
+        },
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^irx_"
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "corpus_label": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "chunk_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "note_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "region_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "term_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "index_blake3": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Blake3Hex"
+        },
+        "chunk_blake3": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4294967295,
+          "items": {
+            "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Blake3Hex"
+          }
+        }
+      }
+    },
+    "ChunkPoolConfig": {
+      "type": "object",
+      "required": [
+        "ikv_dir",
+        "router_index_path",
+        "top_chunks",
+        "max_active_tokens",
+        "ram_budget_bytes",
+        "paged_slab_enabled",
+        "slab_pages",
+        "far_v_u3",
+        "preload_chunks"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "ikv_dir": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "router_index_path": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "anchor_chunk_label": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "top_chunks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12
+        },
+        "max_active_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "minimum": 1
+        },
+        "ram_budget_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "paged_slab_enabled": {
+          "type": "boolean"
+        },
+        "slab_pages": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1024
+        },
+        "far_v_u3": {
+          "type": "boolean"
+        },
+        "preload_chunks": {
+          "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "far_v_u3": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "paged_slab_enabled": {
+            "const": true
+          }
+        }
+      }
+    },
+    "RouteDecision": {
+      "type": "object",
+      "required": [
+        "tier",
+        "selected_chunks",
+        "effective_query",
+        "stripped_suffixes",
+        "primary_idf_coverage",
+        "routing_ms",
+        "postings_examined"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "tier": {
+          "type": "string",
+          "enum": [
+            "tier0_filename",
+            "tier1_primary",
+            "tier2_complementary"
+          ]
+        },
+        "selected_chunks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "items": {
+            "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+          },
+          "uniqueItems": true
+        },
+        "effective_query": {
+          "type": "string"
+        },
+        "stripped_suffixes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "primary_idf_coverage": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "routing_ms": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Milliseconds"
+        },
+        "postings_examined": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        }
+      }
+    },
+    "SlabCacheStats": {
+      "type": "object",
+      "required": [
+        "decode_slab_hits",
+        "decode_slab_misses",
+        "decode_hit_ratio",
+        "prefill_hit_ratio",
+        "fault_bytes_per_token",
+        "active_kv_and_index_bytes",
+        "nvme_cache_misses"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "decode_slab_hits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "decode_slab_misses": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "decode_hit_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "prefill_hit_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "fault_bytes_per_token": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "active_kv_and_index_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "nvme_cache_misses": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        }
+      }
+    },
+    "CliSubcommand": {
+      "type": "string",
+      "enum": [
+        "run",
+        "chat",
+        "bench",
+        "pack",
+        "check",
+        "serve",
+        "serve_pool"
+      ]
+    },
+    "MemoryPressureState": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "warning",
+        "critical"
+      ]
+    },
+    "GenerateRequest": {
+      "type": "object",
+      "required": [
+        "prompt",
+        "max_tokens",
+        "temperature"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "prompt": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "top_p": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024
+        },
+        "effort": {
+          "type": "string",
+          "enum": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ]
+        },
+        "use_prefix": {
+          "type": "boolean"
+        },
+        "stream": {
+          "const": false
+        }
+      }
+    },
+    "GenerateResponse": {
+      "type": "object",
+      "required": [
+        "id",
+        "text",
+        "thinking",
+        "prompt_tokens",
+        "completion_tokens",
+        "prefill_ms",
+        "decode_tok_s"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^gen_"
+        },
+        "text": {
+          "type": "string"
+        },
+        "thinking": {
+          "type": "string"
+        },
+        "prompt_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens"
+        },
+        "completion_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens"
+        },
+        "prefill_ms": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Milliseconds"
+        },
+        "decode_tok_s": {
+          "type": "number",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ChatCompletionRequest": {
+      "type": "object",
+      "required": [
+        "model",
+        "messages"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "messages": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/ChatMessage"
+          }
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "top_p": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "stream": {
+          "type": "boolean"
+        },
+        "tools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/FunctionTool"
+          }
+        }
+      }
+    },
+    "ChatCompletionChunk": {
+      "type": "object",
+      "required": [
+        "id",
+        "object",
+        "model",
+        "created",
+        "choices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^chk_"
+        },
+        "object": {
+          "const": "chat.completion.chunk"
+        },
+        "model": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "created": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "delta",
+              "finish_reason"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "index": {
+                "const": 0
+              },
+              "delta": {
+                "type": "object",
+                "required": [],
+                "additionalProperties": false,
+                "properties": {
+                  "role": {
+                    "const": "assistant"
+                  },
+                  "content": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "tool_calls": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 128,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "index"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "index": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 127
+                        },
+                        "id": {
+                          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+                        },
+                        "type": {
+                          "const": "function"
+                        },
+                        "function": {
+                          "type": "object",
+                          "required": [],
+                          "additionalProperties": false,
+                          "properties": {
+                            "name": {
+                              "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+                            },
+                            "arguments": {
+                              "type": "string"
+                            }
+                          },
+                          "minProperties": 1
+                        }
+                      },
+                      "minProperties": 2
+                    }
+                  }
+                }
+              },
+              "finish_reason": {
+                "enum": [
+                  "stop",
+                  "length",
+                  "tool_calls",
+                  null
+                ]
+              },
+              "logprobs": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    "ServerHealth": {
+      "type": "object",
+      "required": [
+        "status",
+        "active_lanes",
+        "max_lanes",
+        "queued_requests",
+        "memory_pressure",
+        "wired_memory_bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "degraded",
+            "overloaded"
+          ]
+        },
+        "active_lanes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16
+        },
+        "max_lanes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16
+        },
+        "queued_requests": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32
+        },
+        "memory_pressure": {
+          "$ref": "#/$defs/MemoryPressureState"
+        },
+        "wired_memory_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        }
+      },
+      "if": {
+        "properties": {
+          "memory_pressure": {
+            "const": "critical"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "const": "overloaded"
+          }
+        }
+      }
+    },
+    "FunctionTool": {
+      "type": "object",
+      "required": [
+        "type",
+        "function"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "const": "function"
+        },
+        "function": {
+          "type": "object",
+          "required": [
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+            },
+            "description": {
+              "type": "string"
+            },
+            "parameters": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "FunctionCall": {
+      "type": "object",
+      "required": [
+        "id",
+        "type",
+        "function"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "type": {
+          "const": "function"
+        },
+        "function": {
+          "type": "object",
+          "required": [
+            "name",
+            "arguments"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+            },
+            "arguments": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "ChatMessage": {
+      "type": "object",
+      "required": [
+        "role"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "role": {
+          "enum": [
+            "system",
+            "user",
+            "assistant",
+            "tool"
+          ]
+        },
+        "content": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool_calls": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "$ref": "#/$defs/FunctionCall"
+          }
+        },
+        "tool_call_id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "assistant"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "tool_calls": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "tool"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "tool_call_id"
+            ]
+          },
+          "else": {
+            "properties": {
+              "tool_call_id": false
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "tool_calls"
+            ]
+          },
+          "else": {
+            "required": [
+              "content"
+            ],
+            "properties": {
+              "content": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "CompletionRequest": {
+      "type": "object",
+      "required": [
+        "model",
+        "prompt"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "model": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "prompt": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0.0
+        },
+        "top_p": {
+          "type": "number",
+          "exclusiveMinimum": 0.0,
+          "maximum": 1.0
+        },
+        "stream": {
+          "type": "boolean"
+        }
+      }
+    },
+    "ChatCompletionResponse": {
+      "type": "object",
+      "required": [
+        "id",
+        "object",
+        "model",
+        "created",
+        "choices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^chk_"
+        },
+        "object": {
+          "const": "chat.completion"
+        },
+        "model": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "created": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "message",
+              "finish_reason"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "index": {
+                "const": 0
+              },
+              "message": {
+                "$ref": "#/$defs/ChatMessage",
+                "properties": {
+                  "role": {
+                    "const": "assistant"
+                  }
+                }
+              },
+              "finish_reason": {
+                "enum": [
+                  "stop",
+                  "length",
+                  "tool_calls"
+                ]
+              },
+              "logprobs": {
+                "type": "null"
+              }
+            },
+            "if": {
+              "properties": {
+                "finish_reason": {
+                  "const": "tool_calls"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "message": {
+                  "required": [
+                    "tool_calls"
+                  ]
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "message": {
+                  "properties": {
+                    "tool_calls": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "CompletionChunk": {
+      "type": "object",
+      "required": [
+        "id",
+        "object",
+        "model",
+        "created",
+        "choices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^gen_"
+        },
+        "object": {
+          "const": "text_completion"
+        },
+        "model": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "created": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "text",
+              "finish_reason",
+              "logprobs"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "index": {
+                "const": 0
+              },
+              "text": {
+                "type": "string"
+              },
+              "finish_reason": {
+                "enum": [
+                  "stop",
+                  "length",
+                  null
+                ]
+              },
+              "logprobs": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    "CompletionResponse": {
+      "type": "object",
+      "required": [
+        "id",
+        "object",
+        "model",
+        "created",
+        "choices"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^gen_"
+        },
+        "object": {
+          "const": "text_completion"
+        },
+        "model": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "created": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 18446744073709551615
+        },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "index",
+              "text",
+              "finish_reason",
+              "logprobs"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "index": {
+                "const": 0
+              },
+              "text": {
+                "type": "string"
+              },
+              "finish_reason": {
+                "enum": [
+                  "stop",
+                  "length"
+                ]
+              },
+              "logprobs": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      }
+    },
+    "ModelList": {
+      "type": "object",
+      "required": [
+        "object",
+        "data"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "object": {
+          "const": "list"
+        },
+        "data": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "object",
+              "created",
+              "owned_by",
+              "weight_family"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+                "pattern": "^mdl_"
+              },
+              "object": {
+                "const": "model"
+              },
+              "created": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 18446744073709551615
+              },
+              "owned_by": {
+                "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+              },
+              "weight_family": {
+                "enum": [
+                  "trellis",
+                  "block_quant"
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "ServerInfo": {
+      "type": "object",
+      "required": [
+        "device_name",
+        "tier",
+        "model_id",
+        "weight_family",
+        "effective_wired_cap_bytes",
+        "headroom_bytes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "device_name": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString"
+        },
+        "tier": {
+          "enum": [
+            "metal3_simdgroup",
+            "metal4_tensor_ops"
+          ]
+        },
+        "model_id": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id",
+          "pattern": "^mdl_"
+        },
+        "weight_family": {
+          "enum": [
+            "trellis",
+            "block_quant"
+          ]
+        },
+        "effective_wired_cap_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        },
+        "headroom_bytes": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes"
+        }
+      }
+    },
+    "ApiError": {
+      "type": "object",
+      "required": [
+        "error"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/ErrorEnvelope"
+        }
+      }
+    }
+  }
 }
