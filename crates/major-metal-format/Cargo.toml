@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 major-metal-core.workspace = true
+blake3 = { version = "1.8", features = ["pure"] }
 
 [dev-dependencies]
 proptest.workspace = true

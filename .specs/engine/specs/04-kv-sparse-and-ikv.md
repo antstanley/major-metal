@@ -54,6 +54,31 @@ For FP16, KV8 and WHT-KV4 the corresponding row widths are `256`, `128` and `68`
 
 Check all little-endian offsets and lengths using `u64` arithmetic. Each section starts on a `4096`-byte boundary after the header. Reject overlap, truncation, malformed labels or mismatched v1 FNV-1a `content_hash_u64`. Check the independent index digests under page 05. Host mappings must separately satisfy the probed OS alignment. Use checked copies for incompatible spans.
 
+### Local IKV1 byte profile
+
+The following fixes the disk representation for this implementation. A matching magic alone
+does not imply compatibility with another writer. All offsets below are byte offsets. Integers
+are little-endian. Runtime IDs never go on disk.
+
+| Start | Encoding |
+|---|---|
+| 0 | Magic (8 bytes), version (u32), mode (u32, FP16 0, KV8 1, WHT-KV4 2) |
+| 16 | Stored token count (u64) |
+| 24 | Six u32s for SWA length, stripped count, SWA slots, full slots, row width and label length |
+| 48 | FNV-1a-64 over the entire file with bytes 48 through 55 treated as zero |
+| 56 | Four u64 offsets for global rows, SWA rows, convolution history and token IDs |
+| 88 | UTF-8 label followed by zero bytes through offset 343 |
+| 344 | Layout tag `MMKV0001`, then 32 raw BLAKE3 bytes for the full source GGUF |
+| 384 | Zero padding up to the first section |
+
+Each section starts at the next 4096-byte boundary. The token array ends at EOF.
+Global and SWA rows are chronological, then slot, K before V, then head.
+The convolution section stores the last three unnormalized inputs, oldest first,
+each with 48 executions of 6656 little-endian f32 values. Missing rows are zero.
+Token IDs are u32. The provenance digest includes vocabulary, merges and weights.
+The parser keeps this evidence separate from the public header projection. A different
+digest requires independently established compatibility. No cross-model pairs ship enabled.
+
 ### Leader-sharing schedule (`SparseLeaderMode`)
 
 Global execution order across the 3-pass looped model is `L5(0) -> L11p1(1) -> L17p1(2) -> L11p2(4) -> L17p2(5) -> L11p3(6) -> L17p3(7) -> L23(3)`:

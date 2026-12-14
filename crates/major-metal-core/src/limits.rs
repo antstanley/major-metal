@@ -122,6 +122,9 @@ pub const TRELLIS_BIT_RATE_MAX: u8 = 4;
 pub const LOOPCD_OMEGA_MAX: f32 = 2.0;
 pub const LAYERS: u32 = 24;
 pub const EXECUTIONS: u32 = 48;
+/// Raw K, V, attention output and expert output channels per causal convolution.
+pub const CONV_CHANNELS: u64 = 2 * 1024 + 2 * 2304;
+pub const CONV_FRAME_BYTES: u64 = CONV_CHANNELS * 4 * EXECUTIONS as u64;
 pub const SWA_SLOTS: u32 = 40;
 pub const GLOBAL_SLOTS: u32 = 8;
 pub const HEAD_DIM: u32 = 128;

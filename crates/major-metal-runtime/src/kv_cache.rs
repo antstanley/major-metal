@@ -1,8 +1,8 @@
 use crate::{Commands, Error, Layer, Result, Weights};
 use major_metal_core::{abi::Args, limits::*, ports::*, *};
 pub(crate) type B = BufferBinding;
-const CHANNELS: u64 = 2 * 1024 + 2 * 2304;
-pub const CONV_BYTES: u64 = 4 * CHANNELS * 4 * EXECUTIONS as u64;
+const CHANNELS: u64 = CONV_CHANNELS;
+pub const CONV_BYTES: u64 = 4 * CONV_FRAME_BYTES;
 pub const COPY_BYTES: u64 = 4 * MIB;
 
 /// Upper context includes the mounted prefix. Only FP16 rows support disk spill.
