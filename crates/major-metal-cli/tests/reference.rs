@@ -228,3 +228,76 @@ fn test_index(digest: [u8; 32]) -> Vec<u8> {
     builder.add(0, "foo").unwrap();
     builder.finish("example").unwrap()
 }
+
+#[test]
+#[ignore = "requires Majorana-1S and Apple Silicon"]
+fn live_batch() {
+    let w = load();
+    let config = KvCacheConfig {
+        kv_mode: KvMode::Fp16,
+        max_context_tokens: Tokens(64),
+        kv_disk_spill: false,
+    };
+    let mut c = Commands::new(&w).unwrap();
+    for n in [2, 16] {
+        let mut a = KvCache::new(&w, config).unwrap();
+        let mut b = KvCache::new(&w, config).unwrap();
+        let ids = vec![32269; n];
+        assert_eq!(c.prefill(&mut a, &ids).unwrap(), n);
+        let tiled = c.forward(&mut a, 11, true, 0.).unwrap();
+        for &id in &ids {
+            c.prefill_token(&mut b, id).unwrap()
+        }
+        let scalar = c.forward(&mut b, 11, true, 0.).unwrap();
+        let mut report = ParityReport::new(ReferenceEngine::LlamaCppMach, &SystemIds);
+        report.compare(&scalar, &tiled, 0.01).unwrap();
+        eprintln!("batch {n} {report:?}");
+        assert!(report.passed);
+    }
+}
+
+#[test]
+#[ignore = "requires a local GGUF and Apple Silicon"]
+fn live_lanes() {
+    let w = load();
+    let run = |id: u32, barrier: Option<&std::sync::Barrier>| {
+        let kv = KvCache::new(
+            &w,
+            KvCacheConfig {
+                kv_mode: KvMode::Kv8,
+                max_context_tokens: Tokens(64),
+                kv_disk_spill: false,
+            },
+        )
+        .unwrap();
+        let mut lane = Lane::new(&w, kv, Tokens(32)).unwrap();
+        let request = Request {
+            prompt: &[id],
+            sampling: SamplingParams {
+                temperature: 0.,
+                ..Default::default()
+            },
+            stops: &[],
+            max_tokens: Tokens(3),
+        };
+        if let Some(b) = barrier {
+            b.wait();
+        }
+        let mut ids = vec![];
+        lane.generate(request, |event| {
+            ids.extend(event);
+            true
+        })
+        .unwrap();
+        assert_eq!(lane.context().len(), 3);
+        ids
+    };
+    let first = run(32269, None);
+    let second = run(150770, None);
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| run(150770, Some(&barrier)));
+        assert_eq!(run(32269, Some(&barrier)), first);
+        assert_eq!(other.join().unwrap(), second);
+    });
+}

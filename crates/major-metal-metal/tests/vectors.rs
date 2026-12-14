@@ -132,3 +132,39 @@ fn slab_gather_partial_page_and_reuse() {
     let words = words(&g, p);
     assert_eq!(words[1], 1 << 31);
 }
+#[test]
+#[ignore = "requires Apple Silicon and Metal"]
+fn prefill_tiles() {
+    let g = Metal::new(Bytes(8 * MIB)).unwrap();
+    let args = Args {
+        batch: 16,
+        width: 32,
+        height: 16,
+        tag: 0,
+        experts: 1,
+        parts: 1,
+        length: 128,
+        ..Default::default()
+    };
+    let x: Vec<_> = (0..16 * 32).map(|i| (i % 7) as f32 - 3.).collect();
+    let weights: Vec<_> = (0..16 * 32).map(|i| (i % 5) as f32 - 2.).collect();
+    let f = |v: &[f32]| {
+        buf(
+            &g,
+            &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(),
+        )
+    };
+    let ids = buf(&g, &[0; 64]);
+    let inputs = [f(&x), f(&weights), ids];
+    let scalar = words(&g, launch(&g, "k_q4k_mm_dec", args, &inputs));
+    let tiled = words(&g, launch(&g, "k_q4k_gemm_prefill", args, &inputs));
+    assert_eq!(scalar, tiled);
+    let half = buf(&g, &[0u8, 60].repeat(16 * 32));
+    let z = words(&g, launch(&g, "k_trellis_gemm_f16", args, &[f(&x), half]));
+    for (row, x) in z.as_chunks::<16>().0.iter().zip(x.as_chunks::<32>().0) {
+        assert!(
+            row.iter()
+                .all(|y| f32::from_bits(*y) == x.iter().sum::<f32>())
+        );
+    }
+}

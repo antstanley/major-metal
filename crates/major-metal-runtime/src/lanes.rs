@@ -76,7 +76,7 @@ impl Request<'_> {
 /// A lane owns all mutable KV. Only the last predicted token is pending when paused.
 pub struct Lane<'a> {
     c: Commands<'a>,
-    kv: KvCache,
+    kv: Option<KvCache>,
     state: SessionState,
     chunk: Tokens,
 }
@@ -93,20 +93,24 @@ impl<'a> Lane<'a> {
         }
         let state = SessionState::new(model.manifest.id, kv.config.max_context_tokens, &SystemIds)?;
         let c = Commands::new(model)?;
+        model.batcher.enter()?;
         assert_eq!(state.progress().0, SessionPhase::Idle);
         assert!(kv.len() <= kv.config.max_context_tokens.0);
         Ok(Self {
             c,
-            kv,
+            kv: Some(kv),
             state,
             chunk,
         })
     }
     pub fn slab_stats(&self) -> Result<Option<crate::SlabCacheStats>> {
-        self.kv.slab_stats(self.c.model)
+        self.kv
+            .as_ref()
+            .ok_or(Error::Cancelled)?
+            .slab_stats(self.c.model)
     }
     pub fn context(&self) -> &[u32] {
-        &self.kv.tokens
+        self.kv.as_ref().map_or(&[], |kv| &kv.tokens)
     }
     /// The callback observes None between prompt steps and Some(id) for emitted tokens.
     /// Returning false cancels the lane after its current completion point.
@@ -115,10 +119,11 @@ impl<'a> Lane<'a> {
         r: Request<'_>,
         mut event: impl FnMut(Option<u32>) -> bool,
     ) -> Result<Generation> {
-        r.validate(self.kv.config.max_context_tokens, Tokens(self.kv.len()))?;
+        let kv = self.kv.as_ref().ok_or(Error::Cancelled)?;
+        r.validate(kv.config.max_context_tokens, Tokens(kv.len()))?;
         self.state.transition(SessionPhase::Prefilling)?;
         if self.state.progress().1.0 == 0 {
-            self.state.advance(Tokens(self.kv.len()))?;
+            self.state.advance(Tokens(kv.len()))?;
         }
         let result = self.steps(r, &mut event);
         let next = if result.is_ok() {
@@ -130,7 +135,7 @@ impl<'a> Lane<'a> {
             })
         };
         self.state.transition(next)?;
-        assert!(self.kv.len() <= self.kv.config.max_context_tokens.0);
+        assert!(result.is_err() || self.kv.is_some());
         assert_eq!(self.state.progress().0, next);
         result
     }
@@ -143,18 +148,24 @@ impl<'a> Lane<'a> {
         let start = Instant::now();
         let (last, interior) = r.prompt.split_last().ok_or(Error::InvalidConfig)?;
         for chunk in interior.chunks(usize::try_from(self.chunk.0)?) {
-            for &id in chunk {
+            let mut done = 0;
+            for _ in 0..chunk.len() {
+                if done >= chunk.len() {
+                    break;
+                }
                 if !event(None) {
                     return Err(Error::Cancelled);
                 }
-                self.c.prefill_token(&mut self.kv, id)?;
-                self.state.advance(Tokens(1))?;
+                let kv = self.kv.as_mut().ok_or(Error::Cancelled)?;
+                let n = self.c.prefill(kv, &chunk[done..])?;
+                done += n;
+                self.state.advance(Tokens(n as u64))?;
             }
         }
         if !event(None) {
             return Err(Error::Cancelled);
         }
-        let mut token = self.c.next_token(&mut self.kv, *last, true, &mut sampler)?;
+        let mut token = self.c.predict(&mut self.kv, *last, true, &mut sampler)?;
         self.state.advance(Tokens(1))?;
         let ms = elapsed(start);
         let prefill = PrefillStats {
@@ -168,9 +179,7 @@ impl<'a> Lane<'a> {
         let start = Instant::now();
         for i in 0..r.max_tokens.0 {
             if i > 0 {
-                token = self
-                    .c
-                    .next_token(&mut self.kv, token, false, &mut sampler)?;
+                token = self.c.predict(&mut self.kv, token, false, &mut sampler)?;
                 self.state.advance(Tokens(1))?;
             }
             if r.stops.contains(&token) {
@@ -185,13 +194,21 @@ impl<'a> Lane<'a> {
         let mut decode =
             DecodeStepStats::measured(Tokens(count.saturating_sub(1)), 1, elapsed(start))?;
         decode.generated_tokens = Tokens(count);
-        assert_eq!(self.state.progress().1.0, self.kv.len());
+        assert_eq!(
+            self.state.progress().1.0,
+            self.kv.as_ref().ok_or(Error::Cancelled)?.len()
+        );
         assert!(count <= r.max_tokens.0);
         Ok(Generation {
             prefill,
             decode,
             stopped: count < r.max_tokens.0,
         })
+    }
+}
+impl Drop for Lane<'_> {
+    fn drop(&mut self) {
+        self.c.model.batcher.leave()
     }
 }
 #[cfg(test)]

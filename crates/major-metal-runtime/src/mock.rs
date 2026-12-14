@@ -149,6 +149,7 @@ fn weights(gpu: Arc<Mock>) -> Weights {
         handle: gpu.alloc_shared(Bytes(1)).unwrap(),
         gpu,
         file: Arc::new(File(vec![1])),
+        batcher: Default::default(),
         source: Default::default(),
         submit_guard: Default::default(),
         directory: Default::default(),

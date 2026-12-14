@@ -142,6 +142,10 @@ impl Args {
             | "k_emeans_ivf"
             | "k_sparse_background" => self.sparse(name),
             "k_slab_plan" | "k_slab_gather_wht4" | "k_attn_sparse_paged" => self.slab(name),
+            "k_q4k_gemm_prefill"
+            | "k_trellis_wdec_fp16"
+            | "k_trellis_gemm_f16"
+            | "k_trellis_mm_moe_tiled" => self.tiled(name),
             "k_q4k_embed" => self.quant(true),
             "k_q4k_mm_dec" | "k_q4k_moe_dec" | "k_q6k_head" => self.quant(false),
             "k_attn_sparse" | "k_kv_wht4_pack" | "k_attn_swa_dec" | "k_attn_full_dec"
@@ -506,5 +510,66 @@ impl Args {
             ),
             _ => Err(BackendError::Binding),
         }
+    }
+}
+
+impl Args {
+    fn tiled(&self, name: &str) -> Result<Signature> {
+        let (w, h, b) = (
+            u64::from(self.width),
+            u64::from(self.height),
+            u64::from(self.batch),
+        );
+        if !w.is_multiple_of(16)
+            || !h.is_multiple_of(16)
+            || w == 0
+            || h == 0
+            || h > 3072
+            || w > 3072
+        {
+            return Err(BackendError::Bounds);
+        }
+        let tiles = self.height / 16;
+        let shape = match name {
+            "k_trellis_gemm_f16" if b.is_multiple_of(8) => {
+                return Signature::groups(
+                    tiles,
+                    self.batch / 8,
+                    32,
+                    vec![h * b * 4, w * b * 4, w * h * 2],
+                );
+            }
+            "k_trellis_wdec_fp16" if self.experts == 1 && self.parts == 1 => {
+                self.matrix()?;
+                return Signature::groups(
+                    self.height,
+                    1,
+                    32,
+                    vec![
+                        w * h * 2,
+                        self.length,
+                        32,
+                        2 * (w + h) / 16,
+                        4,
+                        2544,
+                        if self.flags & 2 == 0 { 4 } else { w * h / 64 },
+                    ],
+                );
+            }
+            "k_trellis_mm_moe_tiled" if self.experts == 128 => self.matrix()?,
+            "k_q4k_gemm_prefill" if self.parts == 1 => self.quant(false)?,
+            _ => return Err(BackendError::Binding),
+        };
+        let rows = if self.experts == 1 {
+            self.batch.div_ceil(8)
+        } else {
+            self.batch * self.parts
+        };
+        assert!(rows > 0);
+        assert!(tiles > 0);
+        Ok(Signature {
+            grid: [tiles * 32, rows, 1],
+            ..shape
+        })
     }
 }

@@ -52,10 +52,28 @@ pub fn compile(
     let mut kv = KvCache::new(&app.weights, app.config)?;
     let mut c = Commands::new(&app.weights)?;
     let bos = app.tokenizer.vocab.bos_token_id;
-    for id in std::iter::repeat_n(bos, usize::try_from(strip)?).chain(ids) {
-        c.prefill_token(&mut kv, id)?;
+    let all = std::iter::repeat_n(bos, usize::try_from(strip)?)
+        .chain(ids)
+        .collect::<Vec<_>>();
+    let mut done = 0;
+    for _ in 0..all.len() {
+        if done == all.len() {
+            break;
+        }
+        done += c.prefill(&mut kv, &all[done..])?;
     }
     kv.pack(&app.weights, strip, &name, &mut tmp)?;
+    let len = verify(&mut tmp, &fingerprint, n, &name)?;
+    tmp.persist_noclobber(output)?;
+    println!("Packed {} tokens in {} bytes", n.0, len);
+    Ok(())
+}
+fn verify(
+    tmp: &mut tempfile::NamedTempFile,
+    fingerprint: &[u8; 32],
+    n: Tokens,
+    name: &str,
+) -> Result<u64> {
     tmp.as_file().sync_all()?;
     tmp.rewind()?;
     let mut buf = vec![0; usize::try_from(MIB)?];
@@ -64,7 +82,7 @@ pub fn compile(
     let mut verifier = IkvVerifier::start(
         &buf[..HEADER_SIZE],
         major_metal_core::Bytes(len),
-        &fingerprint,
+        fingerprint,
     )?;
     for start in (IKV_HEADER_BYTES..len).step_by(buf.len()) {
         let block = &mut buf[..usize::try_from((len - start).min(MIB))?];
@@ -74,7 +92,5 @@ pub fn compile(
     let verified = verifier.finish(None)?;
     assert_eq!(verified.header().n_tokens, n);
     assert_eq!(verified.header().label, name);
-    tmp.persist_noclobber(output)?;
-    println!("Packed {} tokens in {} bytes", n.0, len);
-    Ok(())
+    Ok(len)
 }

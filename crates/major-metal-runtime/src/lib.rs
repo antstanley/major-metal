@@ -51,12 +51,14 @@ impl From<std::num::TryFromIntError> for Error {
     }
 }
 type Result<T> = std::result::Result<T, Error>;
+mod batching;
 mod compute;
 mod trellis_ops;
 pub use compute::*;
 mod cards;
 mod emeans;
 mod engine;
+mod prefill;
 mod sparse;
 pub use sparse::*;
 mod kv_cache;

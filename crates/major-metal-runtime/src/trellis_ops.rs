@@ -64,46 +64,59 @@ impl Commands<'_> {
         let moe = stem.ends_with("exps");
         let (mut args, out) = self.matrix_args(stem, group, batch, io, moe)?;
         args.length = codes.extent_bytes.0;
-        let rot = |input: &BufferBinding| {
+        let rot = |x: &BufferBinding| {
             [
-                input.clone(),
+                x.clone(),
                 signs.clone(),
                 scales.clone(),
                 tile.clone(),
                 ids.clone(),
             ]
         };
-        let op = if moe {
-            "k_trellis_rot_in_grp"
-        } else {
-            "k_trellis_rot_in"
-        };
+        let op = rotation(moe, true);
         let rotated = self.op(op, args, &rot(x))?;
         let kernel = projection(group, moe, batch, stem);
-        let y = self.op(
-            kernel,
-            args,
-            &[
-                rotated,
-                codes,
-                tile.clone(),
-                weight("gamma")?,
-                weight("scale")?,
-                self.model.tensor("output.trellis_lut")?,
-                rbs,
-                ids.clone(),
-            ],
-        )?;
+        let inputs = [
+            rotated,
+            codes,
+            tile.clone(),
+            weight("gamma")?,
+            weight("scale")?,
+            self.model.tensor("output.trellis_lut")?,
+            rbs,
+            ids.clone(),
+        ];
+        let y = if !moe
+            && group.is_none()
+            && batch >= MOE_TILE_SIMT_THRESHOLD
+            && batch.is_multiple_of(8)
+        {
+            self.dense_tile(args, &inputs)?
+        } else {
+            self.op(kernel, args, &inputs)?
+        };
         if out == 1 {
             return Ok(y);
         }
         args.block = out;
-        let op = if moe {
-            "k_trellis_rot_out_grp"
-        } else {
-            "k_trellis_rot_out"
-        };
+        let op = rotation(moe, false);
         self.op(op, args, &rot(&y))
+    }
+    fn dense_tile(&mut self, a: Args, inputs: &[BufferBinding; 8]) -> Result<BufferBinding> {
+        let out = self.scratch(4 * u64::from(a.batch) * u64::from(a.height))?;
+        let start = self.cursor;
+        let weights = self.op("k_trellis_wdec_fp16", a, &inputs[1..7])?;
+        self.encode_into(
+            "k_trellis_gemm_f16",
+            a,
+            &[inputs[0].clone(), weights],
+            out.clone(),
+        )?;
+        // Metal tracks the next write after this weight tile's final read.
+        assert!(self.cursor > start);
+        assert!(out.offset_bytes.0 < start);
+        self.cursor = start;
+        Ok(out)
     }
     fn matrix_args(
         &self,
@@ -154,11 +167,21 @@ impl Commands<'_> {
         Ok((args, desc.rot_out))
     }
 }
+fn rotation(moe: bool, input: bool) -> &'static str {
+    match (moe, input) {
+        (true, true) => "k_trellis_rot_in_grp",
+        (true, false) => "k_trellis_rot_out_grp",
+        (false, true) => "k_trellis_rot_in",
+        (false, false) => "k_trellis_rot_out",
+    }
+}
 fn projection(group: Option<u32>, moe: bool, batch: u32, stem: &str) -> &'static str {
     if group.is_some() {
         "k_trellis_mm_head_b1"
     } else if moe {
-        if batch > ACTIVE_EXPERTS {
+        if batch >= MOE_TILE_SIMT_THRESHOLD * ACTIVE_EXPERTS {
+            "k_trellis_mm_moe_tiled"
+        } else if batch > ACTIVE_EXPERTS {
             "k_trellis_mm_moe_simt"
         } else {
             "k_trellis_mm_moe_b1"

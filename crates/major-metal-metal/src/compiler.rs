@@ -13,10 +13,10 @@ const SOURCE: &str = concat!(
     include_str!("../../../shaders/slab_lru.metal"),
     include_str!("../../../shaders/sparse_wht2.metal"),
     include_str!("../../../shaders/emeans_ivf.metal"),
-    include_str!("../../../shaders/trellis_prefill.metal"),
     include_str!("../../../shaders/quant_q4k.metal"),
     include_str!("../../../shaders/fwht.metal"),
-    include_str!("../../../shaders/trellis_decode.metal")
+    include_str!("../../../shaders/trellis_decode.metal"),
+    include_str!("../../../shaders/trellis_prefill.metal")
 );
 const KERNELS: &[&str] = &[
     "k_trellis_rot_in",
@@ -53,6 +53,10 @@ const KERNELS: &[&str] = &[
     "k_attn_prefill",
     "k_kv_wht4_pack",
     "k_argmax",
+    "k_q4k_gemm_prefill",
+    "k_trellis_wdec_fp16",
+    "k_trellis_gemm_f16",
+    "k_trellis_mm_moe_tiled",
     "k_slab_plan",
     "k_slab_gather_wht4",
     "k_attn_sparse_paged",
@@ -107,4 +111,28 @@ pub(crate) fn build(
         return Ok((MetalCapabilityTier::Metal4TensorOps, optional));
     }
     Ok((MetalCapabilityTier::Metal3Simdgroup, base))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires an OS with a Metal 4 compiler"]
+    fn optional_library() {
+        let gpu = MTLCreateSystemDefaultDevice().unwrap();
+        let opts = MTLCompileOptions::new();
+        opts.setLanguageVersion(MTLLanguageVersion::Version4_0);
+        let src = NSString::from_str(&format!("#define MAJOR_METAL_V4 1\n{SOURCE}"));
+        let result = gpu.newLibraryWithSource_options_error(&src, Some(&opts));
+        if let Err(e) = result {
+            panic!("Metal 4 compile failure: {e}")
+        }
+    }
+    #[test]
+    #[ignore = "requires an M5 or newer Apple GPU"]
+    fn tensor_pipelines() {
+        let gpu = MTLCreateSystemDefaultDevice().unwrap();
+        assert!(gpu.supportsFamily(MTLGPUFamily::Apple10));
+        assert_eq!(compile(&gpu, true).unwrap().len(), KERNELS.len());
+    }
 }

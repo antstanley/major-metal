@@ -67,6 +67,7 @@ pub struct KvCache {
     pub(crate) full: B,
     pub(crate) swa: B,
     pub(crate) prefix: Option<SharedPrefix>,
+    pub(crate) tile_offset: u64,
     pub(crate) tokens: Vec<u32>,
     pub(crate) slab: Option<crate::paged_slab::Slab>,
     pub(crate) sparse: Option<crate::sparse::Sparse>,
@@ -98,6 +99,7 @@ impl KvCache {
             full: allocate(model, group * 8)?,
             swa: allocate(model, group * 40)?,
             tokens: Vec::new(),
+            tile_offset: 0,
             slab: None,
             sparse: None,
             prefix: None,
@@ -105,7 +107,7 @@ impl KvCache {
     }
     #[must_use]
     pub fn len(&self) -> u64 {
-        self.tokens.len() as u64 + self.prefix.as_ref().map_or(0, |p| p.count)
+        self.tokens.len() as u64 + self.tile_offset + self.prefix.as_ref().map_or(0, |p| p.count)
     }
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -187,7 +189,7 @@ impl KvCache {
     }
     fn position(&self, global: bool, pos: u64) -> (&B, u64, u64, u64) {
         assert!(pos < self.config.max_context_tokens.0);
-        assert_eq!(pos, self.tokens.len() as u64);
+        assert_eq!(pos, self.tokens.len() as u64 + self.tile_offset);
         if global {
             (&self.full, 8, pos + 1, pos)
         } else {
@@ -207,7 +209,7 @@ impl KvCache {
         kv: [B; 2],
         prefill: bool,
     ) -> Result<B> {
-        let pos = self.tokens.len() as u64;
+        let pos = self.tokens.len() as u64 + self.tile_offset;
         let (cache, slots, count, index) = self.position(layer.global, pos);
         let slot = u64::from(layer.slot.0);
         let row = self.config.kv_mode.row_bytes();

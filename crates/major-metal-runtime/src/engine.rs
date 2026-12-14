@@ -12,13 +12,13 @@ fn args() -> Args {
     }
 }
 
-struct History {
-    completed: Vec<B>,
-    current: B,
-    previous: Vec<B>,
+pub(crate) struct History {
+    pub(crate) completed: Vec<B>,
+    pub(crate) current: B,
+    pub(crate) previous: Vec<B>,
 }
 impl History {
-    fn advance(&mut self, layer: Layer) -> Result<()> {
+    pub(crate) fn advance(&mut self, layer: Layer) -> Result<()> {
         if layer.physical == 6 && layer.pass > 1 {
             if self.completed.len() != 3 {
                 return Err(Error::InvalidConfig);
@@ -31,7 +31,7 @@ impl History {
         assert!(self.previous.len() <= 2);
         Ok(())
     }
-    fn inputs(&self) -> Vec<B> {
+    pub(crate) fn inputs(&self) -> Vec<B> {
         let mut v = self.completed.clone();
         v.push(self.current.clone());
         v
@@ -39,7 +39,7 @@ impl History {
 }
 
 impl Commands<'_> {
-    fn depth(&mut self, key: &str, inputs: &[B], heads: u32) -> Result<B> {
+    pub(crate) fn depth(&mut self, key: &str, inputs: &[B], heads: u32) -> Result<B> {
         if inputs.is_empty() || inputs.len() > 5 {
             return Err(Error::InvalidConfig);
         }
@@ -56,7 +56,7 @@ impl Commands<'_> {
             &bindings,
         )
     }
-    fn norm(&mut self, input: &B, key: &str) -> Result<B> {
+    pub(crate) fn norm(&mut self, input: &B, key: &str) -> Result<B> {
         self.op(
             "k_rms",
             Args {
@@ -66,7 +66,7 @@ impl Commands<'_> {
             &[input.clone(), self.model.tensor(key)?],
         )
     }
-    fn control(
+    pub(crate) fn control(
         &mut self,
         prefix: &str,
         axis: &str,
@@ -95,7 +95,7 @@ impl Commands<'_> {
         let gain = self.quant(&key("gain"), &low, x, 1)?;
         self.op("k_loop_ctrl", args(), &[x.clone(), m, forget, gain])
     }
-    fn sources(&mut self, l: Layer, h: &History, msg: Option<&B>) -> Result<[B; 3]> {
+    pub(crate) fn sources(&mut self, l: Layer, h: &History, msg: Option<&B>) -> Result<[B; 3]> {
         let key = format!("blk.{}", l.physical);
         let x = if l.physical == 0 {
             h.current.clone()
@@ -230,7 +230,7 @@ impl Commands<'_> {
         assert_eq!(h.current.extent_bytes.0, E_BYTES);
         Ok(())
     }
-    fn head(&mut self, h: &History) -> Result<B> {
+    pub(crate) fn head(&mut self, h: &History) -> Result<B> {
         let x = self.depth("output_res_query.weight", &h.inputs(), 1)?;
         let x = self.norm(&x, "output_norm.weight")?;
         match self.model.manifest.weight_family {
