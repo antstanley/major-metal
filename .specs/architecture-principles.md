@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** Repo-wide
 
-This page defines repository policy for crate ownership, dependency direction, device tiers and clean-room development. The workspace, GPU adapter and binaries are absent from this branch. The rules below specify requirements for code changes. [Development guidelines](development-guidelines.md) cover coding and test discipline.
+This page defines repository policy for crate ownership, dependency direction, device tiers and clean-room development. The rules below specify requirements for code changes. [Development guidelines](development-guidelines.md) cover coding and test discipline.
 
 ---
 
@@ -140,6 +140,6 @@ Per-package specifications layer under `.specs/<package>/specs/` (indexed in [`.
 
 **Open questions**
 
-- *Implementation evidence.* Which reference artifacts and device runs establish format compatibility, greedy parity and the memory combinations that fit the `8 GB` baseline? No runtime or parity results exist in this branch.
+- *Implementation evidence.* Which reference artifacts and device runs establish format compatibility, greedy parity and the memory combinations that fit the `8 GB` baseline? See the [M2 checks and remaining validation](../docs/validation.md).
 - *HTTP server dependency.* Should `major-metal-cli` implement a minimal zero-dependency `std::net::TcpListener` HTTP/1.1 + SSE parser (matching `inky-lambda`'s tiny binary footprint) or adopt a small audited crate such as `tiny_http` or `axum`?
 - *Error derivation crate.* Should crates outside the `std`-only core adopt `thiserror` or implement `Display` and `std::error::Error` by hand?

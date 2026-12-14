@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** Not started. This page is the design contract for code that is not yet on the branch. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** Implemented across core, format and text. The published Majorana-1S file is covered by live tests. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in [`01-domain-model.md`](01-domain-model.md).
 

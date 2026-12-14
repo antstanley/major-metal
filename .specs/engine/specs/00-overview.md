@@ -4,7 +4,7 @@
 
 **Read first:** This spec set layers on top of [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Global layering, `#![forbid(unsafe_code)]` boundaries, Tiger Style rules, and clean-room licensing are defined there and not restated here.
 
-This page is the entry point for the Apple Silicon inference engine specification. Pages 01–06 are design contracts for code that is not yet on the branch. The scope table records the implementation status of each area.
+This page is the entry point for the Apple Silicon inference engine specification. Pages 01–06 define the contracts for the Rust workspace and embedded Metal shaders. The scope table records the implementation status of each area.
 
 ---
 
@@ -67,10 +67,10 @@ Architecture policy + development rules + shared schema
 | Area | Current branch state | Specification |
 |---|---|---|
 | Repo-wide architecture & coding policy | Adopted | [Architecture](../../architecture-principles.md) and [development](../../development-guidelines.md) |
-| Domain model, GGUF/trellis loader, tokenizer, memory budget | Not yet implemented | [`01-domain-model.md`](01-domain-model.md), [`02-gguf-and-tokenizer.md`](02-gguf-and-tokenizer.md) |
-| Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness | Not yet implemented | [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md) |
-| `WHT-KV4`, Lossless #3 sparse, 4L/IVF, `IKV1` cartridges, `Router v2` Macro-RAG | Not yet implemented | [`04-kv-sparse-and-ikv.md`](04-kv-sparse-and-ikv.md), [`05-macro-rag-and-router.md`](05-macro-rag-and-router.md) |
-| CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard | Not yet implemented | [`06-cli-and-http-server.md`](06-cli-and-http-server.md) |
+| Domain model, GGUF/trellis loader, tokenizer, memory budget | Implemented, Majorana-1S fixture checked | [`01-domain-model.md`](01-domain-model.md), [`02-gguf-and-tokenizer.md`](02-gguf-and-tokenizer.md) |
+| Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness | Implemented, M2 tested. Larger models and M5 execution pending | [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md) |
+| `WHT-KV4`, Lossless #3 sparse, 4L/IVF, `IKV1` cartridges, `Router v2` Macro-RAG | Implemented, local cartridge round trips tested. Independent writer validation pending | [`04-kv-sparse-and-ikv.md`](04-kv-sparse-and-ikv.md), [`05-macro-rag-and-router.md`](05-macro-rag-and-router.md) |
+| CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard | Implemented, M2 loopback and pressure tests | [`06-cli-and-http-server.md`](06-cli-and-http-server.md) |
 
 ---
 
@@ -83,7 +83,7 @@ Architecture policy + development rules + shared schema
 
 **Decisions**
 
-- *Design-first canonical pages.* **Wrote pages 01–06 as canonical design before implementation.** The owner chose one canonical home for the design over holding it in pending change specs. Each page carries an `Implementation` line and the scope summary records status, so no page claims shipped code. The "absent from this branch" statements on the global pages stay until the corresponding code lands.
+- *Design-first canonical pages.* Each page carries an implementation line. [Validation notes](../../../docs/validation.md) record the test inputs, measured results and remaining hardware checks.
 - *Model scope.* **One specification for trellis and block quantization.** Their common loop topology motivates shared contracts. Cartridge interoperability needs independent verification.
 
 **Open questions**

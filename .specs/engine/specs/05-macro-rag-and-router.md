@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** Not started. This page is the design contract for code that is not yet on the branch. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** The runtime and format crates implement the local IRX1 profile. Multi-million-token corpus sizing remains unverified. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). KV cartridges and sparse attention live in [`04-kv-sparse-and-ikv.md`](04-kv-sparse-and-ikv.md).
 

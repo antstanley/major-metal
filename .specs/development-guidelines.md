@@ -4,7 +4,7 @@
 
 These are the rules of the road for everyone — humans and AI agents — writing code in `major-metal`. The discipline rests on four pillars: **Tiger Style** defensive engineering (safety, performance, developer experience — in that order), **safe Rust** with `#![forbid(unsafe_code)]` outside the isolated Metal/OS adapter, **explicit bounds** on every resource and loop, and **jujutsu (`jj`)** version control.
 
-These are adopted requirements for Rust and MSL code changes. The branch contains no Cargo workspace, shaders, generated code, hooks or CI workflows. Local tool availability does not establish enforcement.
+These are adopted requirements for Rust and MSL code changes. The Cargo workspace and shaders use local verification. Local tool availability does not establish enforcement.
 
 ---
 
@@ -159,7 +159,7 @@ Reaching a limit is an **observable event**: log it in structured form, incremen
 
 ### Testing
 
-- `cargo nextest run` is the adopted test runner once Rust crates exist.
+- `cargo nextest run` is the adopted test runner.
 - **Test pyramid.**
   1. In-module unit tests for pure math, binary decoders, memory budgeting, and state machines.
   2. Integration tests in each crate's `tests/` exercising `major-metal-runtime` against a deterministic safe-Rust in-memory mock `ComputeBackend`.
@@ -265,7 +265,7 @@ A code change is done when:
 
 **Open questions**
 
-- *Toolchain configuration.* Which stable toolchain pin or MSRV should accompany the first workspace, `rustfmt.toml` with `max_width = 100` and the workspace lint tables? None is checked in.
-- *Enforcement wiring (hooks and CI).* Neither pre-push hooks (`fmt`, `clippy`, `nextest`, Conventional Commits check) nor GitHub Actions workflows (macOS Apple Silicon runner) are wired yet — which runner tier and hook mechanism (for example, a `jj` push wrapper or Git pre-push hook) should enforce them once the workspace is created?
+- *Toolchain configuration.* The workspace declares Rust 1.100 and uses a 100-column rustfmt limit. Should a toolchain file pin an exact patch version?
+- *Enforcement wiring (hooks and CI).* Neither pre-push hooks (`fmt`, `clippy`, `nextest`, Conventional Commits check) nor GitHub Actions workflows (macOS Apple Silicon runner) are wired yet — which runner tier and hook mechanism (for example, a `jj` push wrapper or Git pre-push hook) should enforce them for this workspace?
 - *MSL verification.* The MSL rules apply Tiger Style by analogy because the guidelines skill has no MSL template. Which CI hosts should verify runtime compilation with `MTLDevice::newLibraryWithSource` and run GPU parity tests?
-- *Clippy strictness opt-outs.* Which pedantic clippy lints (such as `cast_precision_loss` in FP32/FP16 inference math) should be explicitly allowed in `clippy.toml` once the first crate compiles?
+- *Clippy strictness opt-outs.* Which pedantic clippy lints (such as `cast_precision_loss` in FP32/FP16 inference math) should be explicitly allowed in `clippy.toml`?

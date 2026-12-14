@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** Not started. This page is the design contract for code that is not yet on the branch. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** The CLI provides all seven commands. The loopback integration test exercises the six HTTP routes. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in [`01-domain-model.md`](01-domain-model.md), Metal runtime in [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md), and Macro-RAG pool in [`05-macro-rag-and-router.md`](05-macro-rag-and-router.md).
 
@@ -138,5 +138,5 @@ crates/major-metal-metal/src/{pressure.rs}
 - *Generation and API requests.* **Give each endpoint its own boundary types.** This keeps diagnostic telemetry separate from the versioned response formats.
 
 **Open questions**
-- *CLI parser crate.* Should `major-metal-cli` use a zero-dependency hand-written argument parser (strictly matching `inky-lambda`'s tiny compile footprint) or `clap` with derive macros?
+- *CLI parser crate.* The CLI uses `clap` derive for typed values and flag conflicts.
 - *Optional bearer token auth.* If `--allow-remote` is passed, should `--api-key-env` be required so remote binds never run unauthenticated?

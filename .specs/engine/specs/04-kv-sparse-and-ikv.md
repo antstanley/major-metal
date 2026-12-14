@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** Not started. This page is the design contract for code that is not yet on the branch. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** The runtime and format crates implement the local IKV1 profile. Independent writer verification remains open. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in [`01-domain-model.md`](01-domain-model.md) and Metal execution in [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md).
 
@@ -43,7 +43,7 @@ This component does **not** own: multi-chunk corpus routing or disk/RAM LRU chun
 
 ### Configuration and entities
 
-- **`KvCacheConfig`** selects `kv_mode`, positive `max_context_tokens`, `grow_step_tokens = 64` and a `kv_disk_spill` flag. Only FP16 supports disk spill. Its uncached reads share the admission and staging rules of page 05.
+- **`KvCacheConfig`** selects `kv_mode`, positive `max_context_tokens`, `grow_step_tokens = 64` and a `kv_disk_spill` flag. Only FP16 supports disk spill. Its uncached reads share the admission and staging rules of page 05. The CLI enables it with `--kv-disk-spill --sparse` for an unmounted generation lane. The `SpillFile` port extends `CartridgeReader` with exact, sequential page appends to private storage.
 - **`SparseIndexConfig`**: selects `enabled`, `page_tokens` (`128`), `top_k_pages` (`64`), `local_window_tokens` (`1024`), `pin_header_pages` (`2`), `leader_mode` (`full_8`, `basin_4`, `cross_pass_4`), `use_centroids`, and optional `ivf_clusters` / `ivf_nprobe`.
 - **`IkvCartridgeHeader`** (`ikv_`) describes a validated `4096`-byte header. Fields are `magic` (`IKV1` plus four zero bytes), `version = 1`, `kv_mode`, `n_tokens` after stripping, `swa_len`, `bos_stripped`, `n_swa = 40`, `n_full = 8`, `row_bytes`, `content_hash_u64`, section offsets `kv_full_off`, `kv_swa_off`, `cs_off`, `toks_off` and a nonempty `label` up to `256` UTF-8 bytes.
 - **`SharedPrefixMount`** (`pfx_`) identifies an immutable mount by `cartridge_id` (`ikv_`), `prefix_tokens`, `prefix_vram_bytes` and `shared_lanes_count` (`1..=16`). A mount retains the underlying data until all lanes and in-flight batches release it. The prefix length must match the validated cartridge.
