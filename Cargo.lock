@@ -237,6 +237,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "major-metal-runtime"
+version = "0.1.0"
+dependencies = [
+ "major-metal-core",
+ "major-metal-format",
+ "proptest",
+]
+
+[[package]]
 name = "major-metal-text"
 version = "0.1.0"
 dependencies = [

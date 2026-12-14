@@ -1,0 +1,53 @@
+//! Device-independent scheduler, weighted inference, KV cache and retrieval.
+//! The only interface to Metal or storage is a safe core port.
+#![forbid(unsafe_code)]
+mod parity;
+mod sampler;
+mod schedule;
+pub use major_metal_format::{Directory, Gguf, Tensor, parse_gguf, parse_named};
+pub use parity::*;
+pub use sampler::*;
+pub use schedule::*;
+
+use major_metal_core::{
+    BudgetError, CoreError,
+    ports::{BackendError, StoreError},
+};
+/// Runtime failures preserve adapter types and never carry prompt content.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    InvalidConfig,
+    Context,
+    Limit,
+    NonFinite,
+    Reference,
+    Cancelled,
+    Busy,
+    Missing,
+    Provenance,
+    Corrupt,
+    Backend(BackendError),
+    Store(StoreError),
+    Core(CoreError),
+    Budget(BudgetError),
+    Format(major_metal_format::Error),
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "runtime: {self:?}")
+    }
+}
+impl std::error::Error for Error {}
+macro_rules! convert{
+ ($($ty:ty=>$v:ident),*)=>{$(
+ impl From<$ty> for Error{fn from(err:$ty)->Self{Self::$v(err)}}
+ )*}
+}
+convert!(BackendError=>Backend,StoreError=>Store,CoreError=>Core,BudgetError=>Budget,
+ major_metal_format::Error=>Format);
+impl From<std::num::TryFromIntError> for Error {
+    fn from(_: std::num::TryFromIntError) -> Self {
+        Self::Limit
+    }
+}
+type Result<T> = std::result::Result<T, Error>;
