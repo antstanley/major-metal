@@ -7,9 +7,23 @@ use std::collections::HashMap;
 pub(crate) type Pipelines = HashMap<&'static str, Object<dyn MTLComputePipelineState>>;
 const SOURCE: &str = concat!(
     include_str!("../../../shaders/common_abi.h"),
-    include_str!("../../../shaders/inkling_ops.metal")
+    include_str!("../../../shaders/inkling_ops.metal"),
+    include_str!("../../../shaders/fwht.metal"),
+    include_str!("../../../shaders/trellis_decode.metal")
 );
-const KERNELS: &[&str] = &["k_argmax"];
+const KERNELS: &[&str] = &[
+    "k_trellis_rot_in",
+    "k_trellis_rot_out",
+    "k_trellis_rot_in_grp",
+    "k_trellis_rot_out_grp",
+    "k_trellis_embed",
+    "k_trellis_mm_moe_simt",
+    "k_trellis_mm_hash_b1",
+    "k_trellis_mm_moe_b1",
+    "k_trellis_mm_head_b1",
+    "k_trellis_mm_dec_grp",
+    "k_argmax",
+];
 
 fn compile(device: &ProtocolDevice, accelerate: bool) -> Result<Pipelines> {
     let options = MTLCompileOptions::new();

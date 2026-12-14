@@ -14,3 +14,4 @@ major-metal-format.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+major-metal-metal = { path = "../major-metal-metal" }

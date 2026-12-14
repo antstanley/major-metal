@@ -83,7 +83,10 @@ impl ComputeBackend for Metal {
         self.transfer(h, offset, Transfer::Read(dst))
     }
     fn wrap_mmap_nocopy(&self, file: Arc<dyn MappedFile>) -> Result<BufferHandle> {
-        self.wrap(file)
+        self.wrap(file, &[])
+    }
+    fn wrap_mmap_tensors(&self, file: Arc<dyn MappedFile>, starts: &[u64]) -> Result<BufferHandle> {
+        self.wrap(file, starts)
     }
     fn begin_command_batch(&self) -> Result<CommandBatchId> {
         let mut batches = self.lock()?;

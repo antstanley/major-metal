@@ -11,9 +11,11 @@ use std::{
 
 pub(crate) struct Allocation {
     pub raw: Object<dyn MTLBuffer>,
+    windows: Vec<(usize, Object<dyn MTLBuffer>)>,
     pub mapping: Option<Arc<dyn MappedFile>>,
     pub logical: Bytes,
     pub owner: u64,
+    pub access: AtomicU64,
     charge: Charge,
 }
 struct Charge {
@@ -34,7 +36,7 @@ impl Metal {
             .rounded(len)
             .map_err(|_| BackendError::Bounds)?
             .0;
-        if n == 0 || n > self.gpu.maxBufferLength() as u64 {
+        if n == 0 {
             return Err(BackendError::Allocation);
         }
         self.live
@@ -53,6 +55,9 @@ impl Metal {
         Bytes(self.live.load(Ordering::Acquire))
     }
     pub(crate) fn shared(&self, logical: Bytes) -> Result<BufferHandle> {
+        if logical.0 > self.gpu.maxBufferLength() as u64 {
+            return Err(BackendError::Allocation);
+        }
         let charge = self.reserve(logical)?;
         let len = usize::try_from(charge.bytes).map_err(|_| BackendError::Bounds)?;
         let raw = self
@@ -64,12 +69,14 @@ impl Metal {
         Ok(BufferHandle(Arc::new(Allocation {
             raw,
             mapping: None,
+            windows: Vec::new(),
             logical,
             owner: self.owner,
+            access: AtomicU64::new(0),
             charge,
         })))
     }
-    pub(crate) fn wrap(&self, file: Arc<dyn MappedFile>) -> Result<BufferHandle> {
+    pub(crate) fn wrap(&self, file: Arc<dyn MappedFile>, starts: &[u64]) -> Result<BufferHandle> {
         let backing = (&*file as &dyn std::any::Any)
             .downcast_ref::<Mapping>()
             .ok_or(BackendError::Mapping)?;
@@ -86,24 +93,38 @@ impl Metal {
         }
         assert!(len >= backing.data.len());
         assert!(len - backing.data.len() < page as usize);
-        // SAFETY: Only our unlinked read-only mmap qualifies. Darwin backs the partial
-        // last page, but all CPU and shader spans are restricted to logical bytes.
-        // Allocation drops the Metal buffer before its mapping. Batches retain both.
-        let raw = unsafe {
-            self.gpu
-                .newBufferWithBytesNoCopy_length_options_deallocator(
-                    ptr.cast(),
-                    len,
-                    MTLResourceOptions::StorageModeShared,
-                    None,
-                )
+        let max = self.gpu.maxBufferLength();
+        let page = page as usize;
+        let ranges = segments(starts, max, len, page)?;
+        let view = |start: usize, size: usize| -> Result<Object<dyn MTLBuffer>> {
+            assert!(start.is_multiple_of(page));
+            assert!(size <= len - start);
+            // SAFETY: Darwin backs each page of this private, unlinked APFS clone.
+            // The last view may include page padding. Logical bounds exclude it
+            // from every access. All read-only views drop before their mapping.
+            unsafe {
+                self.gpu
+                    .newBufferWithBytesNoCopy_length_options_deallocator(
+                        ptr.add(start).cast(),
+                        size,
+                        MTLResourceOptions::StorageModeShared,
+                        None,
+                    )
+            }
+            .ok_or(BackendError::Mapping)
+        };
+        let raw = view(0, ranges[0].1)?;
+        let mut windows = Vec::new();
+        for &(start, n) in &ranges[1..] {
+            windows.push((start, view(start, n)?));
         }
-        .ok_or(BackendError::Mapping)?;
         Ok(BufferHandle(Arc::new(Allocation {
             raw,
             mapping: Some(file),
+            windows,
             logical,
             owner: self.owner,
+            access: AtomicU64::new(0),
             charge,
         })))
     }
@@ -115,7 +136,7 @@ impl Metal {
             return Err(BackendError::Binding);
         }
         assert!(a.logical.0 <= a.charge.bytes);
-        assert_eq!(a.charge.bytes, a.raw.length() as u64);
+        assert!(a.charge.bytes >= a.raw.length() as u64);
         Ok(a)
     }
     pub(crate) fn transfer(
@@ -137,6 +158,13 @@ impl Metal {
             .range(Bytes(n as u64), a.logical)
             .map_err(|_| BackendError::Bounds)?;
         if a.mapping.is_some() && matches!(transfer, Transfer::Write(_)) {
+            return Err(BackendError::Binding);
+        }
+        if let Some(file) = &a.mapping {
+            if let Transfer::Read(dst) = transfer {
+                dst.copy_from_slice(&file.as_slice()[range]);
+                return Ok(());
+            }
             return Err(BackendError::Binding);
         }
         assert!(range.end <= a.raw.length());
@@ -165,3 +193,53 @@ unsafe impl Send for Allocation {}
 // SAFETY: Allocation never exposes the buffer or contents to callers. The device
 // rejects foreign handles and checks for GPU conflicts under the same lock.
 unsafe impl Sync for Allocation {}
+
+impl Allocation {
+    pub(crate) fn resolve(&self, slot: &BufferBinding) -> Result<(&Object<dyn MTLBuffer>, usize)> {
+        let r = slot
+            .offset_bytes
+            .range(slot.extent_bytes, self.logical)
+            .map_err(|_| BackendError::Bounds)?;
+        if r.end <= self.raw.length() {
+            return Ok((&self.raw, r.start));
+        }
+        for (base, view) in &self.windows {
+            if r.start >= *base && r.end - base <= view.length() {
+                assert!(r.start - base < view.length());
+                assert!(self.mapping.is_some());
+                return Ok((view, r.start - base));
+            }
+        }
+        Err(BackendError::Bounds)
+    }
+}
+
+/// GPU views overlap by at most one read-only page at a tensor boundary.
+/// Account for physical pages once even though the device has two addresses.
+fn segments(starts: &[u64], max: usize, len: usize, page: usize) -> Result<Vec<(usize, usize)>> {
+    if max < page || !max.is_multiple_of(page) || starts.len() > 8192 || !starts.is_sorted() {
+        return Err(BackendError::Bounds);
+    }
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    while len - start > max {
+        let end = start + max;
+        let split = starts.partition_point(|n| *n <= end as u64);
+        let boundary = if starts.is_empty() {
+            end
+        } else {
+            let i = split.checked_sub(1).ok_or(BackendError::Bounds)?;
+            usize::try_from(starts[i]).map_err(|_| BackendError::Bounds)?
+        };
+        let next = boundary / page * page;
+        if next <= start || pieces.len() >= 8192 {
+            return Err(BackendError::Bounds);
+        }
+        assert!(boundary <= end);
+        assert!(next > start);
+        pieces.push((start, boundary.next_multiple_of(page) - start));
+        start = next;
+    }
+    pieces.push((start, len - start));
+    Ok(pieces)
+}

@@ -264,6 +264,7 @@ version = "0.1.0"
 dependencies = [
  "major-metal-core",
  "major-metal-format",
+ "major-metal-metal",
  "proptest",
 ]
 

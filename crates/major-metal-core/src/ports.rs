@@ -85,6 +85,15 @@ pub trait ComputeBackend: Send + Sync {
         &self,
         file: std::sync::Arc<dyn MappedFile>,
     ) -> Result<BufferHandle, BackendError>;
+    /// Supply tensor boundaries so devices can split a large mapping without
+    /// crossing a matrix. Backends without a per-view size limit need no split.
+    fn wrap_mmap_tensors(
+        &self,
+        file: Arc<dyn MappedFile>,
+        _starts: &[u64],
+    ) -> Result<BufferHandle, BackendError> {
+        self.wrap_mmap_nocopy(file)
+    }
     fn begin_command_batch(&self) -> Result<CommandBatchId, BackendError>;
     fn encode_dispatch(
         &self,

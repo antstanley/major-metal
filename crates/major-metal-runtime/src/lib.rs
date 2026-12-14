@@ -51,3 +51,6 @@ impl From<std::num::TryFromIntError> for Error {
     }
 }
 type Result<T> = std::result::Result<T, Error>;
+mod compute;
+mod trellis_ops;
+pub use compute::*;
