@@ -99,7 +99,8 @@ fn message(v: &Value) -> Http<ChatTurn> {
     for call in group(v, "tool_calls")? {
         let f = function(call, true)?;
         let args = f["arguments"].as_str().ok_or(Failure::Bad)?;
-        json_cost(args.as_bytes())?;
+        // The outer JSON charge treats arguments as a single string.
+        // Their nested DOM is reserved in prepare before decoding here.
         if !serde_json::from_str::<Value>(args).is_ok_and(|a| a.is_object()) {
             return Err(Failure::Bad);
         }
@@ -288,12 +289,27 @@ fn input(v: &Value, kind: Kind, s: &Server, tools: &[Tool]) -> Http<(Vec<u32>, S
         .map_err(|_| Failure::Bad)?;
     Ok((tokens, query))
 }
+fn argument_cost(v: &Value) -> Http<u64> {
+    let mut total = 0u64;
+    for message in v["messages"].as_array().into_iter().flatten() {
+        for call in group(message, "tool_calls")? {
+            let raw = call["function"]["arguments"].as_str().ok_or(Failure::Bad)?;
+            total = total
+                .checked_add(json_cost(raw.as_bytes())?)
+                .ok_or(Failure::Capacity)?;
+        }
+    }
+    Ok(total)
+}
 pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Http<Job> {
     lease.charge(json_cost(body)?)?;
     let v: Value = serde_json::from_slice(body).map_err(|_| Failure::Bad)?;
     let sampling = sampling(&v, kind, &s.model)?;
     let stream = flag(&v, "stream", false)?;
     let mounted = flag(&v, "use_prefix", true)?;
+    if kind == Kind::Chat {
+        lease.charge(argument_cost(&v)?)?;
+    }
     let tools = tools(&v)?;
     let (prompt, query) = input(&v, kind, s, &tools)?;
     let n = prompt.len() as u64;
@@ -373,6 +389,8 @@ mod tests {
     #[test]
     fn strict_tools() {
         let call = json!({"type":"function","id":"a","function":{"name":"add","arguments":"{}"}});
+        let cost = argument_cost(&json!({"messages":[{"tool_calls":[call]}]})).unwrap();
+        assert_eq!(cost, json_cost(b"{}").unwrap());
         let answer =
             message(&json!({"role":"assistant","tool_calls":[call],"content":null})).unwrap();
         let tool = message(&json!({"role":"tool","tool_call_id":"a","content":"ok"})).unwrap();

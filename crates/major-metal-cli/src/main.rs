@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod admission;
 mod cli;
+mod error;
 mod handlers;
 mod http;
 mod load;
@@ -16,12 +17,12 @@ use major_metal_core::{limits::*, *};
 use major_metal_runtime::{Request, SamplingParams};
 use major_metal_text::{Effort, Reply};
 use std::io::{self, BufRead, Read, Write};
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+type Result<T> = std::result::Result<T, error::CliError>;
 fn main() -> std::process::ExitCode {
     match execute(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("major-metal failed with {e}");
+            eprintln!("{}", e.envelope());
             std::process::ExitCode::FAILURE
         }
     }

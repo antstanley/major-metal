@@ -4,7 +4,9 @@
 mod parity;
 mod sampler;
 mod schedule;
-pub use major_metal_format::{Directory, Gguf, Tensor, parse_gguf, parse_named};
+pub use major_metal_format::{
+    Directory, Error as FormatError, Gguf, Tensor, parse_gguf, parse_named,
+};
 pub use parity::*;
 pub use sampler::*;
 pub use schedule::*;

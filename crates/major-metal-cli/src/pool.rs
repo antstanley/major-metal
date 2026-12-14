@@ -118,7 +118,13 @@ fn build(opts: &Pool, dir: &std::path::Path, source: [u8; 32]) -> Result<()> {
         return Err("index already exists".into());
     }
     let mut paths = Vec::<PathBuf>::new();
-    for entry in std::fs::read_dir(&opts.ikv_dir)?.take(irx::CHUNKS_MAX + 1) {
+    for (n, entry) in std::fs::read_dir(&opts.ikv_dir)?
+        .take(irx::CHUNKS_MAX + 1)
+        .enumerate()
+    {
+        if n == irx::CHUNKS_MAX {
+            return Err("too many directory entries for the index".into());
+        }
         let path = entry?.path();
         if path.extension().is_some_and(|x| x == "ikv") {
             paths.push(path)

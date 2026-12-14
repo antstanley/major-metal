@@ -104,6 +104,9 @@ impl App {
         self.request_lane(true, None)
     }
     pub fn request_lane(&self, mounted: bool, active: Option<ActiveSet>) -> Result<Lane<'_>> {
+        if !self.recheck() {
+            return Err(rt::Error::Busy.into());
+        }
         if let Some(set) = active {
             let mut cfg = self.config;
             cfg.max_context_tokens =
