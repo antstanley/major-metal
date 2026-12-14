@@ -1,0 +1,194 @@
+use crate::Result;
+use clap::{Args, Parser, Subcommand};
+use major_metal_core::{limits::*, *};
+use major_metal_runtime::{KvCacheConfig, SamplingParams};
+use major_metal_text::Effort;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "major-metal",
+    version,
+    about = "Local Inkling inference for Apple Silicon"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: CliSubcommand,
+}
+#[derive(Subcommand)]
+pub enum CliSubcommand {
+    /// Generate a text continuation or a chat answer with --effort.
+    Run {
+        #[command(flatten)]
+        model: Model,
+        #[command(flatten)]
+        prompt: Prompt,
+        #[command(flatten)]
+        sample: Sample,
+        #[arg(long)]
+        effort: Option<Effort>,
+    },
+    /// Keep the context between input lines. Type /exit to leave.
+    Chat {
+        #[command(flatten)]
+        model: Model,
+        #[command(flatten)]
+        sample: Sample,
+        #[arg(long)]
+        system: Option<String>,
+        #[arg(long)]
+        hide_thinking: bool,
+        #[arg(long, default_value = "high")]
+        effort: Effort,
+    },
+    /// Measure cold load, prefill and decode with one or more lanes.
+    Bench {
+        #[command(flatten)]
+        model: Model,
+        #[command(flatten)]
+        prompt: Prompt,
+        #[arg(short='n',long,default_value_t=16,value_parser=count())]
+        max_tokens: u64,
+        #[arg(long,default_value_t=1,value_parser=lanes())]
+        lanes: u8,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare teacher-forced logits to the model family's reference dump.
+    Check {
+        #[command(flatten)]
+        model: Model,
+        #[arg(long = "ref")]
+        reference: PathBuf,
+        #[arg(long, default_value_t = 0.01)]
+        max_kl: f64,
+    },
+}
+pub fn count() -> clap::builder::RangedU64ValueParser {
+    clap::value_parser!(u64).range(1..=GENERATE_MAX_TOKENS_CAP)
+}
+pub fn lanes() -> clap::builder::RangedI64ValueParser<u8> {
+    clap::value_parser!(u8).range(1..=i64::from(BATCH_LANES_MAX))
+}
+#[derive(Args)]
+pub struct Model {
+    #[arg(short, long)]
+    pub model: PathBuf,
+    #[arg(short='c',long,default_value_t=1024,
+ value_parser=clap::value_parser!(u64).range(1..=CONTEXT_TOKENS_MAX))]
+    pub context: u64,
+    #[arg(long, conflicts_with = "kv8")]
+    pub kv4: bool,
+    #[arg(long)]
+    pub kv8: bool,
+}
+impl Model {
+    pub fn config(&self) -> KvCacheConfig {
+        let mode = if self.kv4 {
+            KvMode::WhtKv4
+        } else if self.kv8 {
+            KvMode::Kv8
+        } else {
+            KvMode::Fp16
+        };
+        assert!(self.context > 0);
+        assert!(!self.kv4 || !self.kv8);
+        KvCacheConfig {
+            kv_mode: mode,
+            max_context_tokens: Tokens(self.context),
+            kv_disk_spill: false,
+        }
+    }
+}
+#[derive(Args)]
+pub struct Prompt {
+    #[arg(short, long, conflicts_with = "file")]
+    pub prompt: Option<String>,
+    #[arg(short, long)]
+    pub file: Option<PathBuf>,
+}
+impl Prompt {
+    pub fn read(self, default: Option<&str>) -> Result<String> {
+        use std::io::Read;
+        let input = if let Some(path) = self.file {
+            let f = std::fs::File::open(path)?;
+            if f.metadata()?.len() > CLI_PROMPT_FILE_BYTES_MAX {
+                return Err("prompt file too large".into());
+            }
+            let mut s = String::new();
+            f.take(CLI_PROMPT_FILE_BYTES_MAX + 1)
+                .read_to_string(&mut s)?;
+            s
+        } else {
+            self.prompt
+                .or_else(|| default.map(String::from))
+                .ok_or("pass -p or -f")?
+        };
+        if input.is_empty() || input.len() as u64 > CLI_PROMPT_FILE_BYTES_MAX {
+            return Err("empty or oversized prompt".into());
+        }
+        assert!(!input.is_empty());
+        assert!(input.is_char_boundary(input.len()));
+        Ok(input)
+    }
+}
+#[derive(Args)]
+pub struct Sample {
+    #[arg(short='n',long,default_value_t=128,value_parser=count())]
+    pub max_tokens: u64,
+    #[arg(long, conflicts_with = "temp")]
+    greedy: bool,
+    #[arg(long)]
+    temp: Option<f32>,
+    #[arg(long, default_value_t = 1.)]
+    top_p: f32,
+    #[arg(long, default_value_t = 0)]
+    top_k: u32,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    #[arg(long, default_value_t = 0.)]
+    loopcd: f32,
+}
+impl Sample {
+    pub fn params(&self) -> Result<SamplingParams> {
+        let p = SamplingParams {
+            temperature: if self.greedy {
+                0.
+            } else {
+                self.temp.unwrap_or(1.)
+            },
+            top_p: self.top_p,
+            top_k: self.top_k,
+            seed: self.seed,
+            loopcd_omega: self.loopcd,
+        };
+        p.validate()?;
+        assert!(p.temperature >= 0.);
+        assert!(p.top_p > 0.);
+        Ok(p)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn conflicts() {
+        for pair in [
+            ["--kv8", "--kv4"],
+            ["-c", "0"],
+            ["--lanes", "17"],
+            ["-n", "65537"],
+            ["-f", "x"],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["mm", "bench", "-m", "x", "-p", "text"]
+                        .into_iter()
+                        .chain(pair)
+                )
+                .is_err()
+            );
+        }
+        assert!(Cli::try_parse_from(["mm", "run", "-m", "x", "-p", "hi", "--greedy"]).is_ok());
+    }
+}

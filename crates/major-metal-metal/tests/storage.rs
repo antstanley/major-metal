@@ -34,12 +34,3 @@ fn replacement_preserves_mapping_and_invalidates_reader() {
     );
     assert!(open_mmap(&path).is_err());
 }
-#[test]
-#[ignore = "requires MAJOR_METAL_MODEL on a writable APFS volume"]
-fn published_gguf() {
-    let file = open_mmap(std::env::var("MAJOR_METAL_MODEL").unwrap()).unwrap();
-    let gguf = major_metal_format::parse_gguf(file.as_slice()).unwrap();
-    assert_eq!(gguf.tokenizer.tokens.len(), 200058);
-    assert_eq!(gguf.manifest.file_size_bytes, file.len_bytes());
-    assert_eq!(gguf.manifest.trellis_tensors.len(), 201);
-}

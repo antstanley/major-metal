@@ -251,14 +251,13 @@ impl Commands<'_> {
             }
         }
     }
-    /// Materialize one token. If a device command fails, discard the lane before reuse.
-    pub fn forward(
+    fn record(
         &mut self,
         cache: &mut KvCache,
         id: u32,
         prefill: bool,
         omega: f32,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<(History, Option<B>)> {
         if id >= VOCAB || !(0.0..=2.).contains(&omega) {
             return Err(Error::InvalidConfig);
         }
@@ -283,6 +282,45 @@ impl Commands<'_> {
                 second = Some(self.head(&history)?);
             }
         }
+        Ok((history, second))
+    }
+    /// A prompt interior row needs its KV and convolution state only.
+    pub fn prefill_token(&mut self, cache: &mut KvCache, id: u32) -> Result<()> {
+        self.record(cache, id, true, 0.)?;
+        self.flush()?;
+        cache.tokens.push(id);
+        assert_eq!(cache.tokens.last(), Some(&id));
+        assert!(cache.len() <= cache.config.max_context_tokens.0);
+        Ok(())
+    }
+    pub(crate) fn next_token(
+        &mut self,
+        cache: &mut KvCache,
+        id: u32,
+        prefill: bool,
+        sampler: &mut Sampler,
+    ) -> Result<u32> {
+        let params = sampler.params();
+        if params.temperature > 0. || params.loopcd_omega > 0. {
+            return sampler.sample(&self.forward(cache, id, prefill, params.loopcd_omega)?);
+        }
+        let (history, second) = self.record(cache, id, prefill, 0.)?;
+        let logits = self.head(&history)?;
+        let token = self.greedy(logits)?;
+        cache.tokens.push(id);
+        assert!(second.is_none());
+        assert!(token < VOCAB);
+        Ok(token)
+    }
+    /// Materialize one token. If a device command fails, discard the lane before reuse.
+    pub fn forward(
+        &mut self,
+        cache: &mut KvCache,
+        id: u32,
+        prefill: bool,
+        omega: f32,
+    ) -> Result<Vec<f32>> {
+        let (history, second) = self.record(cache, id, prefill, omega)?;
         let out = self.head(&history)?;
         self.flush()?;
         let mut values = self.read(&out)?;

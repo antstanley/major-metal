@@ -58,3 +58,5 @@ mod engine;
 mod kv_cache;
 mod q4k_ops;
 pub use kv_cache::*;
+mod lanes;
+pub use lanes::*;

@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub struct Weights {
     pub(crate) gpu: Arc<dyn ComputeBackend>,
     pub(crate) handle: BufferHandle,
+    submit_guard: std::sync::Mutex<()>,
     pub directory: Directory,
     pub manifest: ModelManifest,
 }
@@ -29,6 +30,7 @@ impl Weights {
         Ok(Self {
             gpu,
             handle,
+            submit_guard: std::sync::Mutex::new(()),
             directory: model.directory,
             manifest: model.manifest,
         })
@@ -171,14 +173,10 @@ impl<'a> Commands<'a> {
         assert!(self.cursor <= self.size);
         Ok(())
     }
-    fn submit(&mut self) -> Result<Milliseconds> {
+    fn enqueue(&self, range: std::ops::Range<usize>) -> Result<CommandBatchId> {
         let gpu = &self.model.gpu;
-        if !self.data.is_empty() {
-            gpu.write_shared(&self.upload, Bytes(0), &self.data)?;
-        }
-        gpu.write_shared(&self.uniforms, Bytes(0), &self.params)?;
         let batch = gpu.begin_command_batch()?;
-        for (p, b) in &self.ops {
+        for (p, b) in &self.ops[range] {
             if let Err(err) = gpu.encode_dispatch(batch, p, b) {
                 gpu.discard_uncommitted(batch)?;
                 return Err(err.into());
@@ -188,11 +186,64 @@ impl<'a> Commands<'a> {
             gpu.discard_uncommitted(batch)?;
             return Err(err.into());
         }
-        Ok(gpu.wait_batch(batch)?)
+        Ok(batch)
+    }
+    fn submit(&self, split: bool) -> Result<Milliseconds> {
+        let gpu = &self.model.gpu;
+        if self.ops.is_empty() || (split && self.ops.len() < 2) {
+            return Err(Error::InvalidConfig);
+        }
+        if !self.data.is_empty() {
+            gpu.write_shared(&self.upload, Bytes(0), &self.data)?;
+        }
+        gpu.write_shared(&self.uniforms, Bytes(0), &self.params)?;
+        // Only the submit/drain interval is exclusive. Other lanes may record concurrently.
+        let _lock = self.model.submit_guard.lock().map_err(|_| Error::Busy)?;
+        let end = self.ops.len();
+        if !split {
+            return Ok(gpu.wait_batch(self.enqueue(0..end)?)?);
+        }
+        // Ordered on the same queue. Never enqueue a token beyond unobserved EOS.
+        let first = self.enqueue(0..end / 2)?;
+        let second = self.enqueue(end / 2..end);
+        let initial = gpu.wait_batch(first);
+        let last = gpu.wait_batch(second?);
+        initial?;
+        Ok(last?)
+    }
+    pub(crate) fn greedy(&mut self, logits: BufferBinding) -> Result<u32> {
+        let result = self.scratch(4)?;
+        if self.ops.len() >= OPS_MAX || logits.extent_bytes.0 < u64::from(VOCAB) * 4 {
+            return Err(Error::Limit);
+        }
+        let plan = KernelDispatchPlan {
+            id: DispatchId::generate(&SystemIds),
+            kernel_name: "k_argmax".into(),
+            grid_size: [32, 1, 1],
+            threadgroup_size: [32, 1, 1],
+            threadgroup_memory_bytes: Bytes(0),
+            buffer_binding_count: 2,
+        };
+        self.ops.push((plan, vec![result.clone(), logits]));
+        self.drain(true)?;
+        let mut bytes = [0; 4];
+        self.model
+            .gpu
+            .read_shared(&result.handle, result.offset_bytes, &mut bytes)?;
+        let id = u32::from_le_bytes(bytes);
+        if id >= VOCAB {
+            return Err(Error::NonFinite);
+        }
+        assert!(self.ops.is_empty());
+        assert!(id < PADDED_VOCAB);
+        Ok(id)
     }
     /// Drain before reading. Scratch bindings are invalidated by the next recording.
     pub fn flush(&mut self) -> Result<Milliseconds> {
-        let result = self.submit();
+        self.drain(false)
+    }
+    fn drain(&mut self, split: bool) -> Result<Milliseconds> {
+        let result = self.submit(split);
         self.ops.clear();
         self.data.clear();
         self.params.clear();

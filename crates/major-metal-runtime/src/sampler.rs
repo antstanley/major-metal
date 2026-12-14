@@ -85,6 +85,9 @@ impl Sampler {
             state: params.seed,
         })
     }
+    pub(crate) fn params(&self) -> SamplingParams {
+        self.params
+    }
     fn uniform(&mut self) -> f64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut n = self.state;

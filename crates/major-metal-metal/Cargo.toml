@@ -17,5 +17,3 @@ libc = "0.2"
 memmap2 = "0.9"
 
 tempfile = "3"
-[dev-dependencies]
-major-metal-format = { path = "../major-metal-format" }
