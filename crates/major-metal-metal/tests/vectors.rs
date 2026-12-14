@@ -83,3 +83,52 @@ fn split_top_k_exact_with_pins_and_partial_tail() {
         assert!(Args { height: 16, ..a }.signature("k_sparse_top").is_err());
     }
 }
+#[test]
+#[ignore = "requires Apple Silicon and Metal"]
+fn slab_gather_partial_page_and_reuse() {
+    let g = Metal::new(Bytes(48 * MIB)).unwrap();
+    let a = Args {
+        batch: 1,
+        width: 1,
+        height: 75,
+        tag: 128,
+        length: 2,
+        offset: 1,
+        ..Default::default()
+    };
+    let zero = buf(&g, &vec![0; 12288]);
+    let p = launch(&g, "k_slab_plan", a, &[zero.clone(), zero.clone()]);
+    let output = words(&g, p.clone());
+    assert_eq!(output[..16], [0; 16]);
+    let mut data = vec![0; 128 * 128];
+    data[8 * 128..16 * 128].fill(32);
+    let slab = launch(&g, "k_slab_gather_wht4", a, &[p.clone(), buf(&g, &data)]);
+    let out = launch(
+        &g,
+        "k_attn_sparse_paged",
+        a,
+        &[
+            zero.clone(),
+            zero.clone(),
+            buf(&g, &vec![0; 65536]),
+            zero.clone(),
+            buf(&g, &vec![0; 128 * 128]),
+            p,
+            slab,
+            zero.clone(),
+        ],
+    );
+    for value in words(&g, out) {
+        assert!((f32::from_bits(value) - 2. / 3.).abs() < 1e-5);
+    }
+    let tags = buf(
+        &g,
+        &output[16..]
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect::<Vec<_>>(),
+    );
+    let p = launch(&g, "k_slab_plan", Args { length: 3, ..a }, &[zero, tags]);
+    let words = words(&g, p);
+    assert_eq!(words[1], 1 << 31);
+}

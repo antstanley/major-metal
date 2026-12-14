@@ -141,6 +141,7 @@ impl Args {
             | "k_sparse_top"
             | "k_emeans_ivf"
             | "k_sparse_background" => self.sparse(name),
+            "k_slab_plan" | "k_slab_gather_wht4" | "k_attn_sparse_paged" => self.slab(name),
             "k_q4k_embed" => self.quant(true),
             "k_q4k_mm_dec" | "k_q4k_moe_dec" | "k_q6k_head" => self.quant(false),
             "k_attn_sparse" | "k_kv_wht4_pack" | "k_attn_swa_dec" | "k_attn_full_dec"
@@ -436,6 +437,73 @@ impl Args {
             "k_emeans_ivf" if clusters > 0 => {
                 Signature::groups(1, 8, 32, vec![8 * 4 * clusters, 12288, 8 * 512 * clusters])
             }
+            _ => Err(BackendError::Binding),
+        }
+    }
+}
+
+impl Args {
+    fn slab(&self, name: &str) -> Result<Signature> {
+        let n = u64::from(self.width);
+        let cap = u64::from(self.height);
+        let row = u64::from(self.tag);
+        let v3 = self.flags & 2 != 0;
+        let pin = u64::from(SLAB_RESERVED_PAGES);
+        let pages = self.length.div_ceil(SPARSE_PAGE_TOKENS);
+        if self.length > CONTEXT_TOKENS_MAX
+            || self.offset == 0
+            || self.offset >= self.length
+            || !(SLAB_PAGES_MIN + SLAB_RESERVED_PAGES..=SLAB_PAGES_MAX + SLAB_RESERVED_PAGES)
+                .contains(&self.height)
+            || n == 0
+            || n > cap
+            || n > pages
+            || self.width > SPARSE_TOP_K_PAGES_MAX + 11
+            || self.flags > 7
+            || self.flags & 1 == 0 && n != pages
+            || self.experts >= 8
+            || !matches!(row, 68 | 128 | 256)
+            || v3 && row != 68
+        {
+            return Err(BackendError::Bounds);
+        }
+        let slab =
+            8 * 128 * (pin * 2 * row + (cap - pin) * (row + if v3 { U3_ROW_BYTES } else { row }));
+        let plan = 8 * 8 * (n + cap);
+        let selected = if self.flags & 1 != 0 { 8 * 4 * n } else { 4 };
+        let tags = 8 * 8 * cap;
+        assert!(slab > 0);
+        assert!(plan > tags);
+        match name {
+            "k_slab_plan" => Signature::groups(1, 8, 32, vec![plan, selected, tags]),
+            "k_slab_gather_wht4" => {
+                let heads = self.param[0];
+                if heads > 8 || self.param[1] > 8 - heads || heads == 0 && self.param[1] != 0 {
+                    return Err(BackendError::Bounds);
+                }
+                let (count, src) = if heads == 0 {
+                    (8, self.offset * 128 * row)
+                } else {
+                    (heads, u64::from(heads) * n * 128 * 2 * row)
+                };
+                Signature::groups(self.width, count, 128, vec![slab, plan, src])
+            }
+            "k_attn_sparse_paged" => Signature::groups(
+                1,
+                24,
+                32,
+                vec![
+                    12288,
+                    12288,
+                    1536,
+                    65536,
+                    96,
+                    (self.length - self.offset) * 128 * row,
+                    plan,
+                    slab,
+                    if self.flags & 4 != 0 { 24 * 130 * 4 } else { 4 },
+                ],
+            ),
             _ => Err(BackendError::Binding),
         }
     }

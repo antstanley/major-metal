@@ -124,6 +124,9 @@ pub const HTTP_TOOL_COUNT_MAX: u32 = 128;
 pub const HTTP_OUTPUT_BYTES_MAX: u64 = 16_777_216;
 
 pub const SLAB_PAGES_MAX: u32 = 1024;
+/// Two pinned pages and up to nine local pages, including a partial last page.
+pub const SLAB_RESERVED_PAGES: u32 = 11;
+pub const U3_ROW_BYTES: u64 = 52;
 pub const TRELLIS_BIT_RATE_MAX: u8 = 4;
 pub const LOOPCD_OMEGA_MAX: f32 = 2.0;
 pub const LAYERS: u32 = 24;

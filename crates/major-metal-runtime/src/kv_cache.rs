@@ -68,6 +68,7 @@ pub struct KvCache {
     pub(crate) swa: B,
     pub(crate) prefix: Option<SharedPrefix>,
     pub(crate) tokens: Vec<u32>,
+    pub(crate) slab: Option<crate::paged_slab::Slab>,
     pub(crate) sparse: Option<crate::sparse::Sparse>,
 }
 /// Immutable device views can be cloned across lanes without duplicating the prefix.
@@ -97,6 +98,7 @@ impl KvCache {
             full: allocate(model, group * 8)?,
             swa: allocate(model, group * 40)?,
             tokens: Vec::new(),
+            slab: None,
             sparse: None,
             prefix: None,
         })
@@ -112,6 +114,10 @@ impl KvCache {
     pub(crate) fn grow(&mut self, c: &mut Commands<'_>) -> Result<()> {
         if self.len() >= self.config.max_context_tokens.0 {
             return Err(Error::Context);
+        }
+        if let Some(s) = &self.slab {
+            s.collect(c.model)?;
+            s.active.validate()?
         }
         self.index_completed(c.model)?;
         let n = (self.tokens.len() as u64 + 1).next_multiple_of(KV_GROW_STEP_TOKENS);
@@ -179,6 +185,20 @@ impl KvCache {
         c.copy(x, view(0)?)?;
         Ok(y)
     }
+    fn position(&self, global: bool, pos: u64) -> (&B, u64, u64, u64) {
+        assert!(pos < self.config.max_context_tokens.0);
+        assert_eq!(pos, self.tokens.len() as u64);
+        if global {
+            (&self.full, 8, pos + 1, pos)
+        } else {
+            (
+                &self.swa,
+                40,
+                (pos + 1).min(KV_SWA_WINDOW_TOKENS),
+                pos % KV_SWA_WINDOW_TOKENS,
+            )
+        }
+    }
     pub(crate) fn attention(
         &self,
         c: &mut Commands<'_>,
@@ -188,16 +208,7 @@ impl KvCache {
         prefill: bool,
     ) -> Result<B> {
         let pos = self.tokens.len() as u64;
-        let (cache, slots, count, index) = if layer.global {
-            (&self.full, 8, pos + 1, pos)
-        } else {
-            (
-                &self.swa,
-                40,
-                (pos + 1).min(KV_SWA_WINDOW_TOKENS),
-                pos % KV_SWA_WINDOW_TOKENS,
-            )
-        };
+        let (cache, slots, count, index) = self.position(layer.global, pos);
         let slot = u64::from(layer.slot.0);
         let row = self.config.kv_mode.row_bytes();
         let dest = region(cache, (index * slots + slot) * 16 * row, 16 * row)?;
@@ -218,11 +229,17 @@ impl KvCache {
         };
         c.encode_into("k_kv_wht4_pack", args, &kv, dest)?;
         let op = attention_kernel(prefill, layer.global);
-        let [q, r, bias, sink, placeholder] = input;
+        let selected = match &self.sparse {
+            Some(s) if layer.global => s.select(c, self.len() + 1, layer, &input[0], &input[3])?,
+            _ => None,
+        };
         if layer.global
-            && let Some(s) = &self.sparse
-            && let Some(p) = s.select(c, self.len() + 1, layer, &q, &sink)?
+            && let Some(s) = &self.slab
         {
+            return s.attend(c, args, input, cache, selected, prefill);
+        }
+        let [q, r, bias, sink, placeholder] = input;
+        if let Some(p) = selected {
             let mut inputs = vec![q, r, bias, sink, cache.clone(), prefix.clone(), p.ids];
             let flags = if let Some(bg) = p.background {
                 inputs.push(bg);

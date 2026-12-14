@@ -102,6 +102,9 @@ impl<'a> Lane<'a> {
             chunk,
         })
     }
+    pub fn slab_stats(&self) -> Result<Option<crate::SlabCacheStats>> {
+        self.kv.slab_stats(self.c.model)
+    }
     pub fn context(&self) -> &[u32] {
         &self.kv.tokens
     }

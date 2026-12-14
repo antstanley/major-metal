@@ -250,6 +250,15 @@ impl<'a> Commands<'a> {
         assert!(id < PADDED_VOCAB);
         Ok(id)
     }
+    /// Storage faults need a completion point without recycling any live activations.
+    pub(crate) fn checkpoint(&mut self) -> Result<()> {
+        self.submit(false)?;
+        self.ops.clear();
+        self.params.clear();
+        assert!(self.cursor <= self.size);
+        assert!(self.data.len() as u64 <= INPUT_BYTES);
+        Ok(())
+    }
     /// Drain before reading. Scratch bindings are invalidated by the next recording.
     pub fn flush(&mut self) -> Result<Milliseconds> {
         self.drain(false)

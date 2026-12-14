@@ -149,3 +149,82 @@ fn live_mount() {
     let b = commands.forward(&mut restored, 150770, false, 0.).unwrap();
     assert_eq!(a, b);
 }
+
+#[test]
+#[ignore = "requires a local GGUF, APFS and Metal"]
+fn live_paged() {
+    let w = load();
+    let config = KvCacheConfig {
+        kv_mode: KvMode::WhtKv4,
+        max_context_tokens: Tokens(64),
+        kv_disk_spill: false,
+    };
+    let mut original = KvCache::new(&w, config).unwrap();
+    let mut commands = Commands::new(&w).unwrap();
+    for id in [32269, 11] {
+        commands.prefill_token(&mut original, id).unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.ikv");
+    let mut file = std::fs::File::create(&path).unwrap();
+    original.pack(&w, 0, "demo", &mut file).unwrap();
+    drop(file);
+    let digest = ikv::digest(&std::fs::read(path).unwrap());
+    let data = test_index(digest);
+    let a = commands.forward(&mut original, 150770, false, 0.).unwrap();
+    let b = commands.forward(&mut original, 0, false, 0.).unwrap();
+    for pre in [false, true] {
+        let cfg = ChunkPoolConfig {
+            ikv_dir: ".".into(),
+            router_index_path: "router.idx".into(),
+            anchor_chunk_label: None,
+            top_chunks: 1,
+            max_active_tokens: Tokens(64),
+            ram_budget_bytes: Bytes(8 * MIB),
+            paged_slab_enabled: true,
+            slab_pages: Pages(64),
+            far_v_u3: true,
+            preload_chunks: pre,
+        };
+        let store = major_metal_metal::ApfsStore(dir.path().into());
+        let pool = CartridgePool::new(
+            cfg,
+            Router::load(&data).unwrap(),
+            Arc::new(store),
+            w.fingerprint(),
+            KvMode::WhtKv4,
+            SparseIndexConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut cache = pool
+            .select("foo", Tokens(2))
+            .unwrap()
+            .mount(&w, config)
+            .unwrap();
+        let x = commands.forward(&mut cache, 150770, false, 0.).unwrap();
+        assert!(a == x, "first step, preload={pre}");
+        let y = commands.forward(&mut cache, 0, false, 0.).unwrap();
+        assert!(b == y, "second step, preload={pre}");
+        let stats = cache.slab_stats(&w).unwrap().unwrap();
+        assert_eq!(stats.decode_slab_hits, 64);
+        assert_eq!(stats.decode_slab_misses, 64);
+    }
+}
+
+fn test_index(digest: [u8; 32]) -> Vec<u8> {
+    let chunk = irx::Chunk {
+        label: "demo".into(),
+        file: "a.ikv".into(),
+        digest,
+    };
+    let note = irx::Note {
+        filename: "test.md".into(),
+        chunk: 0,
+    };
+    let mut builder = IndexBuilder::new(vec![chunk], vec![note]).unwrap();
+    builder.add(0, "foo").unwrap();
+    builder.finish("example").unwrap()
+}

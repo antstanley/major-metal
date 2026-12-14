@@ -89,10 +89,10 @@ impl SparseIndexConfig {
 
 #[derive(Clone)]
 pub struct PrefixCards {
-    inner: Arc<Cards>,
-    rem: Arc<[u8]>,
-    owner: ModelId,
-    instance: major_metal_core::ports::BufferHandle,
+    pub(crate) inner: Arc<Cards>,
+    pub(crate) rem: Arc<[u8]>,
+    pub(crate) owner: ModelId,
+    pub(crate) instance: major_metal_core::ports::BufferHandle,
 }
 impl PrefixCards {
     pub fn build(w: &Weights, p: &SharedPrefix, cfg: SparseIndexConfig) -> Result<Self> {
