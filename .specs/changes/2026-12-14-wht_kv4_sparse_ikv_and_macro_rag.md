@@ -262,8 +262,8 @@ Merge after the domain and runtime proposals (pages 01–03). Paths for new page
 
 Replace the row for `2026-12-14-wht_kv4_sparse_ikv_and_macro_rag.md` with the following.
 
-> | `04-kv-sparse-and-ikv.md` | Canonical | KV formats, sparse attention and cartridge mounts |
-> | `05-macro-rag-and-router.md` | Canonical | Routing and paged retrieval |
+> | `04-kv-sparse-and-ikv.md` | Canonical (Draft) | KV formats, sparse attention and cartridge mounts |
+> | `05-macro-rag-and-router.md` | Canonical (Draft) | Routing and paged retrieval |
 
 ### `.specs/engine/specs/00-overview.md` → Scope summary (Modify)
 

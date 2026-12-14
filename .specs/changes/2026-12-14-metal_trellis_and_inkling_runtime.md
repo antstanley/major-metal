@@ -20,6 +20,8 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 |---|---|
 | Adds `.specs/engine/specs/03-metal-trellis-runtime.md` | Create Metal adapter, MSL kernel suite, `inkling2_loop` execution schedule, continuous batching, sampler, and parity harness spec |
 | [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `03-metal-trellis-runtime.md` |
+| [`.specs/architecture-principles.md`](../architecture-principles.md) | Remove the GPU adapter from the components listed as absent from the branch |
+| [`.specs/development-guidelines.md`](../development-guidelines.md) | Remove shaders from the artifacts listed as absent from the branch |
 | [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `MetalCapabilityTier`, `KernelDispatchPlan`, `SamplingParams`, `PrefillStats`, `DecodeStepStats`, `ParityReport` |
 
 ---
@@ -193,13 +195,25 @@ Merge after the domain, GGUF and tokenizer proposal (pages 01–02). Paths for n
 
 Replace the row for `2026-12-14-metal_trellis_and_inkling_runtime.md` with the following.
 
-> | `03-metal-trellis-runtime.md` | Canonical | Metal dispatch, scheduler, sampling and parity |
+> | `03-metal-trellis-runtime.md` | Canonical (Draft) | Metal dispatch, scheduler, sampling and parity |
 
 ### `.specs/engine/specs/00-overview.md` → Scope summary (Modify)
 
 Replace the row for `2026-12-14-metal_trellis_and_inkling_runtime.md` with the following.
 
 > | Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness | Implemented in `major-metal-core`, `major-metal-metal`, `major-metal-runtime` and `shaders/` | `03-metal-trellis-runtime.md` |
+
+### `.specs/architecture-principles.md` → opening paragraph (Modify)
+
+Remove `GPU adapter` from the sentence listing the components absent from the branch. After the pages 01–02 merge, the sentence then reads as follows.
+
+> The binaries are absent from this branch.
+
+### `.specs/development-guidelines.md` → opening paragraphs (Modify)
+
+Remove `shaders` from the sentence listing what the branch lacks. After the pages 01–02 merge, the sentence then reads as follows.
+
+> The branch contains no generated code, hooks or CI workflows.
 
 ### `.specs/engine/specs/canonical-types.schema.json` → `$defs` (Add)
 
@@ -326,7 +340,7 @@ The fragment uses Draft 2020-12. Structural validation precedes the semantic che
 ## Merge plan
 
 1. After implementation verification and `Implemented` status, create the declared new pages from their quoted blocks. Remove quote markers, stamp the merge date and rebase global links from `../` to `../../`. Rebase the engine schema to its local filename. Link only existing sibling pages and retain later page names as plain text until those pages exist.
-2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package.
+2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package. Apply the global-page blocks and stamp those pages with the merge date.
 3. Fold the fragment into the engine schema's `$defs` without overwrites. Validate all references, constraints and examples against the shared and combined schemas.
 4. Set this proposal to `Merged`, add `**Merged:** YYYY-MM-DD` and move it to `.specs/changes/merged/`. Rebase its relative links one directory deeper. Replace the pending index row with a history link.
 5. Check all links, package status rows and the dependency references of remaining proposals.

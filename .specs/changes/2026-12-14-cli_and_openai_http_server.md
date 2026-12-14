@@ -20,6 +20,8 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 |---|---|
 | Adds `.specs/engine/specs/06-cli-and-http-server.md` | Create CLI subcommand contract, OpenAI HTTP/SSE route table, bounded limits, and macOS memory-pressure lifecycle spec |
 | [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `06-cli-and-http-server.md` |
+| [`.specs/architecture-principles.md`](../architecture-principles.md) | Remove the statement that binaries are absent from the branch |
+| [`.specs/development-guidelines.md`](../development-guidelines.md) | Remove the pointer that places engine limit values under `.specs/changes/` |
 | [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `CliSubcommand`, `MemoryPressureState`, `GenerateRequest`, `GenerateResponse`, `ChatCompletionRequest`, `ChatCompletionChunk`, `ServerHealth`, `FunctionTool`, `FunctionCall`, `ChatMessage`, `CompletionRequest`, `ChatCompletionResponse`, `CompletionChunk`, `CompletionResponse`, `ModelList`, `ServerInfo`, `ApiError` |
 
 ---
@@ -175,13 +177,25 @@ Merge after the domain, runtime and retrieval proposals (pages 01–05). Paths f
 
 Replace the row for `2026-12-14-cli_and_openai_http_server.md` with the following.
 
-> | `06-cli-and-http-server.md` | Canonical | CLI, HTTP/SSE and pressure handling |
+> | `06-cli-and-http-server.md` | Canonical (Draft) | CLI, HTTP/SSE and pressure handling |
 
 ### `.specs/engine/specs/00-overview.md` → Scope summary (Modify)
 
 Replace the row for `2026-12-14-cli_and_openai_http_server.md` with the following.
 
 > | CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard | Implemented in `major-metal-cli`, `major-metal-core` and `major-metal-metal` | `06-cli-and-http-server.md` |
+
+### `.specs/architecture-principles.md` → opening paragraph (Remove)
+
+Remove `binaries` from the sentence listing the components absent from the branch. After the pages 01–05 merge no component remains, so delete the following sentence and keep the rest of the paragraph.
+
+> The binaries are absent from this branch.
+
+### `.specs/development-guidelines.md` → Limits and bounds (Modify)
+
+Remove the parenthetical `(proposed under .specs/changes/)` from the sentence that locates concrete limit values. The sentence then reads as follows.
+
+> The *existence* of a limit is non-negotiable; concrete values are engine concerns and live in the engine specification pages, not here.
 
 ### `.specs/engine/specs/canonical-types.schema.json` → `$defs` (Add)
 
@@ -544,7 +558,7 @@ The fragment uses Draft 2020-12. Structural validation precedes the semantic che
 ## Merge plan
 
 1. After implementation verification and `Implemented` status, create the declared new pages from their quoted blocks. Remove quote markers, stamp the merge date and rebase global links from `../` to `../../`. Rebase the engine schema to its local filename. Link only existing sibling pages and retain later page names as plain text until those pages exist.
-2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package.
+2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package. Apply the global-page blocks and stamp those pages with the merge date.
 3. Fold the fragment into the engine schema's `$defs` without overwrites. Validate all references, constraints and examples against the shared and combined schemas.
 4. Set this proposal to `Merged`, add `**Merged:** YYYY-MM-DD` and move it to `.specs/changes/merged/`. Rebase its relative links one directory deeper. Replace the pending index row with a history link.
 5. Check all links, package status rows and the dependency references of remaining proposals.

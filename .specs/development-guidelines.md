@@ -59,7 +59,7 @@ Validate at every boundary where data crosses from a place you do not control in
 - **Average two or more assertions per function** in cores: preconditions on entry, postconditions on exit, invariants in the middle. `assert!(true)` does not count.
 - **Pair assertions.** Check header alignment and the specified cartridge checksum on write and read. Verify BLAKE3 digests wherever the index format requires them.
 - **Assert positive and negative space** — what you expect, and what you do not. The boundary between the two is where overflow and off-by-one bugs live.
-- **Compile-time assertions** for ABI and layout invariants shared with Metal shaders: `const _: () = assert!(std::mem::size_of::<TrellisArgs>() == 64);`.
+- **Compile-time assertions** for ABI and layout invariants shared with Metal shaders: `const _: () = assert!(std::mem::size_of::<TrellisMmArgs>() == 64);`.
 - **Split compound assertions.** Write `assert!(a); assert!(b);` over `assert!(a && b);` so a failure points directly at the broken condition.
 - **No `unwrap()` or `expect()` in production paths.** Tests and one-off dev tools may use them; startup-only `expect()` is disallowed in library crates and requires an explicit error return instead.
 - **No `panic!` for control flow or untrusted input.** Untrusted files, malformed prompts, and Metal OOMs return typed `Result::Err`; panics signal violated internal programmer invariants only.
@@ -199,7 +199,7 @@ Reaching a limit is an **observable event**: log it in structured form, incremen
 
 ### Naming
 
-- `k_<domain>_<op>_<variant>` for `kernel void` entry points (for example, `k_trellis_mm_moe_dec`, `k_kv_wht4_pack`, `k_sparse_score_pages`).
+- `k_<domain>_<op>_<variant>` for `kernel void` entry points (for example, `k_trellis_mm_moe_b1`, `k_kv_wht4_pack`, `k_sparse_score_pages`).
 - `snake_case` with trailing units for locals and uniforms (`row_count`, `tile_bytes`, `page_count_max`).
 - `UPPER_SNAKE_CASE` with `MM_` prefix for compile-time preprocessor constants (`MM_EMBED_DIM`, `MM_PAGE_TOKENS`).
 

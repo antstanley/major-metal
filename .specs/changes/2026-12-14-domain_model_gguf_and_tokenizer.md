@@ -21,6 +21,8 @@ Memory admission must include weight mappings, runtime overhead, KV cache, stagi
 | Adds `.specs/engine/specs/01-domain-model.md` | Create engine domain model: ID scheme, core entities, relationships, session lifecycle, and query/access patterns |
 | Adds `.specs/engine/specs/02-gguf-and-tokenizer.md` | Create GGUF v3 / trellis loader, `MemoryBudget` planner, BPE tokenizer, and Inkling chat/tool codec spec |
 | [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `01-domain-model.md` and `02-gguf-and-tokenizer.md` |
+| [`.specs/architecture-principles.md`](../architecture-principles.md) | Remove the workspace from the components listed as absent from the branch |
+| [`.specs/development-guidelines.md`](../development-guidelines.md) | Remove the Cargo workspace from the artifacts listed as absent from the branch |
 | [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `AppleSiliconDevice`, `MemoryBudget`, `TrellisTensorDesc`, `QuantTensorDesc`, `ModelManifest`, `TokenizerVocab`, `ChatTurn`, `SessionState` |
 
 ---
@@ -362,14 +364,26 @@ This proposal establishes the base contracts. Paths for new pages are relative t
 
 Replace the row for `2026-12-14-domain_model_gguf_and_tokenizer.md` with the following.
 
-> | `01-domain-model.md` | Canonical | Domain entities and session lifecycle |
-> | `02-gguf-and-tokenizer.md` | Canonical | Loader, memory budget and tokenizer |
+> | `01-domain-model.md` | Canonical (Draft) | Domain entities and session lifecycle |
+> | `02-gguf-and-tokenizer.md` | Canonical (Draft) | Loader, memory budget and tokenizer |
 
 ### `.specs/engine/specs/00-overview.md` → Scope summary (Modify)
 
 Replace the row for `2026-12-14-domain_model_gguf_and_tokenizer.md` with the following.
 
 > | Domain model, GGUF/trellis loader, tokenizer, memory budget | Implemented in `major-metal-core`, `major-metal-format` and `major-metal-text` | `01-domain-model.md`, `02-gguf-and-tokenizer.md` |
+
+### `.specs/architecture-principles.md` → opening paragraph (Modify)
+
+Remove `workspace` from the sentence listing the components absent from the branch. The sentence then reads as follows.
+
+> The GPU adapter and binaries are absent from this branch.
+
+### `.specs/development-guidelines.md` → opening paragraphs (Modify)
+
+Remove `Cargo workspace` from the sentence listing what the branch lacks. The sentence then reads as follows.
+
+> The branch contains no shaders, generated code, hooks or CI workflows.
 
 ### `.specs/engine/specs/canonical-types.schema.json` → `$defs` (Add)
 
@@ -666,7 +680,7 @@ The fragment uses Draft 2020-12. Structural validation precedes the semantic che
 ## Merge plan
 
 1. After implementation verification and `Implemented` status, create the declared new pages from their quoted blocks. Remove quote markers, stamp the merge date and rebase global links from `../` to `../../`. Rebase the engine schema to its local filename. Link only existing sibling pages and retain later page names as plain text until those pages exist.
-2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package.
+2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package. Apply the global-page blocks and stamp those pages with the merge date.
 3. Fold the fragment into the engine schema's `$defs` without overwrites. Validate all references, constraints and examples against the shared and combined schemas.
 4. Set this proposal to `Merged`, add `**Merged:** YYYY-MM-DD` and move it to `.specs/changes/merged/`. Rebase its relative links one directory deeper. Replace the pending index row with a history link.
 5. Check all links, package status rows and the dependency references of remaining proposals.
