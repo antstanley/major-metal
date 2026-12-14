@@ -1,0 +1,15 @@
+# Build outputs
+/target/
+
+# Local model weights, KV cartridges, and router indexes
+*.gguf
+*.ikv
+router.idx
+
+# Operator-local scratch and environment files
+.local/
+.env
+.env.*
+
+# macOS metadata
+.DS_Store

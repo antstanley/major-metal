@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://major-metal.dev/schemas/canonical-types.schema.json",
+  "title": "major-metal shared canonical types",
+  "description": "Repo-wide shared primitive shapes referenced by package schemas and change specs.",
+  "$defs": {
+    "Id": {
+      "description": "Typed entity identifier of the form <prefix>_<uuid7>.",
+      "type": "string",
+      "pattern": "^[a-z]{2,4}_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 timestamp in UTC.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "NonEmptyString": {
+      "description": "UTF-8 string containing at least one non-whitespace character.",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "Bytes": {
+      "description": "Non-negative byte count represented as an unsigned 64-bit integer.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "Tokens": {
+      "description": "Non-negative token count represented as an unsigned 64-bit integer.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "Milliseconds": {
+      "description": "Non-negative duration in milliseconds.",
+      "type": "number",
+      "minimum": 0
+    },
+    "Blake3Hex": {
+      "description": "Lowercase 64-character hexadecimal BLAKE3-256 digest.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ErrorEnvelope": {
+      "description": "Boundary error envelope returned by CLI diagnostics and HTTP endpoints.",
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "message": {
+          "$ref": "#/$defs/NonEmptyString"
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": true
+        }
+      }
+    }
+  }
+}

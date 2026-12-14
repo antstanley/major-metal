@@ -1,0 +1,7 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://major-metal.dev/schemas/engine-canonical-types.schema.json",
+  "title": "major-metal engine canonical types",
+  "description": "Authoritative entity shapes for the major-metal engine. Populated as proposed change specs under .specs/changes/ are implemented and merged.",
+  "$defs": {}
+}
