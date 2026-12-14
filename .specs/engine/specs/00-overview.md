@@ -4,7 +4,7 @@
 
 **Read first:** This spec set layers on top of [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Global layering, `#![forbid(unsafe_code)]` boundaries, Tiger Style rules, and clean-room licensing are defined there and not restated here.
 
-This page is the entry point for the Apple Silicon inference engine specification. Pages 01–06 are design contracts for code that is not yet on the branch. The scope table records the implementation status of each area. The [specifications index](../../README.md#change-specs) links the merged change specs that introduced them.
+This page is the entry point for the Apple Silicon inference engine specification. Pages 01–06 are design contracts for code that is not yet on the branch. The scope table records the implementation status of each area.
 
 ---
 
@@ -83,7 +83,7 @@ Architecture policy + development rules + shared schema
 
 **Decisions**
 
-- *Design-first canonical pages.* **Merged the four engine change specs into pages 01–06 before implementation.** The owner chose one canonical home for the design over holding it in pending change specs. Each page carries an `Implementation` line and the scope summary records status, so no page claims shipped code. The "absent from this branch" statements on the global pages stay until the corresponding code lands.
+- *Design-first canonical pages.* **Wrote pages 01–06 as canonical design before implementation.** The owner chose one canonical home for the design over holding it in pending change specs. Each page carries an `Implementation` line and the scope summary records status, so no page claims shipped code. The "absent from this branch" statements on the global pages stay until the corresponding code lands.
 - *Model scope.* **One specification for trellis and block quantization.** Their common loop topology motivates shared contracts. Cartridge interoperability needs independent verification.
 
 **Open questions**

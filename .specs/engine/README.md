@@ -19,4 +19,4 @@ Read the repo-wide global specifications first:
 | [`specs/06-cli-and-http-server.md`](specs/06-cli-and-http-server.md) | CLI subcommands, OpenAI HTTP/SSE server and memory-pressure guard |
 | [`specs/canonical-types.schema.json`](specs/canonical-types.schema.json) | Engine entity JSON Schema for pages 01–06 |
 
-Pages 01–06 are design contracts; no implementing code is on the branch. The change specs that introduced them are archived under [`.specs/changes/merged/`](../README.md#change-specs).
+Pages 01–06 are design contracts; no implementing code is on the branch.
