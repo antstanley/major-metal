@@ -17,6 +17,22 @@ pub struct Cli {
 }
 #[derive(Subcommand)]
 pub enum CliSubcommand {
+    /// Serve the versioned completion APIs and diagnostics.
+    Serve {
+        #[command(flatten)]
+        model: Model,
+        #[command(flatten)]
+        network: Network,
+    },
+    /// Serve routed IKV1 cartridges with a paged prefix.
+    ServePool {
+        #[command(flatten)]
+        model: Model,
+        #[command(flatten)]
+        network: Network,
+        #[command(flatten)]
+        pool: Pool,
+    },
     /// Generate a text continuation or a chat answer with --effort.
     Run {
         #[command(flatten)]
@@ -77,6 +93,39 @@ pub enum CliSubcommand {
         #[arg(long, default_value_t = 0.01)]
         max_kl: f64,
     },
+}
+#[derive(Args)]
+pub struct Network {
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    pub bind: std::net::SocketAddr,
+    #[arg(long)]
+    pub allow_remote: bool,
+    #[arg(long,default_value_t=1,value_parser=lanes())]
+    pub lanes: u8,
+}
+#[derive(Args)]
+pub struct Pool {
+    #[arg(long)]
+    pub ikv_dir: PathBuf,
+    #[arg(long)]
+    pub router_index: PathBuf,
+    #[arg(long, default_value_t = 1)]
+    pub ram_budget_gib: u64,
+    #[arg(long, default_value_t = 256)]
+    pub slab_pages: u32,
+    #[arg(long)]
+    pub far_v_u3: bool,
+    #[arg(long)]
+    pub preload_chunks: bool,
+    #[arg(long)]
+    pub anchor_chunk_label: Option<String>,
+    #[arg(long, default_value_t = 2)]
+    pub top_chunks: u32,
+    #[arg(long)]
+    pub max_active_tokens: Option<u64>,
+    /// Build a fresh router index using one matching .md per .ikv basename.
+    #[arg(long)]
+    pub build_index: Option<PathBuf>,
 }
 pub fn count() -> clap::builder::RangedU64ValueParser {
     clap::value_parser!(u64).range(1..=GENERATE_MAX_TOKENS_CAP)

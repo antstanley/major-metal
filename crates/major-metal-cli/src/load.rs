@@ -9,6 +9,9 @@ use std::{sync::Arc, time::Instant};
 const HOST_BASE: u64 = 512 * MIB;
 const HOST_LANE: u64 = 32 * MIB;
 pub struct App {
+    pub device: AppleSiliconDevice,
+    pub gpu: Arc<Metal>,
+    pub reserved: Reservations,
     pub weights: Weights,
     pub tokenizer: Tokenizer,
     pub config: KvCacheConfig,
@@ -20,6 +23,14 @@ pub struct App {
 }
 impl App {
     pub fn load(args: &Model, lanes: u8) -> Result<Self> {
+        Self::open(args, lanes, None, false)
+    }
+    pub fn open(
+        args: &Model,
+        lanes: u8,
+        pool: Option<&crate::pool::Setup>,
+        serve: bool,
+    ) -> Result<Self> {
         let start = Instant::now();
         let config = args.config();
         let sparse = args.sparse.config()?;
@@ -34,7 +45,10 @@ impl App {
             .map(open_mmap)
             .transpose()
             .map_err(rt::Error::from)?;
-        let cfg = reservations(args, lanes, sparse, &device, &prefix)?;
+        let mut cfg = reservations(args, lanes, sparse, &device, &prefix, serve)?;
+        if let Some(setup) = pool {
+            setup.reserve(&mut cfg, &device, args, lanes)?
+        }
         MemoryBudget::admit(
             &device,
             file.len_bytes(),
@@ -48,8 +62,8 @@ impl App {
         )?;
         let budget = MemoryBudget::plan(&device, &model.manifest, &cfg)?;
         let tokenizer = Tokenizer::from_gguf(&model.tokenizer)?;
-        let gpu = Metal::new(budget.effective_wired_cap_bytes).map_err(rt::Error::from)?;
-        let weights = Weights::bind(Arc::new(gpu), file.clone(), model)?;
+        let gpu = Arc::new(Metal::new(budget.effective_wired_cap_bytes).map_err(rt::Error::from)?);
+        let weights = Weights::bind(gpu.clone(), file.clone(), model)?;
         let mount = prefix
             .map(|p| SharedPrefixMount::open(&weights, p, lanes, config))
             .transpose()?;
@@ -64,6 +78,9 @@ impl App {
         assert!(budget.weights_bytes >= file.len_bytes());
         assert!(budget.prefill_chunk_tokens.0 > 0);
         Ok(Self {
+            device,
+            gpu,
+            reserved: cfg,
             weights,
             sparse,
             cards,
@@ -74,13 +91,37 @@ impl App {
             load_ms: start.elapsed().as_secs_f64() * 1e3,
         })
     }
+    pub fn recheck(&self) -> bool {
+        MemoryProbe.probe_device().is_ok_and(|d| {
+            MemoryBudget::plan(&d, &self.weights.manifest, &self.reserved)
+                .is_ok_and(|b| b.effective_wired_cap_bytes >= self.gpu.allocation_bytes())
+        })
+    }
     pub fn lane(&self) -> Result<Lane<'_>> {
+        self.request_lane(true, None)
+    }
+    pub fn request_lane(&self, mounted: bool, active: Option<ActiveSet>) -> Result<Lane<'_>> {
+        if let Some(set) = active {
+            let mut cfg = self.config;
+            cfg.max_context_tokens =
+                Tokens((set.prefix_tokens().0 + cfg.max_context_tokens.0).min(CONTEXT_TOKENS_MAX));
+            let kv = set.mount(&self.weights, cfg)?;
+            return Ok(Lane::new(
+                &self.weights,
+                kv,
+                self.budget.prefill_chunk_tokens,
+            )?);
+        }
         let mut kv = KvCache::new(&self.weights, self.config)?;
-        if let Some(mount) = &self.mount {
+        if mounted && let Some(mount) = &self.mount {
             kv.attach(&self.weights, &mount.prefix)?;
         }
         if self.sparse.enabled {
-            kv.enable_sparse(&self.weights, self.sparse, self.cards.clone())?;
+            kv.enable_sparse(
+                &self.weights,
+                self.sparse,
+                if mounted { self.cards.clone() } else { None },
+            )?;
         }
         Ok(Lane::new(
             &self.weights,
@@ -100,6 +141,7 @@ fn reservations(
     sparse: SparseIndexConfig,
     device: &AppleSiliconDevice,
     prefix: &Option<Arc<dyn MappedFile>>,
+    serve: bool,
 ) -> Result<Reservations> {
     let size = u64::from(lanes);
     let mapped = prefix.as_ref().map_or(Bytes(0), |f| f.len_bytes());
@@ -110,6 +152,9 @@ fn reservations(
         .map_or(0, |p| p.header().n_tokens.0);
     let mut suffix = args.config();
     suffix.max_context_tokens = Tokens(args.context.checked_sub(count).ok_or(rt::Error::Context)?);
+    if serve {
+        suffix = args.config()
+    }
     let kv = device.rounded(suffix.reservation()?)?.0 * size;
     let charge = kv
         .checked_add(device.rounded(mapped)?.0)
@@ -121,6 +166,16 @@ fn reservations(
         kv_and_index_bytes: Bytes(charge.checked_add(index.0).ok_or(rt::Error::Limit)?),
         prefill_scratch_bytes: Bytes(size * ARENA_BYTES),
     };
+    let mut cfg = cfg;
+    if serve {
+        cfg.host_bytes.0 += crate::admission::HOST_HTTP_BYTES;
+        if count > 0 && sparse.enabled {
+            cfg.kv_and_index_bytes.0 += sparse
+                .reservations(device, Tokens(count), Tokens(0), lanes)?
+                .0
+                .0;
+        }
+    }
     assert!(charge >= mapped.0);
     assert!(size > 0);
     Ok(cfg)

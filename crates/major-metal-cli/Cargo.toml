@@ -18,6 +18,6 @@ major-metal-runtime.workspace = true
 major-metal-text.workspace = true
 major-metal-metal.workspace = true
 serde_json.workspace = true
+httparse = "1.10"
 tempfile = "3"
 clap = { version = "4.6", features = ["derive"] }
-

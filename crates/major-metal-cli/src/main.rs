@@ -1,8 +1,13 @@
 //! Composition root. All device and storage access goes through the adapters.
 #![forbid(unsafe_code)]
+mod admission;
 mod cli;
+mod handlers;
+mod http;
 mod load;
 mod pack;
+mod pool;
+mod sse;
 mod telemetry;
 use clap::Parser;
 use cli::{Cli, CliSubcommand::*};
@@ -23,6 +28,12 @@ fn main() -> std::process::ExitCode {
 }
 fn execute(cli: Cli) -> Result<()> {
     match cli.command {
+        Serve { model, network } => http::serve(model, network, None),
+        ServePool {
+            model,
+            network,
+            pool,
+        } => http::serve(model, network, Some(pool)),
         Run {
             model,
             prompt,
@@ -79,17 +90,18 @@ fn execute(cli: Cli) -> Result<()> {
             model,
             reference,
             max_kl,
-        } => {
-            if model.ikv.is_some() {
-                return Err("check requires an empty context".into());
-            }
-            if !(0.0..=0.01).contains(&max_kl) {
-                return Err("max-kl must be in 0..=0.01".into());
-            }
-            let file = std::fs::File::open(reference)?;
-            telemetry::check(&App::load(&model, 1)?, file, max_kl)
-        }
+        } => check(&model, reference, max_kl),
     }
+}
+fn check(model: &cli::Model, reference: std::path::PathBuf, max_kl: f64) -> Result<()> {
+    if model.ikv.is_some() {
+        return Err("check requires an empty context".into());
+    }
+    if !(0.0..=0.01).contains(&max_kl) {
+        return Err("max-kl must be in 0..=0.01".into());
+    }
+    let file = std::fs::File::open(reference)?;
+    telemetry::check(&App::load(model, 1)?, file, max_kl)
 }
 fn run(
     app: &App,
