@@ -5,7 +5,7 @@ A clean-room, safe-Rust and Apple Metal inference engine specification for **Syz
 This repository uses a strict **spec-first** workflow governed by `.specs/`:
 
 - Start at [`.specs/README.md`](.specs/README.md) for the complete index of canonical policies and proposed design change specs.
-- Read [`.specs/00-overview.md`](.specs/00-overview.md) for the problem statement, architecture shape, and current repository scope.
+- Read [`.specs/engine/specs/00-overview.md`](.specs/engine/specs/00-overview.md) for the problem statement, architecture shape, and current repository scope.
 - Read [`.specs/architecture-principles.md`](.specs/architecture-principles.md) and [`.specs/development-guidelines.md`](.specs/development-guidelines.md) for the hexagonal safe-Rust architecture and Tiger Style discipline.
 
 ## License

@@ -20,11 +20,13 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 |---|---|
 | Adds `.specs/engine/specs/06-cli-and-http-server.md` | Create CLI subcommand contract, OpenAI HTTP/SSE route table, bounded limits, and macOS memory-pressure lifecycle spec |
 | [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `06-cli-and-http-server.md` |
-| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `CliSubcommand`, `GenerateRequest`, `GenerateResponse`, `ChatCompletionRequest`, `ChatCompletionChunk`, `ServerHealth`, and `MemoryPressureState` |
+| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `CliSubcommand`, `MemoryPressureState`, `GenerateRequest`, `GenerateResponse`, `ChatCompletionRequest`, `ChatCompletionChunk`, `ServerHealth`, `FunctionTool`, `FunctionCall`, `ChatMessage`, `CompletionRequest`, `ChatCompletionResponse`, `CompletionChunk`, `CompletionResponse`, `ModelList`, `ServerInfo`, `ApiError` |
 
 ---
 
 ## Proposed changes
+
+Merge after the domain, runtime and retrieval proposals (pages 01–05). Paths for new pages are relative to `.specs/engine/specs/`. Links below resolve from this proposal until the merge step rebases them.
 
 ### `.specs/engine/specs/06-cli-and-http-server.md` (Add — New Page)
 
@@ -32,7 +34,7 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in `01-domain-model.md`, Metal runtime in `03-metal-trellis-runtime.md`, and Macro-RAG pool in `05-macro-rag-and-router.md`.
+> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Domain entities live in `01-domain-model.md`, Metal runtime in `03-metal-trellis-runtime.md`, and Macro-RAG pool in `05-macro-rag-and-router.md`.
 >
 > This page defines the `major-metal-cli` composition root (`#![forbid(unsafe_code)]`): CLI subcommands, HTTP/SSE endpoints, explicit network and payload bounds, and macOS memory-pressure response.
 >
@@ -42,7 +44,7 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 >
 > 1. Parse and validate CLI subcommands (`CliSubcommand`: `run`, `chat`, `bench`, `pack`, `check`, `serve`, `serve_pool`) and map flags to typed core configuration structs.
 > 2. Expose a bounded HTTP/1.1 + SSE server compatible with OpenAI chat/completion clients and `major-metal` diagnostic probes.
-> 3. Translate every crate error into a stable `ErrorEnvelope` JSON body with explicit HTTP status codes (`400`, `413`, `429`, `431`, `500`, `503`).
+> 3. Translate crate errors into stable shared `ErrorEnvelope` records with `code` and `message`. Include `details` only when safe for clients.
 > 4. Subscribe to macOS memory-pressure events (`MemoryPressureState`) via the `MemoryPressureObserver` port implemented in `major-metal-metal`, shedding cold RAM chunks on `warning` and returning `503` backpressure on `critical`.
 >
 > This component does **not** own: tokenization (`02-gguf-and-tokenizer.md`), GPU kernel scheduling (`03-metal-trellis-runtime.md`), or chunk routing math (`05-macro-rag-and-router.md`).
@@ -63,6 +65,13 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 > | `HTTP_SSE_KEEPALIVE_MS` | `15_000` | SSE comment heartbeat interval during long prefills |
 > | `CLI_PROMPT_FILE_BYTES_MAX` | `67_108_864` (`64 MiB`) | Maximum local `-f` prompt file size |
 > | `GENERATE_MAX_TOKENS_CAP` | `65_536` | Hard upper bound on requested `max_tokens` per request |
+> | `HTTP_WRITE_TIMEOUT_MS` | `30_000` | Maximum wait for a blocked write |
+> | `HTTP_QUEUE_TIMEOUT_MS` | `30_000` | Maximum wait for a lane |
+> | `HTTP_JSON_DEPTH_MAX` | `64` | Maximum JSON nesting depth |
+> | `HTTP_TOOL_COUNT_MAX` | `128` | Maximum function definitions per request |
+> | `HTTP_OUTPUT_BYTES_MAX` | `16_777_216` | Maximum buffered JSON response or individual SSE event |
+>
+> Charge live bodies, parsed data, queued requests and output buffers to the host budget as they grow. Reject work before exceeding the aggregate budget even when a per-request limit allows it. Admission checks the connection cap first, then headers, body size, JSON, model, sampling options and total context including any mounted prefix. Queue only validated work. A peer disconnect or timeout cancels queued work and drains active buffers before reuse.
 >
 > ### CLI subcommands (`CliSubcommand`)
 >
@@ -76,27 +85,47 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 > | `serve` | Single-model or `SharedPrefix` OpenAI-compatible HTTP/SSE server | `-m`, `--bind`, `--lanes`, `--ikv`, `--kv4`, `--sparse` |
 > | `serve_pool` (`serve-pool`) | Stacked `Router v2` + Paged-KV Macro-RAG server over chunked `.ikv` pool | `-m`, `--ikv-dir`, `--router-index`, `--ram-budget-gib`, `--slab-pages`, `--far-v-u3`, `--sparse-leaders` |
 >
+> The command spelling `serve-pool` maps to `CliSubcommand.serve_pool`. Both servers accept `--bind`, `--allow-remote` and `--lanes`. Reject conflicting KV modes, a nonpositive context, lane counts outside `1..=16` and simultaneous file and inline prompts. Map `--sparse-leaders 8` to `full_8`, `4` to `basin_4` and `cross_pass_4` to the cross-pass schedule. A parity override may tighten the required KL threshold.
+>
 > ### Boundary port and response IDs
 >
 > ```rust
 > pub trait MemoryPressureObserver: Send + Sync {
 >     fn current_state(&self) -> MemoryPressureState;
->     fn subscribe(&self, on_change: Box<dyn Fn(MemoryPressureState) + Send + Sync>) -> Result<(), CoreError>;
+>     fn subscribe(
+>         &self, on_change: Box<dyn Fn(MemoryPressureState) + Send + Sync>,
+>     ) -> Result<(), CoreError>;
 > }
 > ```
 >
-> `GenerateResponse` carries a `gen_<uuid7>` identifier and `ChatCompletionChunk` carries a `chk_<uuid7>` identifier matching global `$defs/Id`.
+> The `MemoryPressureObserver` port belongs to `major-metal-core`. Subscription atomically registers the observer, delivers the current state as its first event and serializes subsequent events. The CLI waits for that first event before admitting work. All GCD calls stay in `major-metal-metal`.
+>
+> `GenerateResponse`, `CompletionResponse` and `CompletionChunk` share the generation prefix `gen_`. `ChatCompletionResponse` and `ChatCompletionChunk` share the chat prefix `chk_`. Each response and its stream events identify one generation using a stable typed UUIDv7. Model IDs use the manifest prefix `mdl_`.
 >
 > ### HTTP routes
 >
 > | Method | Path | Request / Response schema | Purpose |
 > |---|---|---|---|
-> | `POST` | `/v1/chat/completions` | `ChatCompletionRequest` -> JSON or SSE `ChatCompletionChunk` | OpenAI-compatible chat and tool-use endpoint |
-> | `POST` | `/v1/completions` | `GenerateRequest` -> `GenerateResponse` or SSE | OpenAI-compatible raw completion endpoint |
-> | `POST` | `/generate` | `GenerateRequest` -> `GenerateResponse` | Direct engine generation with full `inky_stats` telemetry |
-> | `GET` | `/v1/models` | OpenAI model list JSON | Exposes loaded `ModelManifest` ID and weight family |
-> | `GET` | `/info` | `AppleSiliconDevice` + `MemoryBudget` + `ModelManifest` summary | Machine-readable capability and memory-budget probe |
-> | `GET` | `/health` | `ServerHealth` | Readiness, active lanes, queue depth, and `MemoryPressureState` |
+> | `POST` | `/v1/chat/completions` | `ChatCompletionRequest` → `ChatCompletionResponse` or SSE `ChatCompletionChunk` | Text chat and function calls |
+> | `POST` | `/v1/completions` | `CompletionRequest` → `CompletionResponse` or SSE `CompletionChunk` | Single text prompt |
+> | `POST` | `/generate` | `GenerateRequest` → `GenerateResponse` | Native JSON with token counts and throughput |
+> | `GET` | `/v1/models` | `ModelList` | Loaded model and weight family |
+> | `GET` | `/info` | `ServerInfo` | Device name, selected tier, model and budget summary |
+> | `GET` | `/health` | `ServerHealth` | Readiness, active lanes, queue depth and pressure |
+>
+> The supported subset follows the public [chat](https://developers.openai.com/api/reference/resources/chat), [text completion](https://developers.openai.com/api/reference/resources/completions) and [model list](https://developers.openai.com/api/reference/resources/models/methods/list) contracts. Each versioned completion request selects one loaded model and returns one choice with index zero. Reject unsupported fields and unknown models. The default is non-streaming.
+>
+> For versioned completion requests with omitted sampling controls, use temperature `1` and `top_p = 1`. Omitted output length is bounded by the remaining context and the generation cap.
+>
+> `ChatMessage` supports text turns and assistant function calls. Each `FunctionTool` describes a function. An assistant turn carries at most 128 calls, indexed from 0 to 127 in the stream. Each `FunctionCall` has an ID, name and arguments encoded as a JSON string. Normalize absent or null assistant content to empty text only with calls. Check reply IDs against outstanding calls. Validate names and arguments before handing them to clients. The server does not execute tools.
+>
+> Chat JSON uses `choices[0].message`. Chat SSE uses `choices[0].delta`, including indexed function argument fragments. Text completions use `choices[0].text`. Keep `id`, `model` and `created` (Unix seconds) fixed throughout a generation.
+>
+> Stream UTF-8 `text/event-stream` events as `data: <JSON>` followed by a blank line. Intermediate choices have null `finish_reason`. Emit one terminal choice, then `data: [DONE]` and a blank line. Heartbeats are SSE comments.
+>
+> Before committing headers, use `400` for invalid inputs, `413` for oversized bodies, `431` for oversized headers, `429` for a full or expired queue, `503` for unavailable capacity and `500` for internal errors. Native endpoints return `ErrorEnvelope` directly. Versioned endpoints wrap it as `ApiError.error`. After streaming starts, report failures in a final `ApiError` data event when writable, then close without a success marker.
+>
+> `/generate` requires a nonempty prompt, `temperature` and `max_tokens`. It returns JSON only and rejects `stream: true`. The `prompt_tokens`, `completion_tokens`, `prefill_ms` and `decode_tok_s` fields are top-level telemetry. `ServerInfo` omits local paths and tensor descriptors. `ServerHealth` requires `active_lanes <= max_lanes`. Readiness remains observable during overload.
 >
 > Default bind address is `127.0.0.1:8080`. Binding to non-loopback addresses (`0.0.0.0`) logs an explicit security notice and requires `--allow-remote`.
 >
@@ -105,21 +134,23 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 > ## Lifecycle: macOS memory-pressure guard
 >
 > ```text
->   [normal] ──(GCD WARN)──> [warning] ──(GCD CRITICAL)──> [critical]
->      ^                        │  evict cold RAM chunks       │  reject new HTTP (503)
->      │                        │  keep active lanes alive     │  evict all non-pinned chunks
->      +────(GCD NORMAL)────────┴──────────────────────────────+
+> normal <--> warning
+>    |           |
+>    +----+------+
+>         v
+>      critical --NORMAL--> normal
 > ```
 >
 > - **`normal`**: full operation within `MemoryBudget`.
 > - **`warning`**: `cartridge_pool` immediately drops unpinned cold `.ikv` chunks from unified RAM and logs a structured warning event; in-flight decode continues uninterrupted.
-> - **`critical`**: HTTP server returns `503 Service Unavailable` (`ErrorEnvelope { code: "memory_pressure_critical" }`) for new requests, evicts all non-active chunks, and resumes admitting traffic once macOS signals `normal`.
+> - **`critical`** closes admission for inference immediately and rejects queued requests with `503`. An example native error is `{"code":"memory_pressure_critical","message":"Inference paused under memory pressure"}`. Evict unpinned buffers. Allow active work to drain within its reservation. Keep health probes available, with `status = overloaded`. Reopen only after a normal notification and successful budget check. An intervening warning cannot clear this latch.
 >
 > ---
 >
 > ## Implementation layout
 >
 > ```text
+> crates/major-metal-core/src/ports.rs
 > crates/major-metal-cli/src/{main.rs, cli.rs, http.rs, sse.rs, handlers.rs, telemetry.rs}
 > crates/major-metal-metal/src/{pressure.rs}
 > ```
@@ -134,7 +165,7 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 >
 > **Decisions**
 > - *Loopback-only default bind (`127.0.0.1:8080`) with explicit `--allow-remote` gate.* **Prevents accidental LAN exposure of a local unauthenticated inference server.**
-> - *Separate `GenerateRequest` and `ChatCompletionRequest` boundary types.* **Keeps OpenAI wire compatibility decoupled from direct benchmark/diagnostic telemetry (`/generate`).**
+> - *Generation and API requests.* **Give each endpoint its own boundary types.** This keeps diagnostic telemetry separate from the versioned response formats.
 >
 > **Open questions**
 > - *CLI parser crate.* Should `major-metal-cli` use a zero-dependency hand-written argument parser (strictly matching `inky-lambda`'s tiny compile footprint) or `clap` with derive macros?
@@ -142,32 +173,32 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 
 ### `.specs/engine/specs/00-overview.md` → Detail pages (Modify)
 
-> Replace the `2026-12-14-cli_and_openai_http_server.md` row in `Detail pages` with a direct link to [`06-cli-and-http-server.md`](06-cli-and-http-server.md).
+Replace the row for `2026-12-14-cli_and_openai_http_server.md` with the following.
+
+> | `06-cli-and-http-server.md` | Canonical | CLI, HTTP/SSE and pressure handling |
 
 ### `.specs/engine/specs/00-overview.md` → Scope summary (Modify)
 
-> Update the `CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard` row in `Scope summary` from `Not yet implemented` to `Implemented in major-metal-cli and major-metal-metal`.
+Replace the row for `2026-12-14-cli_and_openai_http_server.md` with the following.
+
+> | CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard | Implemented in `major-metal-cli`, `major-metal-core` and `major-metal-metal` | `06-cli-and-http-server.md` |
 
 ### `.specs/engine/specs/canonical-types.schema.json` → `$defs` (Add)
 
-> Fold the seven `$defs` from `Type changes` below into `.specs/engine/specs/canonical-types.schema.json`.
+> Add the 17 definitions in `Type changes` to the engine schema. Preserve existing definitions.
 
 ---
 
 ## Type changes
 
+The fragment uses Draft 2020-12. Structural validation precedes the semantic checks in the proposed contracts. Trait signatures and internal GPU handles are Rust interfaces outside the JSON schema.
+
 ```json
 {
-  "$comment": "Fragment for 2026-12-14-cli_and_openai_http_server. Folds into .specs/engine/specs/canonical-types.schema.json on merge.",
+  "$comment": "Draft 2020-12. Fold into .specs/engine/specs/canonical-types.schema.json on merge.",
   "$defs": {
-    "CliSubcommand": {
-      "type": "string",
-      "enum": ["run", "chat", "bench", "pack", "check", "serve", "serve_pool"]
-    },
-    "MemoryPressureState": {
-      "type": "string",
-      "enum": ["normal", "warning", "critical"]
-    },
+    "CliSubcommand": { "type": "string", "enum": ["run", "chat", "bench", "pack", "check", "serve", "serve_pool"] },
+    "MemoryPressureState": { "type": "string", "enum": ["normal", "warning", "critical"] },
     "GenerateRequest": {
       "type": "object",
       "required": ["prompt", "max_tokens", "temperature"],
@@ -180,7 +211,7 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
         "top_k": { "type": "integer", "minimum": 0, "maximum": 1024 },
         "effort": { "type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh"] },
         "use_prefix": { "type": "boolean" },
-        "stream": { "type": "boolean" }
+        "stream": { "const": false }
       }
     },
     "GenerateResponse": {
@@ -188,7 +219,7 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
       "required": ["id", "text", "thinking", "prompt_tokens", "completion_tokens", "prefill_ms", "decode_tok_s"],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^gen_" },
         "text": { "type": "string" },
         "thinking": { "type": "string" },
         "prompt_tokens": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens" },
@@ -203,48 +234,78 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
       "additionalProperties": false,
       "properties": {
         "model": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
-        "messages": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "type": "object",
-            "required": ["role", "content"],
-            "additionalProperties": true,
-            "properties": {
-              "role": { "type": "string", "enum": ["system", "user", "assistant", "tool"] },
-              "content": { "type": "string" }
-            }
-          }
-        },
+        "messages": { "type": "array", "minItems": 1, "items": {"$ref": "#/$defs/ChatMessage"} },
         "max_tokens": { "type": "integer", "minimum": 1, "maximum": 65536 },
         "temperature": { "type": "number", "minimum": 0.0 },
         "top_p": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
-        "stream": { "type": "boolean" }
+        "stream": { "type": "boolean" },
+        "tools": { "type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/FunctionTool"} }
       }
     },
     "ChatCompletionChunk": {
       "type": "object",
-      "required": ["id", "model", "created_at", "delta_content", "finish_reason"],
+      "required": ["id", "object", "model", "created", "choices"],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^chk_" },
+        "object": { "const": "chat.completion.chunk" },
         "model": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
-        "created_at": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Timestamp" },
-        "delta_content": { "type": "string" },
-        "delta_thinking": { "type": "string" },
-        "finish_reason": { "type": ["string", "null"], "enum": ["stop", "length", "tool_calls", null] }
+        "created": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["index", "delta", "finish_reason"],
+            "additionalProperties": false,
+            "properties": {
+              "index": { "const": 0 },
+              "delta": {
+                "type": "object",
+                "required": [],
+                "additionalProperties": false,
+                "properties": {
+                  "role": { "const": "assistant" },
+                  "content": { "type": ["string", "null"] },
+                  "tool_calls": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 128,
+                    "items": {
+                      "type": "object",
+                      "required": ["index"],
+                      "additionalProperties": false,
+                      "properties": {
+                        "index": { "type": "integer", "minimum": 0, "maximum": 127 },
+                        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+                        "type": { "const": "function" },
+                        "function": {
+                          "type": "object",
+                          "required": [],
+                          "additionalProperties": false,
+                          "properties": {
+                            "name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+                            "arguments": { "type": "string" }
+                          },
+                          "minProperties": 1
+                        }
+                      },
+                      "minProperties": 2
+                    }
+                  }
+                }
+              },
+              "finish_reason": { "enum": ["stop", "length", "tool_calls", null] },
+              "logprobs": { "type": "null" }
+            }
+          }
+        }
       }
     },
     "ServerHealth": {
       "type": "object",
-      "required": [
-        "status",
-        "active_lanes",
-        "max_lanes",
-        "queued_requests",
-        "memory_pressure",
-        "wired_memory_bytes"
-      ],
+      "required": ["status", "active_lanes", "max_lanes", "queued_requests", "memory_pressure", "wired_memory_bytes"],
       "additionalProperties": false,
       "properties": {
         "status": { "type": "string", "enum": ["ready", "degraded", "overloaded"] },
@@ -253,7 +314,211 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
         "queued_requests": { "type": "integer", "minimum": 0, "maximum": 32 },
         "memory_pressure": { "$ref": "#/$defs/MemoryPressureState" },
         "wired_memory_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" }
+      },
+      "if": { "properties": {"memory_pressure": {"const": "critical"}} },
+      "then": { "properties": {"status": {"const": "overloaded"}} }
+    },
+    "FunctionTool": {
+      "type": "object",
+      "required": ["type", "function"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "const": "function" },
+        "function": {
+          "type": "object",
+          "required": ["name"],
+          "additionalProperties": false,
+          "properties": {
+            "name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+            "description": { "type": "string" },
+            "parameters": {
+              "type": "object"
+            }
+          }
+        }
       }
+    },
+    "FunctionCall": {
+      "type": "object",
+      "required": ["id", "type", "function"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "type": { "const": "function" },
+        "function": {
+          "type": "object",
+          "required": ["name", "arguments"],
+          "additionalProperties": false,
+          "properties": {
+            "name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+            "arguments": { "type": "string" }
+          }
+        }
+      }
+    },
+    "ChatMessage": {
+      "type": "object",
+      "required": ["role"],
+      "additionalProperties": false,
+      "properties": {
+        "role": { "enum": ["system", "user", "assistant", "tool"] },
+        "content": { "type": ["string", "null"] },
+        "tool_calls": { "type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/FunctionCall"} },
+        "tool_call_id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" }
+      },
+      "allOf": [
+        { "if": {"properties": {"role": {"const": "assistant"}}}, "else": {"properties": {"tool_calls": false}} },
+        {
+          "if": { "properties": {"role": {"const": "tool"}} },
+          "then": { "required": ["tool_call_id"] },
+          "else": { "properties": {"tool_call_id": false} }
+        },
+        {
+          "if": { "required": ["tool_calls"] },
+          "else": { "required": ["content"], "properties": {"content": {"type": "string"}} }
+        }
+      ]
+    },
+    "CompletionRequest": {
+      "type": "object",
+      "required": ["model", "prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "model": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "prompt": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "max_tokens": { "type": "integer", "minimum": 1, "maximum": 65536 },
+        "temperature": { "type": "number", "minimum": 0.0 },
+        "top_p": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
+        "stream": { "type": "boolean" }
+      }
+    },
+    "ChatCompletionResponse": {
+      "type": "object",
+      "required": ["id", "object", "model", "created", "choices"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^chk_" },
+        "object": { "const": "chat.completion" },
+        "model": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "created": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["index", "message", "finish_reason"],
+            "additionalProperties": false,
+            "properties": {
+              "index": { "const": 0 },
+              "message": { "$ref": "#/$defs/ChatMessage", "properties": {"role": {"const": "assistant"}} },
+              "finish_reason": { "enum": ["stop", "length", "tool_calls"] },
+              "logprobs": { "type": "null" }
+            },
+            "if": { "properties": {"finish_reason": {"const": "tool_calls"}} },
+            "then": { "properties": {"message": {"required": ["tool_calls"]}} },
+            "else": { "properties": {"message": {"properties": {"tool_calls": false}}} }
+          }
+        }
+      }
+    },
+    "CompletionChunk": {
+      "type": "object",
+      "required": ["id", "object", "model", "created", "choices"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^gen_" },
+        "object": { "const": "text_completion" },
+        "model": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "created": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["index", "text", "finish_reason", "logprobs"],
+            "additionalProperties": false,
+            "properties": {
+              "index": { "const": 0 },
+              "text": { "type": "string" },
+              "finish_reason": { "enum": ["stop", "length", null] },
+              "logprobs": { "type": "null" }
+            }
+          }
+        }
+      }
+    },
+    "CompletionResponse": {
+      "type": "object",
+      "required": ["id", "object", "model", "created", "choices"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^gen_" },
+        "object": { "const": "text_completion" },
+        "model": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "created": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+        "choices": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["index", "text", "finish_reason", "logprobs"],
+            "additionalProperties": false,
+            "properties": {
+              "index": { "const": 0 },
+              "text": { "type": "string" },
+              "finish_reason": { "enum": ["stop", "length"] },
+              "logprobs": { "type": "null" }
+            }
+          }
+        }
+      }
+    },
+    "ModelList": {
+      "type": "object",
+      "required": ["object", "data"],
+      "additionalProperties": false,
+      "properties": {
+        "object": { "const": "list" },
+        "data": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "object", "created", "owned_by", "weight_family"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^mdl_" },
+              "object": { "const": "model" },
+              "created": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+              "owned_by": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+              "weight_family": { "enum": ["trellis", "block_quant"] }
+            }
+          }
+        }
+      }
+    },
+    "ServerInfo": {
+      "type": "object",
+      "required": ["device_name", "tier", "model_id", "weight_family", "effective_wired_cap_bytes", "headroom_bytes"],
+      "additionalProperties": false,
+      "properties": {
+        "device_name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+        "tier": { "enum": ["metal3_simdgroup", "metal4_tensor_ops"] },
+        "model_id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^mdl_" },
+        "weight_family": { "enum": ["trellis", "block_quant"] },
+        "effective_wired_cap_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "headroom_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" }
+      }
+    },
+    "ApiError": {
+      "type": "object",
+      "required": ["error"],
+      "additionalProperties": false,
+      "properties": { "error": {"$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/ErrorEnvelope"} }
     }
   }
 }
@@ -268,22 +533,21 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 2. Implement crates/major-metal-cli (#![forbid(unsafe_code)]):
    - cli.rs: typed argument parser enforcing CLI_PROMPT_FILE_BYTES_MAX and valid enum options.
    - http.rs + sse.rs: bounded HTTP/1.1 parser enforcing HTTP_HEADER_BYTES_MAX, HTTP_BODY_BYTES_MAX, HTTP_CONNS_MAX, HTTP_QUEUE_DEPTH_MAX, and HTTP_READ_TIMEOUT_MS.
-   - handlers.rs: thin route dispatchers returning typed ErrorEnvelope JSON on every failure path.
+   - handlers.rs: validate request shapes and route errors before headers or as terminal stream events.
 3. Add negative-space HTTP integration tests using mock ComputeBackend:
    - Oversized header (>64 KiB -> 431), oversized body (>16 MiB -> 413), queue overflow (>32 -> 429), simulated memory pressure critical (-> 503).
+   - Verify normal and tool-call JSON, SSE reconstruction, stable IDs, one terminal marker, peer disconnect, queue timeout, post-header failure and pressure recovery.
 ```
 
 ---
 
 ## Merge plan
 
-1. Create `.specs/engine/specs/06-cli-and-http-server.md` from the `Proposed changes` block above.
-2. Apply the `Detail pages` and `Scope summary` modifications to `.specs/engine/specs/00-overview.md` and bump its `**Date:**`.
-3. Fold all seven `$defs` from `Type changes` into `.specs/engine/specs/canonical-types.schema.json`.
-4. Update `.specs/engine/README.md` to list `06-cli-and-http-server.md` (and append `gen_` and `chk_` to `01-domain-model.md`'s ID prefix table once merged).
-5. Flip this file's `**Status:**` to `Merged`, stamp `**Merged:** YYYY-MM-DD`, move it to `.specs/changes/merged/`, and update `.specs/README.md`.
-
----
+1. After implementation verification and `Implemented` status, create the declared new pages from their quoted blocks. Remove quote markers, stamp the merge date and rebase global links from `../` to `../../`. Rebase the engine schema to its local filename. Link only existing sibling pages and retain later page names as plain text until those pages exist.
+2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package.
+3. Fold the fragment into the engine schema's `$defs` without overwrites. Validate all references, constraints and examples against the shared and combined schemas.
+4. Set this proposal to `Merged`, add `**Merged:** YYYY-MM-DD` and move it to `.specs/changes/merged/`. Rebase its relative links one directory deeper. Replace the pending index row with a history link.
+5. Check all links, package status rows and the dependency references of remaining proposals.
 
 ## Assumptions and open questions
 
@@ -293,8 +557,8 @@ On macOS laptops (especially `8 GB`–`16 GB` machines running concurrent deskto
 
 **Decisions**
 
-- *Explicit `503` backpressure on macOS `critical` memory pressure.* **Protects interactive desktop stability and active decode lanes on `8 GB` Macs rather than allowing macOS jetsam to terminate the process.**
-- *Strict `16 MiB` HTTP body cap vs. `64 MiB` local `-f` file cap.* **Prevents unbounded heap spikes from untrusted HTTP payloads while still supporting multi-million-token local NIAH benchmark files.**
+- *Pressure backpressure.* **Reject queued and incoming inference on critical pressure.** This frees shared memory while protecting active lanes.
+- *Request limits.* **Bound HTTP bodies at 16 MiB and local prompt files at 64 MiB.** Network clients compete for memory across concurrent connections.
 
 **Open questions**
 

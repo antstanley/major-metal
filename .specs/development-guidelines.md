@@ -4,7 +4,7 @@
 
 These are the rules of the road for everyone — humans and AI agents — writing code in `major-metal`. The discipline rests on four pillars: **Tiger Style** defensive engineering (safety, performance, developer experience — in that order), **safe Rust** with `#![forbid(unsafe_code)]` outside the isolated Metal/OS adapter, **explicit bounds** on every resource and loop, and **jujutsu (`jj`)** version control.
 
-This page records adopted repository policy. Tooling or CI checks that are not yet wired into the greenfield repository are listed explicitly under `Open questions` rather than claimed as active enforcement.
+These are adopted requirements for Rust and MSL code changes. The branch contains no Cargo workspace, shaders, generated code, hooks or CI workflows. Local tool availability does not establish enforcement.
 
 ---
 
@@ -12,11 +12,10 @@ This page records adopted repository policy. Tooling or CI checks that are not y
 
 | Tool | Version / channel | Notes |
 |---|---|---|
-| Rust | `1.100.1` stable (installed locally) | Pinning in `rust-toolchain.toml` is tracked in Open questions |
-| rustfmt | stable default channel | Target `max_width = 100` in `rustfmt.toml` (not yet checked in) |
-| clippy | stable default channel | Target `--all-targets --all-features -D warnings` |
-| test runner | `cargo-nextest` (installed locally) | Preferred over raw `cargo test` once workspace crates exist |
-| Metal runtime compiler | macOS `Metal.framework` (`newLibraryWithSource`) | Compiles MSL 3.1/3.2 and 4.0 at runtime; no `MetalToolchain` CLI required |
+| Rust | `1.100.1` stable | Installed locally |
+| rustfmt | stable | Installed locally |
+| clippy | stable | Installed locally |
+| test runner | `cargo-nextest` | Installed locally |
 | version control | `jj` (`0.48.0`, Git backend) | Sole VCS front end; remote `origin` points to `github.com/antstanley/major-metal.git` |
 | coding style | Tiger Style | Adopted policy across Rust and Metal Shading Language |
 
@@ -49,7 +48,7 @@ Validate at every boundary where data crosses from a place you do not control in
 | Boundary | What to validate | How |
 |---|---|---|
 | External HTTP / CLI request → handler | JSON shape, token counts, prompt byte size, enum values, sampling ranges | Typed boundary parser validated against `canonical-types.schema.json` before `major-metal-runtime` sees the request |
-| Disk / `mmap` GGUF, `IKV1`, `IRX1` read | Magic bytes, format version, alignment, non-overlapping tensor ranges, BLAKE3 digests, `u64` offset overflow | Checked slice decoding in `major-metal-format`; re-validate on every read, including files written by `major-metal` |
+| Disk / `mmap` GGUF, `IKV1`, `IRX1` read | Magic, format version, alignment, range overlap, checked offsets and format-specific integrity fields | Validate every read using checked slices in `major-metal-format`, including files produced locally |
 | Core → `major-metal-metal` adapter | Buffer bounds, 16-byte / page alignment, grid dimensions, threadgroup memory cap, `MemoryBudget` headroom | Precondition assertions on Rust entry plus checked byte-range arithmetic before any `unsafe` FFI call |
 | `major-metal-metal` adapter → core | Command buffer completion status, non-zero device limits, finite output logits | Inspect `MTLCommandBufferStatus` and `NSError`; return typed `BackendError` on failure |
 | Core → GPU kernel arguments | Non-zero dimensions, tile bounds, valid quant/trellis bit-rate tags (`R in 1..=4`) | Compile-time struct size assertions (`size_of::<Args>()`) paired with runtime precondition checks before dispatch |
@@ -58,7 +57,7 @@ Validate at every boundary where data crosses from a place you do not control in
 
 - Use `assert!`, `debug_assert!`, and `assert_eq!` liberally in core code. Production builds keep `assert!` enabled — no release-only omission for invariants.
 - **Average two or more assertions per function** in cores: preconditions on entry, postconditions on exit, invariants in the middle. `assert!(true)` does not count.
-- **Pair assertions.** For every property worth enforcing, find at least two independent paths to enforce it — for example, assert `IKV1` header alignment and BLAKE3 checksum at `pack` write time and re-validate both at every `mount` read site.
+- **Pair assertions.** Check header alignment and the specified cartridge checksum on write and read. Verify BLAKE3 digests wherever the index format requires them.
 - **Assert positive and negative space** — what you expect, and what you do not. The boundary between the two is where overflow and off-by-one bugs live.
 - **Compile-time assertions** for ABI and layout invariants shared with Metal shaders: `const _: () = assert!(std::mem::size_of::<TrellisArgs>() == 64);`.
 - **Split compound assertions.** Write `assert!(a); assert!(b);` over `assert!(a && b);` so a failure points directly at the broken condition.
@@ -70,7 +69,7 @@ Validate at every boundary where data crosses from a place you do not control in
 Because MSL compute shaders cannot panic cleanly without faulting the GPU command buffer, defensive discipline applies through **host-verified preconditions plus shader-side bounds guards**:
 
 - **Host-side pre-dispatch proof.** Every dispatch site in `major-metal-metal` asserts that `grid`, `threadgroup_size`, `threadgroup_memory_bytes <= max_threadgroup_memory_length`, and every buffer offset + extent fit inside the bound `MTLBuffer::length()`.
-- **Shader-side bounds exits.** Every kernel checks `if (gid >= dim_limit) return;` before touching device memory, and bounds every tile loop with a compile-time or validated-uniform upper limit.
+- **Shader-side bounds guards.** Guard each access and bound tile loops. A lane may return early only when no collective or barrier still requires its participation. Mask inactive lanes, supply neutral inputs and keep barrier order uniform on partial tiles.
 - **Explicit fixed-width types.** Use `uint32_t`, `uint64_t`, `int32_t`, `half`, and `float` in every shared argument struct (`#[repr(C)]` in Rust mirrored byte-for-byte in MSL). Never use `size_t` or `long` in host-GPU ABI structs.
 - **Compile-time ABI parity.** Every `#[repr(C)]` kernel argument struct has a Rust compile-time `size_of` and `offset_of!` assertion matched by `static_assert(sizeof(...))` in MSL.
 - **Zero uninitialized threadgroup memory.** Zero-fill shared threadgroup accumulators explicitly and pair every write-before-read with `threadgroup_barrier(mem_flags::mem_threadgroup)`.
@@ -80,7 +79,7 @@ Because MSL compute shaders cannot panic cleanly without faulting the GPU comman
 - Every error is a value with a typed reason. Boundary layers translate crate errors into stable `ErrorEnvelope` codes that survive client upgrades.
 - **Every error is handled or explicitly propagated.** Swallowing an error (`let _ = ...` on a `Result`) is a bug unless accompanied by an explicit comment explaining why failure is safe to ignore.
 - **Retry policies are explicit and bounded** — max attempts, backoff schedule, and jitter declared as named constants.
-- **Never log a secret or raw user prompt payload** in error diagnostics unless explicit debug tracing is enabled by the operator.
+- **Never log credentials or secrets.** Exclude raw prompts from diagnostics. Explicit debug tracing must preserve credential redaction.
 
 ### Make invalid states unrepresentable
 
@@ -128,16 +127,16 @@ Reaching a limit is an **observable event**: log it in structured form, incremen
 
 - `cargo fmt --all -- --check` passes cleanly before push.
 - `cargo clippy --all-targets --all-features -- -D warnings` passes cleanly before push.
-- Workspace lints enable `unsafe_code = "forbid"` by default, overridden to `warn` with mandatory `// SAFETY:` comments exclusively in `major-metal-metal`.
+- Require `unsafe_code = "forbid"` in every non-adapter crate. The Metal adapter declares its own lint table without inheriting that prohibition. Use `deny(unsafe_code)` there with narrow, documented allowances for audited FFI modules. Each unsafe block requires a `// SAFETY:` proof.
 - Pedantic-adjacent lints (`clippy::pedantic` minus explicit documented opt-outs, `clippy::unwrap_used`, `clippy::expect_used`, `clippy::cast_possible_truncation`, `clippy::indexing_slicing`) are adopted as policy; wiring them into `Cargo.toml` and `clippy.toml` is tracked in Open questions.
 
 ### Code style
 
 - **Hard limit: 70 lines per function.** If a function is longer, split it — extract pure helpers and centralize control flow in the parent ("push `if`s up, push `for`s down").
-- **Hard limit: 100 columns per line**, enforced via `rustfmt`'s `max_width = 100`.
+- **Hard limit of 100 columns per line.** Check and shorten lines that rustfmt leaves above the limit.
 - **Modules over monolithic files.** Prefer small, single-responsibility modules; a 1,000-line `.rs` file is a smell (explicitly avoiding the monolithic `engine.rs` files of `erisinky` and `inky-lambda`).
 - **No business logic in `main.rs` or HTTP handlers.** Handlers parse, validate, call a core function, and serialize the result.
-- **No recursion.** Use iteration with an explicit upper bound; any unavoidable recursive parser asserts its remaining depth bound on entry.
+- **No recursion.** Use bounded iteration and explicit depth limits for nested input.
 - **Explicit fixed-width integers** (`u32`, `u64`, `i32`, `i64`) for domain values and serialized or GPU-shared structures. Avoid `usize`/`isize` across file, wire, or GPU ABI boundaries.
 - **Checked arithmetic for offsets and sizes.** Use `checked_add`, `checked_mul`, and `try_from` when computing byte offsets, buffer lengths, and memory budgets.
 - **Errors are `Result`** with one `Error` enum per crate; `From` impls translate every vendor or OS error at adapter boundaries. The core never sees a third-party error type.
@@ -194,7 +193,7 @@ Reaching a limit is an **observable event**: log it in structured form, incremen
 - **Hard limit: 70 lines per kernel entry point.** Extract tile-decode, FWHT butterfly, and reduction helpers into small `static inline` functions.
 - **Explicit address spaces everywhere:** every pointer parameter and local pointer declares `device`, `constant`, `threadgroup`, or `thread` explicitly.
 - **Explicit `static_assert` ABI checks** on every `constant` argument struct passed from Rust (`static_assert(sizeof(TrellisMmArgs) == 64, "ABI mismatch");`).
-- **Bounded loops and explicit threadgroup memory budgets.** Every `threadgroup` array size is a named constant whose total fits within Apple Silicon's `32 KiB` threadgroup memory limit (`MSL_THREADGROUP_BYTES_MAX = 32768`).
+- **Bounded loops and explicit threadgroup memory budgets.** The sum of static and dynamic threadgroup memory must fit both the named kernel limit and the device capability.
 - **Metal 3 vs. Metal 4 compile-time gating.** Metal 4 neural-accelerator paths (`<metal_tensor>`, `<MetalPerformancePrimitives/MetalPerformancePrimitives.h>`) are gated strictly behind `#if defined(MAJOR_METAL_V4)` so every shader compiles cleanly under Metal 3.1/3.2 on M1–M4.
 - **Deterministic numerical parity.** Fast-math (`MTLMathMode::Fast`) is permitted only where validated against reference FP32/FP16 parity tolerances; reduction order in `wo` and attention softmax is documented and invariant per device tier.
 
@@ -214,7 +213,7 @@ Reaching a limit is an **observable event**: log it in structured form, incremen
 
 - **`.specs/`** is the canonical home for policies, architecture contracts, and design change specs.
 - **Local, untracked operator data** (`.gguf` models, `.ikv` cartridges, `router.idx`, `.local/` scratch) is gitignored in `.gitignore`; never commit model weights, secrets, or machine-specific paths.
-- **Generated files** (such as Unicode pre-tokenizer tables and schema-derived types, once introduced) are checked in and grep-able, with a regeneration script verified in CI.
+- **Generated files** require checked-in, searchable output and a reproducible regeneration script. CI must check regeneration when these files are introduced.
 
 ---
 
@@ -266,7 +265,7 @@ A code change is done when:
 
 **Open questions**
 
-- *Toolchain pinning.* When the first Rust crate lands, should `rust-toolchain.toml` pin exact `1.100.1` or track `stable` with an explicit MSRV in `Cargo.toml`?
+- *Toolchain configuration.* Which stable toolchain pin or MSRV should accompany the first workspace, `rustfmt.toml` with `max_width = 100` and the workspace lint tables? None is checked in.
 - *Enforcement wiring (hooks and CI).* Neither pre-push hooks (`fmt`, `clippy`, `nextest`, Conventional Commits check) nor GitHub Actions workflows (macOS Apple Silicon runner) are wired yet — which runner tier and hook mechanism (for example, a `jj` push wrapper or Git pre-push hook) should enforce them once the workspace is created?
-- *MSL guidelines template.* The `Metal Shading Language (MSL) conventions` section was authored from Tiger Style core principles by analogy because `development-guidelines` has no MSL template — should we add an automated MSL syntax check (for example, a test calling `MTLDevice::newLibraryWithSource` in CI) as an explicit enforcement gate?
+- *MSL verification.* The MSL rules apply Tiger Style by analogy because the guidelines skill has no MSL template. Which CI hosts should verify runtime compilation with `MTLDevice::newLibraryWithSource` and run GPU parity tests?
 - *Clippy strictness opt-outs.* Which pedantic clippy lints (such as `cast_precision_loss` in FP32/FP16 inference math) should be explicitly allowed in `clippy.toml` once the first crate compiles?

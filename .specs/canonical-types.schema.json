@@ -10,9 +10,10 @@
       "pattern": "^[a-z]{2,4}_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
     },
     "Timestamp": {
-      "description": "RFC 3339 timestamp in UTC.",
+      "description": "RFC 3339 timestamp in UTC with a Z suffix. Enable date-time format validation.",
       "type": "string",
-      "format": "date-time"
+      "format": "date-time",
+      "pattern": "Z$"
     },
     "NonEmptyString": {
       "description": "UTF-8 string containing at least one non-whitespace character.",
@@ -23,12 +24,14 @@
     "Bytes": {
       "description": "Non-negative byte count represented as an unsigned 64-bit integer.",
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 18446744073709551615
     },
     "Tokens": {
       "description": "Non-negative token count represented as an unsigned 64-bit integer.",
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "maximum": 18446744073709551615
     },
     "Milliseconds": {
       "description": "Non-negative duration in milliseconds.",
@@ -41,7 +44,7 @@
       "pattern": "^[0-9a-f]{64}$"
     },
     "ErrorEnvelope": {
-      "description": "Boundary error envelope returned by CLI diagnostics and HTTP endpoints.",
+      "description": "Required fields for boundary errors in CLI diagnostics and HTTP endpoints.",
       "type": "object",
       "required": ["code", "message"],
       "additionalProperties": false,

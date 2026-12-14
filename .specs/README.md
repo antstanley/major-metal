@@ -8,17 +8,19 @@ Canonical design specifications, repo-wide policies, and pending design change s
 |---|---|
 | [`architecture-principles.md`](architecture-principles.md) | Hexagonal crate layout, `#![forbid(unsafe_code)]` quarantine, Metal 3/4 hardware tiers, clean-room Apache-2.0 / MIT boundary |
 | [`development-guidelines.md`](development-guidelines.md) | Tiger Style discipline, safe Rust + MSL conventions, explicit bounds, `jj` workflow, testing pyramid, Definition of Done |
-| [`canonical-types.schema.json`](canonical-types.schema.json) | Draft 2020-12 JSON Schema for repo-wide shared primitive types |
+| [`canonical-types.schema.json`](canonical-types.schema.json) | Shared Draft 2020-12 contracts for typed UUIDv7 `Id`, UTC `Timestamp`, `NonEmptyString`, `Bytes`, `Tokens`, `Milliseconds`, `Blake3Hex` and `ErrorEnvelope` |
+
+Schema consumers enable `date-time` format validation and preserve unsigned integers through `2^64 − 1`. The schema IDs identify local resources. Resolve references against the two checked-in sidecars.
 
 ## Per-Package Specs
 
 | Package | Index | Overview |
 |---|---|---|
-| `engine` (`crates/*`) | [`engine/README.md`](engine/README.md) | [`engine/specs/00-overview.md`](engine/specs/00-overview.md) |
+| `engine` (`crates/*`) | [`engine/README.md`](engine/README.md) | [`engine/specs/00-overview.md`](engine/specs/00-overview.md) · [Engine schema](engine/specs/canonical-types.schema.json) |
 
 ## Change Specs
 
-Pending design proposals awaiting acceptance and implementation (merged history moves to `changes/merged/`):
+The table lists pending designs in dependency order. Proposed changes do not establish an implementation. The archive for merged history is `changes/merged/`.
 
 | Change Spec | Status | Target | Summary |
 |---|---|---|---|

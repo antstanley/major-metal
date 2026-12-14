@@ -10,7 +10,7 @@ Introduce the core domain model (`01-domain-model.md`), the safe-Rust zero-copy 
 
 Every downstream engine component — Metal kernel dispatch, KV-cache allocation, sparse page indexing, cartridge mounting, and HTTP serving — depends on an immutable, bounds-checked description of the loaded GGUF model, its quantization topology (`Majorana-1` `1.716 bpw`, `Majorana-1S` `1.500 bpw`, or `Inkling-2-Mini` `Q4_K_M`/`Q6_K`), the tokenized prompt stream, and the Apple Silicon host's wired-memory ceiling.
 
-On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Metal GPU allocations at roughly `5.33 GiB` (`iogpu.wired_limit_mb == 0`). Validating model footprints, alignment, and KV/scratch reservations upfront in pure safe Rust prevents silent truncation, `u32` offset overflow, and opaque Metal allocation failures before a single GPU buffer is requested.
+Memory admission must include weight mappings, runtime overhead, KV cache, staging and host allocations. A planning example for an `8 GB` machine uses a reported working set of `5.33 GiB`. The actual probe and requested workload determine admission.
 
 ---
 
@@ -21,11 +21,13 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 | Adds `.specs/engine/specs/01-domain-model.md` | Create engine domain model: ID scheme, core entities, relationships, session lifecycle, and query/access patterns |
 | Adds `.specs/engine/specs/02-gguf-and-tokenizer.md` | Create GGUF v3 / trellis loader, `MemoryBudget` planner, BPE tokenizer, and Inkling chat/tool codec spec |
 | [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `01-domain-model.md` and `02-gguf-and-tokenizer.md` |
-| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `AppleSiliconDevice`, `MemoryBudget`, `ModelManifest`, `TrellisTensorDesc`, `QuantTensorDesc`, `TokenizerVocab`, `ChatTurn`, and `SessionState` |
+| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `AppleSiliconDevice`, `MemoryBudget`, `TrellisTensorDesc`, `QuantTensorDesc`, `ModelManifest`, `TokenizerVocab`, `ChatTurn`, `SessionState` |
 
 ---
 
 ## Proposed changes
+
+This proposal establishes the base contracts. Paths for new pages are relative to `.specs/engine/specs/`. Links below resolve from this proposal until the merge step rebases them.
 
 ### `.specs/engine/specs/01-domain-model.md` (Add — New Page)
 
@@ -33,7 +35,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global conventions live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Wire and storage shapes are formalized in [`canonical-types.schema.json`](canonical-types.schema.json).
+> **Read first:** Global conventions live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Wire and storage shapes are formalized in [`canonical-types.schema.json`](../engine/specs/canonical-types.schema.json).
 >
 > This page defines the core entities managed by `major-metal-core`, `major-metal-format`, and `major-metal-text`, their identifiers, relationships, lifecycles, and explicit domain limits.
 >
@@ -41,7 +43,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 >
 > ## ID scheme
 >
-> Persistent and runtime-tracked entities carry a typed identifier of the form `<prefix>_<uuid7>` matching global `$defs/Id`. Prefixes are stable and never reused.
+> Persistent and runtime-tracked entities use `<prefix>_<uuid7>` matching the shared `Id` definition. The table covers this page. Other pages register additional prefixes beside their entities. Each entity kind owns a unique prefix. References use the target kind’s prefix.
 >
 > | Prefix | Entity |
 > |---|---|
@@ -67,7 +69,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > - `wired_limit_override_bytes` — value read from `sysctl iogpu.wired_limit_mb` converted to bytes (`0` when unset)
 > - `max_threadgroup_memory_bytes` — device per-threadgroup memory ceiling (`Bytes`, typically `32768`)
 > - `supports_metal4` — boolean indicating `MTLLanguageVersion::Version4_0` and neural-accelerator tensor ops availability
-> - `page_size_bytes` — OS virtual page size (`16384` on Apple Silicon)
+> - `page_size_bytes` — probed virtual page size (`4096` or `16384` bytes)
 >
 > ### `MemoryBudget` (`bud_`)
 >
@@ -82,7 +84,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > - `kv_and_index_bytes` — reserved KV cache plus sparse index or slab ceiling (`Bytes`)
 > - `prefill_scratch_bytes` — transient chunked-prefill activation arena (`Bytes`)
 > - `headroom_bytes` — remaining margin below `effective_wired_cap_bytes` (`Bytes`)
-> - `prefill_chunk_tokens` — selected chunk width (`32`, `64`, `128`, `256`, or `512`)
+> - `prefill_chunk_tokens` — configured chunk capacity (`32`, `64`, `128`, `256`, `512` or `1024`) selected by the sizing table
 >
 > ### `ModelManifest` (`mdl_`)
 >
@@ -103,7 +105,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > - `expert_count` / `expert_used_count` / `expert_ffn_dim` — MoE geometry (`128`, `8`, `1152`)
 > - `vocab_size_padded` / `vocab_size_unpadded` — vocabulary bounds (`201024`, `200058`)
 > - `trellis_tensors` — array of `TrellisTensorDesc` (`201` entries for `Majorana-1`/`1S`; empty for `block_quant`)
-> - `quant_tensors` — array of `QuantTensorDesc` (standard `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`, `BF16`, `F32` tensors)
+> - `quant_tensors` — one or more `QuantTensorDesc` records for standard tensors, including floating-point controls
 >
 > ### `TrellisTensorDesc` (embedded value object)
 >
@@ -151,7 +153,8 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > - `role` — `system`, `user`, `assistant`, or `tool`
 > - `content` — UTF-8 text payload
 > - `thinking` — optional reasoning trace string (assistant turns)
-> - `tool_calls` — optional list of structured tool-call objects
+> - `tool_calls` — optional assistant-only array of 1–128 function calls. Each has a unique string `id`, `type = function` and a `function` with a nonempty `name` and JSON-encoded `arguments` string.
+> - `tool_call_id` — required only for `tool` replies. It identifies an outstanding assistant call and may be answered once.
 >
 > ### `SessionState` (`ses_`)
 >
@@ -165,15 +168,18 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > - `max_context_tokens` — hard ceiling for this session (`Tokens`)
 > - `turns` — ordered array of `ChatTurn`
 > - `created_at` — UTC `Timestamp`
+> - `error` — shared `ErrorEnvelope` present exactly when `phase = failed`
+>
+> Session validation enforces `context_tokens <= max_context_tokens` and a positive maximum. Idle and closed sessions have zero materialized tokens. A reset clears the error, token count, turns and prior lane state before reuse.
 >
 > ---
 >
 > ## Relationships
 >
 > ```text
-> AppleSiliconDevice (1) ──< (1..*) MemoryBudget
+> AppleSiliconDevice (1) ──< (0..*) MemoryBudget
 > ModelManifest      (1) ──  (1)    TokenizerVocab
-> ModelManifest      (1) ──< (0..201) TrellisTensorDesc
+> ModelManifest      (1) ──< (0 or 201) TrellisTensorDesc
 > ModelManifest      (1) ──< (1..*) QuantTensorDesc
 > ModelManifest      (1) ──< (0..*) SessionState
 > SessionState       (1) ──< (0..*) ChatTurn
@@ -184,22 +190,18 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > ## Lifecycle / state machine
 >
 > ```text
->   [idle] ──(submit_prompt)──> [prefilling] ──(prefill_done)──> [decoding]
->     ^                             |                                |
->     |                       (budget/io err)                  (eos | max_tok)
->     |                             v                                v
->     +───────(reset)─────────── [failed] <──(gpu/oom err)─────── [paused]
->                                   |                                |
->                               (close)                           (close)
->                                   v                                v
->                               [closed] <───────────────────────────+
+> idle or paused   --submit_prompt--> prefilling --prefill_done--> decoding
+> decoding         --eos, stop or token limit--> paused
+> prefilling or decoding --budget, I/O, GPU or memory error--> failed
+> paused or failed --reset--> idle
+> any live phase   --close, cancel and drain--> closed
 > ```
 >
 > - **`idle`**: session allocated with zero KV tokens; ready for initial prompt or `.ikv` mount.
 > - **`prefilling`**: chunked prompt ingestion advancing `context_tokens` in bounded `prefill_chunk_tokens` steps.
 > - **`decoding`**: token-by-token generation; transitions to `paused` on EOS, stop sequence, or `max_tokens`.
 > - **`paused`**: retains KV state for multi-turn continuation via `submit_prompt`, or `reset` back to `idle`.
-> - **`failed`**: terminal error state carrying a typed `ErrorEnvelope`; requires `reset` or `close`.
+> - **`failed`** retains a typed `ErrorEnvelope` until `reset` or `close`.
 > - **`closed`**: all per-session KV and scratch slots released.
 >
 > ---
@@ -211,14 +213,14 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > | Resolve tensor byte range by name | `O(1)` hash lookup in `ModelManifest` map |
 > | Resolve trellis tensor by `(layer_idx, slot)` | `O(1)` fixed array index `[24]` |
 > | Encode UTF-8 string to `Vec<u32>` token IDs | Single-pass GPT-4o pre-tokenizer + bounded BPE merge loop |
-> | Compute `MemoryBudget` before allocation | Pure deterministic arithmetic over `AppleSiliconDevice` and `ModelManifest` |
+> | Compute `MemoryBudget` before allocation | Checked arithmetic over device, manifest and validated workload reservations |
 >
 > ---
 >
 > ## Assumptions and open questions
 >
 > **Assumptions**
-> - All Apple Silicon hosts have a `16384`-byte OS virtual page size.
+> - A successful host probe supplies a supported page size and positive device limits.
 > - `inkling2_loop` layer geometry (`24` physical -> `48` executed, `40` SWA + `8` global) is invariant across `Majorana-1`, `Majorana-1S`, and `Inkling-2-Mini Q4_K_M`.
 >
 > **Decisions**
@@ -234,7 +236,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in [`01-domain-model.md`](01-domain-model.md).
+> **Read first:** Global rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Domain entities live in `01-domain-model.md`.
 >
 > This page defines `major-metal-format`'s GGUF v3 and trellis parser, `major-metal-core`'s Apple Silicon `MemoryBudget` planner, and `major-metal-text`'s BPE tokenizer and Inkling chat/tool codec.
 >
@@ -243,7 +245,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > ## Responsibilities
 >
 > 1. Parse and validate GGUF v3 headers, KV metadata, tensor directory entries, and `trellis.*` tables from an immutable `&[u8]` slice in pure safe Rust (`#![forbid(unsafe_code)]`).
-> 2. Verify every tensor byte offset and byte length against `file_size_bytes` with checked `u64` arithmetic and 32-byte GGUF data alignment.
+> 2. Validate GGUF v3 `general.alignment` as a positive multiple of eight, using `32` only when absent. Resolve tensor offsets relative to the aligned data section and validate absolute ranges against `file_size_bytes` with checked `u64` arithmetic.
 > 3. Compute a deterministic `MemoryBudget` against `AppleSiliconDevice` before allocating Metal buffers, rejecting configurations that exceed safe wired headroom with actionable diagnostics.
 > 4. Tokenize UTF-8 prompts and format Inkling reasoning (`--effort`) and tool-call turns deterministically, matching `llama-tokenize` token-for-token.
 >
@@ -268,11 +270,17 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > | `MEM_METAL_RUNTIME_RESERVE_BYTES` | `134_217_728` (`128 MiB`) | Fixed Metal driver and pipeline state reserve subtracted from working-set cap |
 > | `BPE_TOKEN_BYTES_MAX` | `4096` | Maximum single vocabulary token length |
 > | `BPE_MERGE_STEPS_MAX` | `65536` | Explicit loop bound per pre-tokenized piece |
+> | `GGUF_ARRAY_DEPTH_MAX` | `8` | Maximum nested metadata array depth |
+> | `GGUF_ARRAY_ITEMS_MAX` | `1_048_576` | Maximum items per metadata array |
+>
+> Reject duplicate keys, overlapping tensor payloads, unsupported byte order, zero or invalid dimensions and inconsistent block sizes before binding weights. Check array counts against remaining bytes and bound total allocation by the host budget. No cast to a host index precedes a checked conversion.
+>
+> Select `trellis` only with complete metadata, exactly `201` named tensors and the required output groups and row scales. Validate each descriptor range, rotation divisibility, supported kind and `bit_rate_min <= bit_rate_max`. The `block_quant` family has no trellis descriptors. Validate vocabulary counts against the manifest and every control ID against the usable token range. Exclude padded IDs from output. Return a typed error on BPE bound exhaustion.
 >
 > ### Port traits (`major-metal-core::ports`)
 >
 > ```rust
-> pub trait MappedFile: Send + Sync {
+> pub trait MappedFile: std::any::Any + Send + Sync {
 >     fn len_bytes(&self) -> Bytes;
 >     fn as_slice(&self) -> &[u8];
 >     fn page_size_bytes(&self) -> u32;
@@ -283,6 +291,8 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > }
 > ```
 >
+> A mapping exposes only its logical file length. The backend checks the concrete mapping type through `Any` before using adapter-specific no-copy guarantees.
+>
 > ### Unified-memory chunk sizing tiers (`MemoryBudget`)
 >
 > | `effective_wired_cap_bytes` | Default `prefill_chunk_tokens` (trellis) | Default `prefill_chunk_tokens` (`block_quant`) | Target Apple Silicon examples |
@@ -292,9 +302,11 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > | `> 12 GiB` and `<= 32 GiB` | `256` | `512` | `24 GB`–`36 GB` Pro Macs |
 > | `> 32 GiB` | `512` | `1024` | `48 GB`–`192 GB` Pro/Max/Ultra Macs |
 >
-> `effective_wired_cap_bytes` is computed as `min(base_cap, unified_memory_bytes - MEM_OS_RESERVE_BYTES_MIN).saturating_sub(MEM_METAL_RUNTIME_RESERVE_BYTES)`, where `base_cap` is `wired_limit_override_bytes` when non-zero or `recommended_working_set_bytes` otherwise. On an `8 GB` M2 (`recommended_working_set_bytes ≈ 5.33 GiB`), this yields `~5.21 GiB`, fitting `Majorana-1S` (`4.94 GiB` total) under default macOS settings without `sysctl` changes.
+> Set `base_cap` to the nonzero wired override or the recommended working set. Reserve `MEM_OS_RESERVE_BYTES_MIN` and `MEM_METAL_RUNTIME_RESERVE_BYTES` from physical memory. The effective GPU cap is the lesser of (a) `base_cap` minus the runtime reserve and (b) the remaining physical memory minus all host-only reservations, including tokenizer tables, queues, RAM caches and I/O staging. Use checked `u64` arithmetic throughout. Reject underflow, overflow and invalid probe values.
 >
-> When `weights_bytes + params_bytes + kv_and_index_bytes + prefill_scratch_bytes > effective_wired_cap_bytes`, `MemoryBudget::plan` returns `Err(BudgetError::ExceedsWiredCap { required_bytes, cap_bytes, suggested_wired_limit_mb })` without allocating GPU memory. On an `8 GB` Mac loading `Majorana-1` (`5.32 GiB`) or `16.74M` Macro-RAG (`5.23 GiB`), `suggested_wired_limit_mb` reports `6144`–`6656` (keeping `>= 1 GiB` for macOS) or recommends `Majorana-1S` short context.
+> Charge every physical allocation once, including page rounding. GPU-visible buffers count against the wired cap, including shared mappings. Count copied controls in `params_bytes`, model mappings in `weights_bytes`, all lanes, slab and indexes in `kv_and_index_bytes`, and transient GPU arenas in `prefill_scratch_bytes`. The sum must fit the effective cap. `headroom_bytes` equals the cap minus that sum. Repeat admission before growth, new lanes or changed reservations.
+>
+> For example, `5.33 GiB` less `128 MiB` leaves about `5.21 GiB` before any tighter physical constraint. A `5.23 GiB` request fails. Return `BudgetError::ExceedsWiredCap { required_bytes, cap_bytes, suggested_wired_limit_mb }` before allocation. A suggestion is optional and only valid when the entire plan fits physical memory with reserves. Compute it by rounding the requirement plus runtime reserve up to whole MiB. Otherwise recommend a smaller workload. The engine never changes system settings.
 >
 > ---
 >
@@ -308,8 +320,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 >            1. Check magic "GGUF", version == 3, counts <= limits
 >            2. Parse KV table -> validate inkling2_loop invariants
 >            3. Parse tensor directory -> check u64 bounds & alignment
->            4. Detect trellis.weight_names -> build 201 TrellisTensorDesc
->               and validate 3-group output.trellis_*_{0,1,2} + rbs
+>            4. Bind the validated trellis or block-quantized family
 >                     │
 >                     v
 >          major-metal-core::MemoryBudget::plan(&device, &manifest, &cfg)
@@ -337,35 +348,42 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 > ## Assumptions and open questions
 >
 > **Assumptions**
-> - GGUF files are little-endian and 32-byte aligned per the upstream GGUF v3 specification.
+> - The supported model profile uses little-endian GGUF v3. Alignment follows the [GGUF format](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md).
 > - `Majorana-1` and `Majorana-1S` share the exact `Inkling-2-Mini` GPT-4o byte-level BPE tokenizer metadata embedded in the GGUF.
 >
 > **Decisions**
-> - *Slice-cursor safe decoder.* **All GGUF decoding operates on `&[u8]` with checked `split_at` and `from_le_bytes`, never pointer casts.** Guarantees zero UB on hostile or truncated `.gguf` files under `#![forbid(unsafe_code)]`.
-> - *Upfront `MemoryBudget` rejection.* **Fail fast before `MTLBuffer` allocation when unified-memory headroom is violated.** Prevents macOS jetsam/swap stalls on `8 GB` Macs and gives the user exact `sysctl iogpu.wired_limit_mb` or `Majorana-1S` guidance.
+> - *Slice decoder.* **Use checked slice access and little-endian conversion.** Truncated or hostile files return typed errors without pointer casts.
+> - *Upfront admission.* **Validate the whole workload before allocating GPU buffers.** This catches configurations where the weights fit but the runtime cannot reserve enough memory.
 >
 > **Open questions**
 > - *Unicode table generation.* Should `crates/major-metal-text/src/unicode_tables.rs` be generated from the Unicode Character Database via a checked-in pure-Rust `xtask` script so it remains 100% clean-room?
 
 ### `.specs/engine/specs/00-overview.md` → Detail pages (Modify)
 
-> Replace the `2026-12-14-domain_model_gguf_and_tokenizer.md` row in `Detail pages` with direct links to [`01-domain-model.md`](01-domain-model.md) and [`02-gguf-and-tokenizer.md`](02-gguf-and-tokenizer.md).
+Replace the row for `2026-12-14-domain_model_gguf_and_tokenizer.md` with the following.
+
+> | `01-domain-model.md` | Canonical | Domain entities and session lifecycle |
+> | `02-gguf-and-tokenizer.md` | Canonical | Loader, memory budget and tokenizer |
 
 ### `.specs/engine/specs/00-overview.md` → Scope summary (Modify)
 
-> Update the `Domain model, GGUF/trellis loader, tokenizer, memory budget` row in `Scope summary` from `Not yet implemented` to `Implemented in major-metal-core, major-metal-format, major-metal-text`.
+Replace the row for `2026-12-14-domain_model_gguf_and_tokenizer.md` with the following.
+
+> | Domain model, GGUF/trellis loader, tokenizer, memory budget | Implemented in `major-metal-core`, `major-metal-format` and `major-metal-text` | `01-domain-model.md`, `02-gguf-and-tokenizer.md` |
 
 ### `.specs/engine/specs/canonical-types.schema.json` → `$defs` (Add)
 
-> Fold the eight entity and value-object `$defs` from `Type changes` below into `.specs/engine/specs/canonical-types.schema.json`.
+> Add the 8 definitions in `Type changes` to the engine schema. Preserve existing definitions.
 
 ---
 
 ## Type changes
 
+The fragment uses Draft 2020-12. Structural validation precedes the semantic checks in the proposed contracts. Trait signatures and internal GPU handles are Rust interfaces outside the JSON schema.
+
 ```json
 {
-  "$comment": "Fragment for 2026-12-14-domain_model_gguf_and_tokenizer. Folds into .specs/engine/specs/canonical-types.schema.json on merge.",
+  "$comment": "Draft 2020-12. Fold into .specs/engine/specs/canonical-types.schema.json on merge.",
   "$defs": {
     "AppleSiliconDevice": {
       "type": "object",
@@ -381,12 +399,12 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
       ],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^dev_" },
         "name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
-        "unified_memory_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
-        "recommended_working_set_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "unified_memory_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes", "minimum": 1 },
+        "recommended_working_set_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes", "minimum": 1 },
         "wired_limit_override_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
-        "max_threadgroup_memory_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "max_threadgroup_memory_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes", "minimum": 1 },
         "supports_metal4": { "type": "boolean" },
         "page_size_bytes": { "type": "integer", "enum": [4096, 16384] }
       }
@@ -406,8 +424,8 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
       ],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
-        "device_id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^bud_" },
+        "device_id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^dev_" },
         "effective_wired_cap_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
         "weights_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
         "params_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
@@ -437,10 +455,10 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
       "additionalProperties": false,
       "properties": {
         "weight_name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
-        "rot_in": { "type": "integer", "minimum": 1 },
-        "rot_out": { "type": "integer", "minimum": 1 },
+        "rot_in": { "enum": [256, 384, 768, 3072] },
+        "rot_out": { "enum": [1, 32, 384, 768, 1024, 3072] },
         "codes_offset_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
-        "codes_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "codes_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes", "minimum": 1 },
         "desc_offset_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
         "gamma_offset_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
         "signs_offset_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
@@ -449,7 +467,12 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
         "kind": { "type": "string", "enum": ["hash", "nvfp4", "vhash"] },
         "bit_rate_min": { "type": "integer", "minimum": 1, "maximum": 4 },
         "bit_rate_max": { "type": "integer", "minimum": 1, "maximum": 4 }
-      }
+      },
+      "allOf": [
+        { "if": {"properties": {"bit_rate_min": {"const": 2}}}, "then": {"properties": {"bit_rate_max": {"minimum": 2}}} },
+        { "if": {"properties": {"bit_rate_min": {"const": 3}}}, "then": {"properties": {"bit_rate_max": {"minimum": 3}}} },
+        { "if": {"properties": {"bit_rate_min": {"const": 4}}}, "then": {"properties": {"bit_rate_max": {"minimum": 4}}} }
+      ]
     },
     "QuantTensorDesc": {
       "type": "object",
@@ -462,10 +485,10 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
           "type": "array",
           "minItems": 1,
           "maxItems": 4,
-          "items": { "type": "integer", "minimum": 1 }
+          "items": { "type": "integer", "minimum": 1, "maximum": 18446744073709551615 }
         },
         "data_offset_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
-        "byte_length": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" }
+        "byte_length": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes", "minimum": 1 }
       }
     },
     "ModelManifest": {
@@ -496,9 +519,9 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
       ],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^mdl_" },
         "file_path": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
-        "file_size_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes" },
+        "file_size_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes", "minimum": 1 },
         "gguf_version": { "type": "integer", "const": 3 },
         "architecture": { "type": "string", "const": "inkling2_loop" },
         "weight_family": { "type": "string", "enum": ["trellis", "block_quant"] },
@@ -514,17 +537,14 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
         "expert_count": { "type": "integer", "const": 128 },
         "expert_used_count": { "type": "integer", "const": 8 },
         "expert_ffn_dim": { "type": "integer", "const": 1152 },
-        "vocab_size_padded": { "type": "integer", "minimum": 1 },
-        "vocab_size_unpadded": { "type": "integer", "minimum": 1 },
-        "trellis_tensors": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/TrellisTensorDesc" }
-        },
-        "quant_tensors": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/QuantTensorDesc" }
-        }
-      }
+        "vocab_size_padded": { "const": 201024 },
+        "vocab_size_unpadded": { "const": 200058 },
+        "trellis_tensors": { "type": "array", "items": {"$ref": "#/$defs/TrellisTensorDesc"} },
+        "quant_tensors": { "type": "array", "items": {"$ref": "#/$defs/QuantTensorDesc"}, "minItems": 1, "maxItems": 8192 }
+      },
+      "if": { "properties": {"weight_family": {"const": "trellis"}} },
+      "then": { "properties": {"trellis_tensors": {"minItems": 201, "maxItems": 201}} },
+      "else": { "properties": {"trellis_tensors": {"maxItems": 0}} }
     },
     "TokenizerVocab": {
       "type": "object",
@@ -541,14 +561,14 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
       ],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
-        "vocab_size": { "type": "integer", "minimum": 1 },
-        "bos_token_id": { "type": "integer", "minimum": 0 },
-        "eos_token_id": { "type": "integer", "minimum": 0 },
-        "eot_token_id": { "type": "integer", "minimum": 0 },
-        "think_start_token_id": { "type": "integer", "minimum": 0 },
-        "think_end_token_id": { "type": "integer", "minimum": 0 },
-        "merge_count": { "type": "integer", "minimum": 0 },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^tok_" },
+        "vocab_size": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "bos_token_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "eos_token_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "eot_token_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "think_start_token_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "think_end_token_id": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "merge_count": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
         "pre_tokenizer": { "type": "string", "const": "gpt4o_bpe" }
       }
     },
@@ -562,37 +582,66 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
         "thinking": { "type": "string" },
         "tool_calls": {
           "type": "array",
-          "items": { "type": "object", "additionalProperties": true }
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "required": ["id", "type", "function"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+              "type": { "const": "function" },
+              "function": {
+                "type": "object",
+                "required": ["name", "arguments"],
+                "additionalProperties": false,
+                "properties": {
+                  "name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
+                  "arguments": { "type": "string" }
+                }
+              }
+            }
+          }
+        },
+        "tool_call_id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": {"role": {"const": "assistant"}} },
+          "else": { "properties": {"tool_calls": false, "thinking": false} }
+        },
+        {
+          "if": { "properties": {"role": {"const": "tool"}} },
+          "then": { "required": ["tool_call_id"] },
+          "else": { "properties": {"tool_call_id": false} }
         }
-      }
+      ]
     },
     "SessionState": {
       "type": "object",
-      "required": [
-        "id",
-        "model_id",
-        "phase",
-        "context_tokens",
-        "max_context_tokens",
-        "turns",
-        "created_at"
-      ],
+      "required": ["id", "model_id", "phase", "context_tokens", "max_context_tokens", "turns", "created_at"],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
-        "model_id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
-        "phase": {
-          "type": "string",
-          "enum": ["idle", "prefilling", "decoding", "paused", "closed", "failed"]
-        },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^ses_" },
+        "model_id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^mdl_" },
+        "phase": { "type": "string", "enum": ["idle", "prefilling", "decoding", "paused", "closed", "failed"] },
         "context_tokens": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens" },
-        "max_context_tokens": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens" },
-        "turns": {
-          "type": "array",
-          "items": { "$ref": "#/$defs/ChatTurn" }
+        "max_context_tokens": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens", "minimum": 1 },
+        "turns": { "type": "array", "items": {"$ref": "#/$defs/ChatTurn"} },
+        "created_at": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Timestamp" },
+        "error": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/ErrorEnvelope" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": {"phase": {"const": "failed"}} },
+          "then": { "required": ["error"] },
+          "else": { "properties": {"error": false} }
         },
-        "created_at": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Timestamp" }
-      }
+        {
+          "if": { "properties": {"phase": {"enum": ["idle", "closed"]}} },
+          "then": { "properties": {"context_tokens": {"const": 0}} }
+        }
+      ]
     }
   }
 }
@@ -616,13 +665,11 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 
 ## Merge plan
 
-1. Create `.specs/engine/specs/01-domain-model.md` and `.specs/engine/specs/02-gguf-and-tokenizer.md` from the `Proposed changes` blocks above.
-2. Apply the `Detail pages` and `Scope summary` modifications to `.specs/engine/specs/00-overview.md` and bump its `**Date:**`.
-3. Fold all eight `$defs` from `Type changes` into `.specs/engine/specs/canonical-types.schema.json`.
-4. Update `.specs/engine/README.md` to list `01-domain-model.md` and `02-gguf-and-tokenizer.md`.
-5. Flip this file's `**Status:**` to `Merged`, stamp `**Merged:** YYYY-MM-DD`, move it to `.specs/changes/merged/`, and update `.specs/README.md`.
-
----
+1. After implementation verification and `Implemented` status, create the declared new pages from their quoted blocks. Remove quote markers, stamp the merge date and rebase global links from `../` to `../../`. Rebase the engine schema to its local filename. Link only existing sibling pages and retain later page names as plain text until those pages exist.
+2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package.
+3. Fold the fragment into the engine schema's `$defs` without overwrites. Validate all references, constraints and examples against the shared and combined schemas.
+4. Set this proposal to `Merged`, add `**Merged:** YYYY-MM-DD` and move it to `.specs/changes/merged/`. Rebase its relative links one directory deeper. Replace the pending index row with a history link.
+5. Check all links, package status rows and the dependency references of remaining proposals.
 
 ## Assumptions and open questions
 
@@ -633,7 +680,7 @@ On `8 GB` Apple Silicon Macs (such as an `8 GB` M2), macOS caps default wired Me
 **Decisions**
 
 - *Separate format and text crates.* **Split `major-metal-format` and `major-metal-text` from `major-metal-runtime`.** Keeps binary parsers and BPE tables independently fuzzable and fast to recompile without pulling Metal or inference scheduler code.
-- *Explicit `suggested_wired_limit_mb` error payload.* **Include actionable `sysctl` guidance in `BudgetError::ExceedsWiredCap`.** Gives `8 GB` Mac users an immediate, exact remedy when loading `Majorana-1` (`5.32 GiB`) against macOS's `5.33 GiB` default cap.
+- *Memory diagnostics.* **Report only feasible wired limits.** Increasing the GPU ceiling cannot recover memory already reserved by macOS or the host workload.
 
 **Open questions**
 

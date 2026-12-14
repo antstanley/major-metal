@@ -20,11 +20,13 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 |---|---|
 | Adds `.specs/engine/specs/03-metal-trellis-runtime.md` | Create Metal adapter, MSL kernel suite, `inkling2_loop` execution schedule, continuous batching, sampler, and parity harness spec |
 | [`.specs/engine/specs/00-overview.md`](../engine/specs/00-overview.md) | Update `Detail pages` and `Scope summary` to list `03-metal-trellis-runtime.md` |
-| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `MetalCapabilityTier`, `KernelDispatchPlan`, `SamplingParams`, `PrefillStats`, `DecodeStepStats`, and `ParityReport` |
+| [`.specs/engine/specs/canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `$defs` for `MetalCapabilityTier`, `KernelDispatchPlan`, `SamplingParams`, `PrefillStats`, `DecodeStepStats`, `ParityReport` |
 
 ---
 
 ## Proposed changes
+
+Merge after the domain, GGUF and tokenizer proposal (pages 01–02). Paths for new pages are relative to `.specs/engine/specs/`. Links below resolve from this proposal until the merge step rebases them.
 
 ### `.specs/engine/specs/03-metal-trellis-runtime.md` (Add — New Page)
 
@@ -32,7 +34,7 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 >
 > **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 >
-> **Read first:** Global unsafe quarantine, Metal tiering, and Tiger Style MSL rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in `01-domain-model.md`.
+> **Read first:** Global unsafe quarantine, Metal tiering, and Tiger Style MSL rules live in [`.specs/architecture-principles.md`](../architecture-principles.md) and [`.specs/development-guidelines.md`](../development-guidelines.md). Domain entities live in `01-domain-model.md`.
 >
 > This page defines the `major-metal-metal` GPU adapter, the MSL shader suite for bitshift-trellis and `Q4_K`/`Q6_K` weights, the `inkling2_loop` 48-layer forward schedule in `major-metal-runtime`, multi-lane continuous batching, sampling, and the reference parity harness.
 >
@@ -43,8 +45,8 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 > 1. Wrap `objc2-metal` (`MTLDevice`, `MTLCommandQueue`, `MTLLibrary`, `MTLComputePipelineState`, `MTLBuffer`) and page-aligned `mmap` zero-copy weight buffers behind safe RAII handles in `major-metal-metal`.
 > 2. Compile embedded MSL source files at runtime via `newLibraryWithSource` using `MTLLanguageVersion::Version3_1` / `3_2` (Metal 3) or `Version4_0` with `-DMAJOR_METAL_V4` (Metal 4 on `M5+`).
 > 3. Execute the `inkling2_loop` 24-physical / 48-executed forward pass (`L0..L5`, 3x `L6..L17` with low-rank loop controllers, `L18..L23`) for both `trellis` (`Majorana-1`/`1S`) and `block_quant` (`Q4_K_M`/`Q6_K`) models.
-> 4. Pipeline up to two command buffers in flight during greedy decode (`temperature == 0.0`) with zero CPU-GPU round-trips, and support continuous batched decode across `1..=16` concurrent lanes.
-> 5. Verify exact greedy token and logit KL parity against `SyzygyResearch/llama.cpp-mach` (`Majorana-1`/`1S`) and `llama.cpp` (`Q4_K_M`).
+> 4. Allow up to two ordered greedy decode command buffers in flight when all inputs are resident and GPU-side dependencies are satisfied. Support `1..=16` concurrent lanes. Host sampling, cancellation and cold-page I/O require explicit completion points.
+> 5. Check exact greedy token agreement and bounded logit and KL differences against `SyzygyResearch/llama.cpp-mach` for trellis models and `llama.cpp` for block quantization.
 >
 > This component does **not** own: GGUF parsing (`02-gguf-and-tokenizer.md`), `WHT-KV4` / sparse indexing / `.ikv` cartridges (`04-kv-sparse-and-ikv.md`), or HTTP serving (`06-cli-and-http-server.md`).
 >
@@ -56,12 +58,13 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 >
 > | Constant | Value | Domain bounded |
 > |---|---|---|
-> | `METAL_THREADGROUP_BYTES_MAX` | `32_768` (`32 KiB`) | Hard Apple Silicon threadgroup memory cap per kernel |
+> | `METAL_THREADGROUP_BYTES_MAX` | `32_768` (`32 KiB`) | Engine ceiling for static plus dynamic threadgroup memory |
+> | `METAL_BUFFER_BINDINGS_MAX` | `31` | Maximum direct buffer slots per dispatch |
 > | `METAL_INFLIGHT_CMDBUFS_MAX` | `2` | Maximum pipelined greedy decode command buffers in flight |
 > | `BATCH_LANES_MAX` | `16` | Maximum concurrent continuous-batching decode lanes |
 > | `MOE_TILE_SIMT_THRESHOLD` | `16` | Token-tile cutoff dispatching `k_trellis_mm_moe_simt` (`< 16`) vs. tiled GEMM (`>= 16`) |
 > | `FWHT_SIMD_RADIX` | `32` | First 5 Hadamard butterfly stages executed register-only via `simd_shuffle_xor` |
-> | `SAMPLER_TOP_K_MAX` | `1024` | Explicit upper bound on top-k candidate sorting |
+> | `SAMPLER_TOP_K_MAX` | `1024` | Maximum nonzero top-k request. A disabled filter uses the bounded unpadded vocabulary. |
 > | `LOOPCD_OMEGA_MIN` / `MAX` | `0.0` / `2.0` | Valid LoopCD contrastive decoding weight range |
 > | `PARITY_MAX_LOGIT_DIFF_F32` | `0.05` | Maximum tolerated logit delta on short prefill parity tests |
 > | `PARITY_MAX_KL_DIVERGENCE` | `0.01` | Maximum tolerated KL divergence on reference parity dumps |
@@ -72,29 +75,55 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 > pub trait ComputeBackend: Send + Sync {
 >     fn capability_tier(&self) -> MetalCapabilityTier;
 >     fn alloc_shared(&self, len: Bytes) -> Result<BufferHandle, BackendError>;
->     fn wrap_mmap_nocopy(&self, file: &dyn MappedFile) -> Result<BufferHandle, BackendError>;
+>     fn write_shared(&self, dst: &BufferHandle, offset: Bytes, src: &[u8])
+>         -> Result<(), BackendError>;
+>     fn read_shared(&self, src: &BufferHandle, offset: Bytes, dst: &mut [u8])
+>         -> Result<(), BackendError>;
+>     fn wrap_mmap_nocopy(&self, file: std::sync::Arc<dyn MappedFile>)
+>         -> Result<BufferHandle, BackendError>;
 >     fn begin_command_batch(&self) -> Result<CommandBatchId, BackendError>;
->     fn encode_dispatch(&self, batch: CommandBatchId, plan: &KernelDispatchPlan) -> Result<(), BackendError>;
+>     fn encode_dispatch(
+>         &self, batch: CommandBatchId, plan: &KernelDispatchPlan,
+>         bindings: &[BufferBinding],
+>     ) -> Result<(), BackendError>;
 >     fn encode_barrier(&self, batch: CommandBatchId) -> Result<(), BackendError>;
 >     fn commit_async(&self, batch: CommandBatchId) -> Result<(), BackendError>;
 >     fn wait_batch(&self, batch: CommandBatchId) -> Result<Milliseconds, BackendError>;
 >     fn commit_and_wait(&self, batch: CommandBatchId) -> Result<Milliseconds, BackendError>;
+>     fn discard_uncommitted(&self, batch: CommandBatchId) -> Result<(), BackendError>;
+> }
+>
+> pub struct BufferBinding {
+>     pub handle: BufferHandle,
+>     pub offset_bytes: Bytes,
+>     pub extent_bytes: Bytes,
 > }
 > ```
 >
-> Every `encode_dispatch` implementation inside `major-metal-metal` asserts:
-> 1. `plan.threadgroup_memory_bytes <= device.max_threadgroup_memory_bytes`.
-> 2. Every buffer binding satisfies `offset_bytes.checked_add(extent_bytes) <= buffer_len_bytes`.
-> 3. `grid_size` and `threadgroup_size` are non-zero and within device threadgroup caps.
+> `BufferBinding` is a transient Rust argument. Its slice position identifies the direct buffer slot, including any uniform buffer. Only the count belongs to the serializable plan. The host validates each dispatch before encoding and returns `BackendError` on failure.
+>
+> 1. Verify the kernel signature, slot count, access rights and alignment. Reject unknown or stale handles and any write to a read-only weight mapping.
+> 2. Require `bindings.len() == plan.buffer_binding_count`. Each nonempty range covers the kernel's checked access footprint and ends at or before the logical buffer length using checked addition.
+> 3. Check nonzero grid axes separately from per-axis and product limits on the threadgroup. Check the sum of static and dynamic memory against both the named cap and the device. Guard partial tiles without diverging around barriers.
+>
+> Only adapter-owned immutable mappings with verified page-aligned spans, stable backing and lifetime guarantees qualify for no-copy use. Validate the actual backing in the adapter. An arbitrary safe `MappedFile` implementation cannot establish those guarantees. Use a budgeted copy or a typed error for unsupported mappings. Page rounding never extends the logical readable range.
+>
+> Use `write_shared` for input tokens and uniforms and `read_shared` for CPU sampling and telemetry. Each method checks handle ownership, access permissions and the entire byte range with checked arithmetic. Serialize CPU access against GPU use. Reject a conflicting in-flight access. Neither method exposes a raw pointer or an outstanding host borrow.
+>
+> A buffer handle retains its mapping. An encoded batch retains each bound handle until discarded before submission or drained to completion, including on cancellation and failed submissions. A committed batch cannot be discarded. CPU reads wait for completion, and the scheduler never recycles in-flight slots. An earlier EOS or cancellation suppresses speculative output and KV updates for that lane.
 >
 > ### Runtime entities and telemetry
 >
-> - **`MetalCapabilityTier`**: device execution profile enum (`metal3_simdgroup` on `M1`–`M4`, `metal4_tensor_ops` on `M5+`).
+> - **`MetalCapabilityTier`** is the selected execution profile. Use `metal4_tensor_ops` only after capability and pipeline checks succeed. Forced Metal 3, unavailable acceleration or failed optional compilation select `metal3_simdgroup`. Failure to build the baseline produces a typed error.
 > - **`KernelDispatchPlan`** (`dsp_`): validated compute dispatch descriptor (`kernel_name`, `grid_size`, `threadgroup_size`, `threadgroup_memory_bytes`, `buffer_binding_count`).
 > - **`SamplingParams`**: validated decoding configuration (`temperature`, `top_p`, `top_k`, `seed`, `loopcd_omega`).
-> - **`PrefillStats`**: chunked prompt ingestion telemetry (`prompt_tokens`, `chunk_tokens`, `prefill_ms`, `prefill_tok_s`).
+> - **`PrefillStats`** records `prompt_tokens`, configured `chunk_tokens` from the memory plan, `prefill_ms` and `prefill_tok_s`. A short last chunk leaves the reported capacity unchanged.
 > - **`DecodeStepStats`**: single-stream or multi-lane generation telemetry (`generated_tokens`, `active_lanes`, `decode_ms`, `decode_tok_s`, `agg_decode_tok_s`).
 > - **`ParityReport`** (`par_`): reference verification output (`reference_engine`, `tokens_checked`, `exact_argmax_matches`, `max_logit_diff`, `max_kl_divergence`, `passed`).
+>
+> `SamplingParams` requires finite numbers and a `u64` seed. Temperature zero selects argmax with ties resolved by the lowest usable token ID. Positive temperature uses the seeded sampler. A zero `top_k` disables the top-k filter. Apply top-p to the surviving distribution. LoopCD uses `(1 + omega) * pass3 - omega * pass2` on comparable logits before sampling. Skip the extra projection at zero weight.
+>
+> `ParityReport.passed` requires positive `tokens_checked`, matching `exact_argmax_matches`, finite metrics, `max_logit_diff <= 0.05` and `max_kl_divergence <= 0.01`. Measure the largest absolute logit difference and KL from reference to candidate probabilities over the same unpadded vocabulary and identical token prefixes. Reject impossible counts. A supplemental `erisinky` comparison records its own report.
 >
 > ### Clean-room MSL kernel inventory (`shaders/`)
 >
@@ -137,6 +166,7 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 > ## Implementation layout
 >
 > ```text
+> crates/major-metal-core/src/ports.rs
 > crates/major-metal-metal/src/{lib.rs, device.rs, buffer.rs, mmap.rs, compiler.rs, dispatch.rs, sysctl.rs, error.rs}
 > crates/major-metal-runtime/src/{lib.rs, engine.rs, schedule.rs, trellis_ops.rs, q4k_ops.rs, lanes.rs, sampler.rs, parity.rs, error.rs}
 > shaders/{common_abi.h, fwht.metal, trellis_decode.metal, trellis_prefill.metal, quant_q4k.metal, inkling_ops.metal}
@@ -148,12 +178,12 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 >
 > **Assumptions**
 > - Apple Silicon GPUs expose a 32-thread SIMD width (`simd_shuffle_xor` across 32 lanes) across all M1–M5+ generations.
-> - `MTLResourceOptions::StorageModeShared` provides coherent unified CPU/GPU visibility for zero-copy mmapped GGUF weight buffers when pointer and length are `16384`-byte page-aligned.
+> - No-copy eligibility depends on the probed OS page size and the [Metal buffer contract](https://developer.apple.com/documentation/metal/mtldevice/makebuffer%28bytesnocopy%3Alength%3Aoptions%3Adeallocator%3A%29).
 >
 > **Decisions**
 > - *Dual MoE prefill and batching dispatch.* **Route `tile < 16` to `k_trellis_mm_moe_simt` and `tile >= 16` to tiled `simdgroup_matrix` / `matmul2d`.** Empirical L40S benchmarks in `inky-lambda` showed tiled Tensor-Core MoE sped prefill `2.3x` while padding small `B=2..16` multi-lane batches regressed decode; splitting at `MOE_TILE_SIMT_THRESHOLD = 16` captures both wins.
-> - *Unified `32 KiB` threadgroup budget.* **Cap every MSL kernel's static threadgroup memory at `32 KiB`.** CUDA's `40 KiB` WMMA MoE tile exceeds Apple Silicon's `32 KiB` threadgroup limit; sizing the MSL MoE tile to `32x64` (`<= 24 KiB` threadgroup memory) ensures full occupancy across M1–M5+.
-> - *Optional LoopCD (`--loopcd omega`).* **Support contrastive decoding between Pass 2 and Pass 3 logits in `major-metal-runtime`.** Reuses existing looped-transformer pass activations at ~`12%` decode overhead.
+> - *Threadgroup memory.* **Use the smaller of the device limit and `32 KiB`.** This bounds each tile even when static and dynamic storage coexist.
+> - *Optional LoopCD.* **Use Pass 2 and Pass 3 logits.** A zero weight preserves the ordinary decoding path.
 >
 > **Open questions**
 > - *M1–M4 split-K output projection tuning.* Should `wo` (`k_trellis_mm_hash_b1`) default to `n_split = 1` on base `M1`/`M2` (`8–10` GPU cores) and `n_split = 2` on `Pro`/`Max`/`Ultra` (`>= 16` GPU cores) after micro-benchmarking?
@@ -161,64 +191,52 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 
 ### `.specs/engine/specs/00-overview.md` → Detail pages (Modify)
 
-> Replace the `2026-12-14-metal_trellis_and_inkling_runtime.md` row in `Detail pages` with a direct link to [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md).
+Replace the row for `2026-12-14-metal_trellis_and_inkling_runtime.md` with the following.
+
+> | `03-metal-trellis-runtime.md` | Canonical | Metal dispatch, scheduler, sampling and parity |
 
 ### `.specs/engine/specs/00-overview.md` → Scope summary (Modify)
 
-> Update the `Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness` row in `Scope summary` from `Not yet implemented` to `Implemented in major-metal-metal and major-metal-runtime`.
+Replace the row for `2026-12-14-metal_trellis_and_inkling_runtime.md` with the following.
+
+> | Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness | Implemented in `major-metal-core`, `major-metal-metal`, `major-metal-runtime` and `shaders/` | `03-metal-trellis-runtime.md` |
 
 ### `.specs/engine/specs/canonical-types.schema.json` → `$defs` (Add)
 
-> Fold the six `$defs` from `Type changes` below into `.specs/engine/specs/canonical-types.schema.json`.
+> Add the 6 definitions in `Type changes` to the engine schema. Preserve existing definitions.
 
 ---
 
 ## Type changes
 
+The fragment uses Draft 2020-12. Structural validation precedes the semantic checks in the proposed contracts. Trait signatures and internal GPU handles are Rust interfaces outside the JSON schema.
+
 ```json
 {
-  "$comment": "Fragment for 2026-12-14-metal_trellis_and_inkling_runtime. Folds into .specs/engine/specs/canonical-types.schema.json on merge.",
+  "$comment": "Draft 2020-12. Fold into .specs/engine/specs/canonical-types.schema.json on merge.",
   "$defs": {
-    "MetalCapabilityTier": {
-      "type": "string",
-      "enum": ["metal3_simdgroup", "metal4_tensor_ops"]
-    },
+    "MetalCapabilityTier": { "type": "string", "enum": ["metal3_simdgroup", "metal4_tensor_ops"] },
     "KernelDispatchPlan": {
       "type": "object",
-      "required": [
-        "id",
-        "kernel_name",
-        "grid_size",
-        "threadgroup_size",
-        "threadgroup_memory_bytes",
-        "buffer_binding_count"
-      ],
+      "required": ["id", "kernel_name", "grid_size", "threadgroup_size", "threadgroup_memory_bytes", "buffer_binding_count"],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^dsp_" },
         "kernel_name": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/NonEmptyString" },
         "grid_size": {
           "type": "array",
           "minItems": 3,
           "maxItems": 3,
-          "items": { "type": "integer", "minimum": 1 }
+          "items": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
         },
         "threadgroup_size": {
           "type": "array",
           "minItems": 3,
           "maxItems": 3,
-          "items": { "type": "integer", "minimum": 1 }
+          "items": { "type": "integer", "minimum": 1, "maximum": 4294967295 }
         },
-        "threadgroup_memory_bytes": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 32768
-        },
-        "buffer_binding_count": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 31
-        }
+        "threadgroup_memory_bytes": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Bytes", "maximum": 32768 },
+        "buffer_binding_count": { "type": "integer", "minimum": 1, "maximum": 31 }
       }
     },
     "SamplingParams": {
@@ -229,7 +247,7 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
         "temperature": { "type": "number", "minimum": 0.0 },
         "top_p": { "type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0 },
         "top_k": { "type": "integer", "minimum": 0, "maximum": 1024 },
-        "seed": { "type": "integer", "minimum": 0 },
+        "seed": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
         "loopcd_omega": { "type": "number", "minimum": 0.0, "maximum": 2.0 }
       }
     },
@@ -239,7 +257,10 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
       "additionalProperties": false,
       "properties": {
         "prompt_tokens": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens" },
-        "chunk_tokens": { "type": "integer", "minimum": 32, "maximum": 4096 },
+        "chunk_tokens": {
+          "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens",
+          "enum": [32, 64, 128, 256, 512, 1024]
+        },
         "prefill_ms": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Milliseconds" },
         "prefill_tok_s": { "type": "number", "minimum": 0.0 }
       }
@@ -258,24 +279,24 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
     },
     "ParityReport": {
       "type": "object",
-      "required": [
-        "id",
-        "reference_engine",
-        "tokens_checked",
-        "exact_argmax_matches",
-        "max_logit_diff",
-        "max_kl_divergence",
-        "passed"
-      ],
+      "required": ["id", "reference_engine", "tokens_checked", "exact_argmax_matches", "max_logit_diff", "max_kl_divergence", "passed"],
       "additionalProperties": false,
       "properties": {
-        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id" },
+        "id": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Id", "pattern": "^par_" },
         "reference_engine": { "type": "string", "enum": ["llama_cpp_mach", "llama_cpp", "erisinky"] },
-        "tokens_checked": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens" },
+        "tokens_checked": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens", "minimum": 1 },
         "exact_argmax_matches": { "$ref": "https://major-metal.dev/schemas/canonical-types.schema.json#/$defs/Tokens" },
         "max_logit_diff": { "type": "number", "minimum": 0.0 },
         "max_kl_divergence": { "type": "number", "minimum": 0.0 },
         "passed": { "type": "boolean" }
+      },
+      "if": { "properties": {"passed": {"const": true}} },
+      "then": {
+        "properties": {
+          "max_logit_diff": { "maximum": 0.05 },
+          "max_kl_divergence": { "maximum": 0.01 },
+          "exact_argmax_matches": { "minimum": 1 }
+        }
       }
     }
   }
@@ -287,11 +308,11 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 ## Implementation notes
 
 ```text
-1. Implement crates/major-metal-metal:
+1. Define the backend port in crates/major-metal-core/src/ports.rs and implement crates/major-metal-metal:
    - Probe MTLDevice + sysctl iogpu.wired_limit_mb (sysctl.rs).
    - Implement safe RAII page-aligned mmap wrapper (mmap.rs) with // SAFETY: proofs.
    - Implement runtime MSL compiler (compiler.rs) targeting Metal 3.1/3.2 and Metal 4.0.
-   - Enforce pre-dispatch bounds assertions in dispatch.rs.
+   - Test an early mapping drop, unsupported backing, invalid bindings, overflow, partial tiles, forced fallback and cancellation before and after commit.
 2. Author clean-room MSL shaders under shaders/ with static_assert ABI parity against Rust #[repr(C)] args.
    - Write per-kernel GPU golden-vector unit tests comparing FWHT-256, trellis decode, SiTU, and attention against pure safe-Rust FP64 reference functions.
 3. Implement crates/major-metal-runtime (#![forbid(unsafe_code)]):
@@ -304,13 +325,11 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 
 ## Merge plan
 
-1. Create `.specs/engine/specs/03-metal-trellis-runtime.md` from the `Proposed changes` block above.
-2. Apply the `Detail pages` and `Scope summary` modifications to `.specs/engine/specs/00-overview.md` and bump its `**Date:**`.
-3. Fold all six `$defs` from `Type changes` into `.specs/engine/specs/canonical-types.schema.json`.
-4. Update `.specs/engine/README.md` to list `03-metal-trellis-runtime.md` (and append `dsp_` and `par_` to `01-domain-model.md`'s ID prefix table once merged).
-5. Flip this file's `**Status:**` to `Merged`, stamp `**Merged:** YYYY-MM-DD`, move it to `.specs/changes/merged/`, and update `.specs/README.md`.
-
----
+1. After implementation verification and `Implemented` status, create the declared new pages from their quoted blocks. Remove quote markers, stamp the merge date and rebase global links from `../` to `../../`. Rebase the engine schema to its local filename. Link only existing sibling pages and retain later page names as plain text until those pages exist.
+2. Apply both replacement rows to `00-overview.md`. Link each new filename to its sibling page and stamp the merge date. Add those pages to the engine index and the global index under the engine package.
+3. Fold the fragment into the engine schema's `$defs` without overwrites. Validate all references, constraints and examples against the shared and combined schemas.
+4. Set this proposal to `Merged`, add `**Merged:** YYYY-MM-DD` and move it to `.specs/changes/merged/`. Rebase its relative links one directory deeper. Replace the pending index row with a history link.
+5. Check all links, package status rows and the dependency references of remaining proposals.
 
 ## Assumptions and open questions
 
@@ -322,9 +341,8 @@ Unlike `erisinky` (which mandates Metal 4 / M5) and `inky-lambda` (which targets
 **Decisions**
 
 - *Split runtime modules instead of a monolithic `engine.rs`.* **Divide scheduler, trellis ops, Q4_K ops, lanes, sampler, and parity into distinct `<70`-line-function modules.** Directly remedies the maintenance cost of multi-thousand-line engine files while honoring Tiger Style function limits.
-- *Explicit `dsp_` and `par_` ID prefixes.* **Add `dsp_` (`KernelDispatchPlan`) and `par_` (`ParityReport`) alongside the `01-domain-model.md` prefix table when merged.** Keeps every traceable entity uniquely typed.
+- *Runtime IDs.* **Register `dsp_` and `par_` beside their entities on page 03.** The schema enforces unique prefixes without requiring a second edit to the domain page.
 
 **Open questions**
 
-- *Buffer binding table layout.* Should `major-metal-metal` use Metal argument buffers (`MTLArgumentEncoder`) for indirect MoE/paged-KV descriptors or direct `setBuffer_offset_atIndex` slots (up to `31` slots)?
-- *`01-domain-model.md` prefix table sync.* When this change spec merges after `2026-12-14-domain_model_gguf_and_tokenizer.md`, remember to append `dsp_` and `par_` to `01-domain-model.md`'s ID prefix table as a follow-up edit.
+- *Indirect bindings.* Do argument buffers improve throughput over the direct slot contract enough to justify a separate adapter path?

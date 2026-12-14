@@ -2,15 +2,15 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** Repo-wide
 
-This document defines the adopted structural policy for `major-metal`: how crates are organized, where `unsafe` code is permitted, how domain logic stays isolated from Apple Metal and filesystem adapters, and how clean-room licensing boundaries are enforced. Coding conventions and Tiger Style rules live in [`development-guidelines.md`](development-guidelines.md).
+This page defines repository policy for crate ownership, dependency direction, device tiers and clean-room development. The workspace, GPU adapter and binaries are absent from this branch. The rules below specify requirements for code changes. [Development guidelines](development-guidelines.md) cover coding and test discipline.
 
 ---
 
 ## Hexagonal Architecture and Unsafe Isolation
 
-`major-metal` follows a strict hexagonal (ports-and-adapters) architecture paired with a single-crate `unsafe` quarantine. Every core crate declares `#![forbid(unsafe_code)]` at its crate root so memory safety, tensor-offset arithmetic, GGUF/IKV/IRX binary parsing, KV-cache planning, routing, and HTTP framing are verified entirely in safe Rust.
+Core crates and the composition root must declare `#![forbid(unsafe_code)]`. Domain logic, binary parsing, memory planning, routing and HTTP framing use safe Rust with checked sizes and offsets.
 
-All Objective-C / Metal FFI (`objc2-metal`), page-aligned `mmap` / `madvise` / `mlock`, and macOS memory-pressure `sysctl` / Grand Central Dispatch bindings live inside one leaf adapter crate (`major-metal-metal`). That adapter implements narrow traits (ports) defined by `major-metal-core` and validates every buffer offset, alignment, and byte bound before crossing into `unsafe`.
+Only `major-metal-metal` may contain Objective-C or Metal FFI, `mmap`, `madvise`, `mlock`, uncached filesystem calls and macOS memory or dispatch bindings. It must expose safe ports defined by `major-metal-core` and validate every range, alignment and lifetime before entering `unsafe`.
 
 ### What goes where
 
@@ -28,24 +28,12 @@ All Objective-C / Metal FFI (`objc2-metal`), page-aligned `mmap` / `madvise` / `
 
 ## Workspace Layout
 
-The adopted Rust workspace layout separates pure domain crates from the Metal/OS adapter and the binary entry point. No Rust source crates exist in the branch yet; the layout below is the adopted target structure that forthcoming change specs populate.
+The workspace policy assigns responsibilities to the following paths. The tree shows required boundaries, independent of which crates have landed.
 
 ```text
 major-metal/
-├── .specs/
-│   ├── README.md
-│   ├── architecture-principles.md
-│   ├── development-guidelines.md
-│   ├── canonical-types.schema.json
-│   ├── engine/
-│   │   ├── README.md
-│   │   └── specs/
-│   │       ├── 00-overview.md
-│   │       └── canonical-types.schema.json
-│   └── changes/
-│       └── YYYY-MM-DD-*.md
-├── Cargo.toml                  (workspace manifest — not yet checked in)
-├── rust-toolchain.toml         (pinned stable Rust — not yet checked in)
+├── .specs/                     (policies and package specifications)
+├── Cargo.toml                  (workspace manifest)
 ├── crates/
 │   ├── major-metal-core/       (entities, ports, units, limits, errors)
 │   ├── major-metal-format/     (GGUF v3, trellis metadata, IKV1, IRX1, BLAKE3)
@@ -58,7 +46,7 @@ major-metal/
 
 ### Crate roles
 
-- **`major-metal-core`** — Defines domain types, unit newtypes (`Bytes`, `Tokens`, `Pages`, `LayerSlot`), named limit constants, typed error enums, and the `ComputeBackend`, `MappedFile`, `CartridgeStore`, and `SystemMemoryProbe` traits. Depends on `std` only.
+- **`major-metal-core`** — Owns domain types, unit newtypes (`Bytes`, `Tokens`, `Pages`, `LayerSlot`), named limits, errors and domain ports. These include `ComputeBackend`, `MappedFile`, `CartridgeStore`, `SystemMemoryProbe` and `MemoryPressureObserver`. Only `std` is allowed as a production dependency.
 - **`major-metal-format`** — Parses and validates GGUF v3 headers, bitshift-trellis tensor descriptors, `IKV1` KV cartridges, and `IRX1` BLAKE3-verified router indexes from immutable byte slices without raw pointer casts.
 - **`major-metal-text`** — Implements the byte-level BPE tokenizer, GPT-4o regex/Unicode pre-tokenizer, and Inkling chat/reasoning/tool-call wire codec.
 - **`major-metal-runtime`** — Drives the 24-physical / 48-executed `inkling2_loop` forward schedule, continuous batching lanes, `WHT-KV4` / `KvPageWht2` / `e-means` IVF / paged LRU slab planning, Router v2 retrieval, and token sampling through `ComputeBackend`.
@@ -69,29 +57,14 @@ major-metal/
 
 ## Dependency Graph
 
+Each arrow grants permission for a direct dependency. All crates outside `major-metal-core` may depend on it directly.
+
 ```text
-                    +-------------------+
-                    |  major-metal-cli  |  (composition root; forbids unsafe)
-                    +----+----+----+----+
-                         |    |    |
-           +-------------+    |    +------------------+
-           v                  v                       v
-+--------------------+  +--------------------+  +--------------------+
-| major-metal-runtime|  | major-metal-metal  |  |  major-metal-text  |
-|  (forbids unsafe)  |  | (isolated unsafe)  |  |  (forbids unsafe)  |
-+---------+----------+  +---------+----------+  +---------+----------+
-          |                       |                       |
-          v                       |                       |
-+--------------------+            |                       |
-| major-metal-format |            |                       |
-|  (forbids unsafe)  |            |                       |
-+---------+----------+            |                       |
-          |                       |                       |
-          +-----------+-----------+-----------+-----------+
-                      v
-             +------------------+
-             | major-metal-core |  (std-only; forbids unsafe)
-             +------------------+
+major-metal-cli ──> major-metal-runtime ──> major-metal-format
+                ├─> major-metal-metal
+                └─> major-metal-text
+
+major-metal-{cli,runtime,format,metal,text} ──> major-metal-core ──> std
 ```
 
 Rules:
@@ -105,18 +78,18 @@ Rules:
 
 ## Apple Silicon Hardware Tiering Policy
 
-Apple Silicon devices span two distinct Metal compute tiers and a `24x` unified-memory range (`8 GB` to `192 GB`):
+The support policy covers two compute paths across the target `8 GB` to `192 GB` memory range.
 
 | Capability Tier | Apple Silicon Chips | Prefill GEMM Path | Runtime Shader Compilation |
 |---|---|---|---|
-| **Metal 3 Baseline** | `M1`, `M2`, `M3`, `M4` families | `simdgroup_matrix` FP16 tiled GEMM + in-threadgroup trellis/Q4_K decode | `MTLLanguageVersion::Version3_1` / `3_2` via `MTLDevice::newLibraryWithSource` |
-| **Metal 4 Accelerated** | `M5` family and newer | `MetalPerformancePrimitives` `matmul2d` neural accelerators + register epilogues | `MTLLanguageVersion::Version4_0` selected dynamically when device supports Metal 4 |
+| **Metal 3 Baseline** | All supported families, including `M5+` fallback | `simdgroup_matrix` FP16 tiled GEMM + in-threadgroup trellis/Q4_K decode | `MTLLanguageVersion::Version3_1` / `3_2` via `MTLDevice::newLibraryWithSource` |
+| **Metal 4 Accelerated** | `M5` family and newer | `MetalPerformancePrimitives` `matmul2d` neural accelerators + register epilogues | `MTLLanguageVersion::Version4_0` after successful capability and pipeline checks |
 
 Rules:
 
-- **Universal Metal 3 floor.** Every model format (`Majorana-1`, `Majorana-1S`, `Inkling-2-Mini Q4_K_M`) and every KV mode (`fp16`, `kv8`, `wht_kv4`, `sparse`, `host-paged`) runs on the Metal 3 baseline so an `8 GB` Apple M2 runs the full engine without hardware exclusion.
-- **Dynamic tier selection.** Metal 4 acceleration is selected at device initialization by probing `MTLDevice` family/language support, with an explicit override (`MAJOR_METAL_TIER=metal3`) for parity testing.
-- **Unified memory budgeting.** On macOS, GPU wired allocations compete with the OS inside a single unified pool governed by `recommendedMaxWorkingSetSize` and `iogpu.wired_limit_mb`. Every weight map, KV pool, and prefill arena allocation passes through a deterministic `MemoryBudget` check before requesting `MTLBuffer` pages.
+- **Universal Metal 3 floor.** All supported weight families, KV formats and paging strategies require a Metal 3 path. Every run must still pass memory admission for its model, context and concurrency. A hardware tier alone cannot establish fit.
+- **Dynamic tier selection.** Enable Metal 4 acceleration only when the required language, tensor operations and pipelines are available. Use the Metal 3 path on other supported devices and when `MAJOR_METAL_TIER=metal3` is set.
+- **Unified memory budgeting.** Reserve host, mapped, GPU and scratch allocations against one physical pool. Account for the probed working set and wired limit before allocating GPU buffers. Reject oversized plans with typed errors.
 
 ---
 
@@ -124,9 +97,9 @@ Rules:
 
 `major-metal` is dual-licensed under **Apache-2.0 OR MIT**.
 
-- All Rust code and MSL shaders are authored clean-room from published architecture specifications, mathematical definitions (GGUF v3, bitshift-trellis + Paley/Walsh-Hadamard transforms, `inkling2_loop`, `WHT-KV4`, Split-SoA `KvPageWht2`, `e-means` IVF `arXiv:2611.09501`, `IKV1`, `IRX1`, MFlashKV-style paged slabs), and black-box numerical parity tests.
+- Authors must derive Rust and MSL implementations from published specifications, mathematical descriptions and black-box numerical tests. This covers GGUF, trellis transforms, looped inference, KV compression, sparse retrieval, cartridges, indexes and paged slabs.
 - Zero source files, shader kernels, or code fragments are copied from GPL-licensed repositories (`Eriskii/erisinky`, `antstanley/inky-lambda`).
-- Binary format compatibility (`GGUF v3`, `IKV1`, `IRX1`) is achieved purely by implementing the documented byte layouts and verifying parity against reference outputs.
+- Claim binary compatibility with `GGUF v3`, `IKV1` or `IRX1` only after verifying documented layouts against independent reference artifacts.
 
 ---
 
@@ -136,10 +109,10 @@ Rules:
 Every fallible operation returns `Result<T, E>` where `E` is a crate-local typed error enum. Adapter crates convert OS and Metal errors into domain error variants at the boundary. CLI and HTTP boundaries map domain errors to `ErrorEnvelope` (`canonical-types.schema.json`).
 
 ### Units and Integer Widths
-All binary formats, wire schemas, and tensor offsets use explicit fixed-width unsigned integers (`u32`, `u64`), never `usize`, to prevent 32-bit overflow past `1.97M` tokens (a failure mode observed in `inky-lambda` at `u32::MAX` KV byte offsets). Domain quantities wrap units in newtypes (`Bytes(u64)`, `Tokens(u64)`, `Pages(u32)`).
+File, wire and GPU integer fields use explicit widths and the signedness their formats require. Lengths, tensor byte offsets and KV byte offsets use checked `u64` arithmetic. Convert to `usize` only for validated host indexing. Domain quantities use newtypes such as `Bytes(u64)`, `Tokens(u64)` and `Pages(u32)`.
 
 ### Determinism and Observability
-Inference math is deterministic under greedy decoding (`temperature == 0.0`) within documented floating-point reduction tolerances. Reaching any memory, context, concurrency, or queue limit emits a structured diagnostic event and returns an explicit typed error or backpressure signal.
+Greedy decoding (`temperature == 0.0`) must reproduce token choices within the documented numerical test contract. Each memory, context, concurrency or queue limit must produce an observable diagnostic and a typed error or backpressure signal.
 
 ---
 
@@ -159,14 +132,14 @@ Per-package specifications layer under `.specs/<package>/specs/` (indexed in [`.
 
 **Decisions**
 
-- *Unsafe quarantine.* **Single adapter crate (`major-metal-metal`) with `#![forbid(unsafe_code)]` everywhere else.** Concentrating Metal FFI and `mmap` in one small leaf crate keeps security audits and `// SAFETY:` proofs localized while allowing 90%+ of the engine to run under pure safe Rust and deterministic mock tests.
+- *Unsafe quarantine.* **Single adapter crate (`major-metal-metal`) with `#![forbid(unsafe_code)]` everywhere else.** Concentrating Metal FFI and `mmap` in one small leaf crate keeps security audits and `// SAFETY:` proofs localized and keeps the domain logic testable through safe mock adapters.
 - *Runtime MSL compilation.* **`MTLDevice::newLibraryWithSource` over offline `.metallib` builds.** Requiring `xcrun metal` blocks macOS machines that lack the separate Xcode `MetalToolchain` component (verified on local Apple M2); runtime source compilation uses the built-in OS Metal framework with zero extra install steps.
-- *Universal Metal 3 baseline.* **Support Metal 3 (`simdgroup_matrix`) on M1–M4 alongside optional Metal 4 (`matmul2d`) on M5+.** Restricting the engine to Metal 4 excludes M1–M4 hardware, including the target 8 GB M2 laptop; dual dispatch keeps M5 speed without sacrificing older Apple Silicon.
+- *Universal Metal 3 baseline.* **Support Metal 3 (`simdgroup_matrix`) on M1–M4 alongside optional Metal 4 (`matmul2d`) on M5+.** Dual dispatch preserves the baseline on older devices and during capability fallback.
 - *Clean-room permissive licensing.* **Apache-2.0 OR MIT with zero copied GPL code.** Matches standard Rust ecosystem licensing and `SyzygyResearch/Majorana-1` (`Apache-2.0`) while preserving interoperability with `GGUF`, `IKV1`, and `IRX1` data artifacts.
 - *64-bit tensor and KV offsets.* **Mandatory `u64` byte offsets across all buffer and format APIs.** Prevents silent 32-bit wraparound on multi-million-token KV caches and multi-gigabyte `mmap` model files.
 
 **Open questions**
 
-- *Workspace crate granularity.* Should `major-metal-format` and `major-metal-text` start as modules inside `major-metal-core` or separate workspace crates on initial `Cargo.toml` creation?
+- *Implementation evidence.* Which reference artifacts and device runs establish format compatibility, greedy parity and the memory combinations that fit the `8 GB` baseline? No runtime or parity results exist in this branch.
 - *HTTP server dependency.* Should `major-metal-cli` implement a minimal zero-dependency `std::net::TcpListener` HTTP/1.1 + SSE parser (matching `inky-lambda`'s tiny binary footprint) or adopt a small audited crate such as `tiny_http` or `axum`?
-- *Error derivation crate.* Should crates write hand-implemented `Display` / `std::error::Error` impls (zero proc-macro compile time) or adopt `thiserror`?
+- *Error derivation crate.* Should crates outside the `std`-only core adopt `thiserror` or implement `Display` and `std::error::Error` by hand?
