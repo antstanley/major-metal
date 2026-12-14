@@ -1,0 +1,19 @@
+[package]
+name = "major-metal-text"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+major-metal-core.workspace = true
+fancy-regex = "0.20"
+serde_json.workspace = true
+
+[dev-dependencies]
+major-metal-metal = { path = "../major-metal-metal" }
+major-metal-format = { path = "../major-metal-format" }
+proptest.workspace = true
