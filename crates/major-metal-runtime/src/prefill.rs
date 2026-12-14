@@ -1,5 +1,5 @@
 //! A microbatch shares projection dispatches. Per-row operations retain causal
-//! convolution order and layer-local KV ownership. Only hidden state crosses a tile barrier.
+//! convolution order and layer-local KV ownership. Hidden states alternate between banks.
 use crate::{
     engine::History,
     kv_cache::{B, region},
@@ -86,11 +86,11 @@ impl Commands<'_> {
         }
         assert_eq!(block.messages.len(), block.h.len());
         assert_eq!(columns[0].len(), block.h.len());
-        Ok([
-            self.stack(&columns[0])?,
-            self.stack(&columns[1])?,
-            self.stack(&columns[2])?,
-        ])
+        let query = self.stack(&columns[0])?;
+        if !l.global && l.pass == 1 {
+            return Ok([query.clone(), query.clone(), query]);
+        }
+        Ok([query, self.stack(&columns[1])?, self.stack(&columns[2])?])
     }
     fn projections(&mut self, l: Layer, n: u32, x: &[B; 3]) -> Result<Projections> {
         let mut project = |key: &str, i: usize| {
@@ -288,7 +288,6 @@ impl Commands<'_> {
             }
         }
         assert_eq!(block.h.len() as u64 * HISTORY_ROWS * E, bank.extent_bytes.0);
-        self.flush()?;
         Ok(())
     }
     pub(crate) fn tile(&mut self, mut rows: Rows<'_>, tokens: &[u32]) -> Result<Vec<History>> {
@@ -326,7 +325,12 @@ impl Commands<'_> {
         for l in schedule() {
             let wo = self.batch_attention(&mut b, l, &mut rows)?;
             self.batch_experts(&mut b, l, &mut rows, &wo)?;
+            // The serial encoder finishes reading the previous bank before
+            // reusing it. Only CPU uploads and uniforms need a completion wait.
             self.preserve(&mut b, &banks[usize::from(l.execution) % 2])?;
+            if !self.layer_fits(n) || u32::from(l.execution) + 1 == EXECUTIONS {
+                self.flush()?;
+            }
             self.cursor = mark;
         }
         assert_eq!(b.h.len(), n);

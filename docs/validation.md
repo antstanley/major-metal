@@ -116,60 +116,78 @@ A check requires every greedy ID to match, maximum absolute logit difference
 at most 0.05, and KL from reference to candidate at most 0.01. `--max-kl`
 can tighten this threshold.
 
-## Trellis projection benchmark
+## Majorana-1S performance
 
-Build each revision in release mode. Run one process at a time on the
-[1.5 bpw model](#reproduce-the-short-cpu-oracle) with the same context
-capacity, prompt and output length.
+These measurements use the [1.5 bpw GGUF](#reproduce-the-short-cpu-oracle),
+an 8 GB M2, Metal 3 and WHT-KV4. Run the binaries one at a time. The
+4,096-token setting reserves capacity. The longest prompt here has 164 tokens.
 
 ```sh
 cargo build --release --locked
-target/release/major-metal bench -m "$MODEL" --kv4 -c 4096 -p Hello -n 18 --lanes 1 --json
-```
-
-On an 8 GB M2, the one-token prompt produced the first output during
-prefill. The decode rate covers the next 17 tokens with a short history.
-The 4,096-token setting reserves capacity.
-
-| Measurement | Baseline `0cff0d6f` | Four-column decoder |
-| --- | ---: | ---: |
-| Decode with profiling enabled (tokens/s) | 1.81 | 7.22 |
-| Median GPU time per step (ms) | 542 | 132 |
-| Median wall time per step (ms) | 550 | 138 |
-
-Both profiled release builds produced the same 18 greedy IDs. A temporary
-probe timed the last 15 steps, measuring GPU time from the first command
-buffer's GPU start to the second's GPU end. The standard release binaries
-measured 1.28 and 7.28 tokens/s in a separate pair of runs. Memory pressure
-caused multi-second stalls in some runs on this machine. The optimized
-release still spent 14.49 seconds in prefill, so compare prefill and decode
-separately.
-
-For a longer prompt, the same optimized release decoded 6.92 tokens/s with
-one lane and 5.58 tokens/s in aggregate with two lanes. On this machine
-one lane gave the best throughput. This command uses the same 41-token input.
-
-```sh
+mm=target/release/major-metal
 prompt="A small team wants to run a language model on a laptop with limited memory. "
 prompt="${prompt}Explain how a key and value cache works during generation, why it grows, "
 prompt="${prompt}and what changes when we quantize the cache."
-target/release/major-metal bench -m "$MODEL" --kv4 -c 4096 -p "$prompt" -n 12 --lanes 2 --json
+"$mm" bench -m "$MODEL" --kv4 -c 4096 -p Hello -n 18 --lanes 1 --json
+"$mm" bench -m "$MODEL" --kv4 -c 4096 -p "$prompt" -n 12 --lanes 2 --json
+"$mm" bench -m "$MODEL" --kv4 -c 4096 -p "$prompt $prompt $prompt $prompt" -n 18 --lanes 1 --json
 ```
 
-Each SIMD group still owns one output row during decode. Its lanes now
-accumulate four-column FP32 dot products in steps of 128 columns before
-the shared reduction. This changes floating-point rounding. The GPU test
-`circular_codes_all_rates_and_nv4` checks the packed formats, dense weight
-expansion and routed prefill against a bit-at-a-time reader. Use the CPU
-reference above to check the effects of rounding on actual model output.
+| Measurement | Four-column decoder `eceae555` | Engine tuning |
+| --- | ---: | ---: |
+| Decode, 1-token prompt (tokens/s) | 7.22 | 8.65 |
+| Decode, 41-token prompt (tokens/s) | 6.92 | 8.36 |
+| Decode, 41-token prompt, two lanes combined (tokens/s) | 5.58 | 8.32 |
+| Decode, 164-token prompt (tokens/s) | 6.69 | 8.53 |
+| Prefill, 164 tokens including first prediction (s) | 32.08 | 25.12 |
+| GPU time during 164-token prefill (s) | 17.16 | 10.44 |
+| Median GPU time per decode step after 164 tokens (ms) | 147 | 115 |
+
+Each cell comes from one release run. The CLI times the first output under
+prefill. With two lanes it measures one request first and then two simultaneous
+requests against the same loaded weights. The 41-token results use the
+standard binaries. For the other prompts a temporary probe recorded token
+IDs and command buffer start and end timestamps. Both builds produced the
+same 18 greedy IDs for each prompt. The medians cover the last 15 steps.
+The original engine at `0cff0d6f` measured 1.81 tokens/s on the one-token
+test before either optimization pass.
+
+Memory pressure caused multi-second stalls on this machine. The first
+prediction from `Hello` still took 14.50 seconds after model load. Reading
+the entire file in parallel before dispatch increased total startup time.
+Keep the process running to amortize the first use of the mapped weights.
+
+### Where time went
+
+- The 24 physical layers execute 48 times. Recording several layers per
+  command buffer reduced submissions for the first 163 prompt tokens from
+  532 to 76. The scheduler alternates hidden-state buffers and reserves
+  space for the next layer before reusing the uniform array.
+- All attention projections in this GGUF use four-bit scalar codes.
+  Short batches reuse decoded weights for up to four inputs. Scalar and
+  vector expert formats still come from the individual descriptors.
+  One SIMD group ranks the 128 experts and resolves ties by ascending ID.
+  A single routed row uses FP16 inputs and FP32 accumulation without
+  padding to eight rows.
+- Dense attention splits histories of at least 128 tokens across eight
+  SIMD groups. They merge softmax sums in partition order with one sink.
+  For WHT-KV4, orthogonality lets the shader transform each query once and
+  invert the weighted sum once. Sparse attention retains its existing order.
+  In an isolated 4,096-row KV4 kernel test, the median time fell from 5.24
+  to 0.53 ms per dispatch. This measurement excludes the rest of the model.
+
+The GPU vectors check all trellis bit rates, partial batches, routing ties,
+a wrapped sliding window and a shared prefix. The attention reference uses
+analytical keys and values with FP64 softmax accumulation. Use the CPU
+oracle above to check rounding across the whole model.
 
 ## Observed results and remaining checks
 
 On an 8 GB M2 with the default wired limit, the three prefixes of
 `Hello, world` matched all greedy IDs. The largest absolute logit difference
 was 0.00465 and the maximum KL was below 7.93 × 10⁻⁸. Two-row prefill
-matched scalar execution exactly. The 16-row test measured 0.00697 or less
-and KL below 4.77 × 10⁻⁷ against scalar execution. The two-lane test uses
+matched scalar execution exactly. The 16-row test measured 0.00668 or less
+and KL below 4.10 × 10⁻⁷ against scalar execution. The two-lane test uses
 different prompts and compares each result with its own isolated run.
 
 Single-cartridge and cold and resident paged tests compare continuation logits
