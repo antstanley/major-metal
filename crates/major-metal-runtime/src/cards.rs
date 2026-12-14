@@ -1,7 +1,7 @@
 use crate::{
     Error, Result, SparseIndexConfig, Weights,
     emeans::{Emeans, Vector},
-    kv_cache::{B, allocate},
+    kv_cache::{B, allocate, region},
 };
 use half::f16;
 use major_metal_core::{limits::*, *};
@@ -154,10 +154,10 @@ impl Cards {
         cfg.validate()?;
         let mut data = Vec::new();
         let mut training = Vec::new();
-        let bytes = cfg.bytes_per_stream() * capacity * 8;
         for slot in 0..8 {
             let leader = cfg.leader_mode.leader(LayerSlot(slot)) == Some(LayerSlot(slot));
-            let buf = if leader && capacity > 0 {
+            let bytes = cfg.bytes_per_stream(leader) * capacity * 8;
+            let buf = if bytes > 0 {
                 Some(allocate(w, bytes)?)
             } else {
                 None
@@ -183,6 +183,29 @@ impl Cards {
             cfg,
         })
     }
+    /// Only selected page IDs are shared. Each background uses its own slot's K and V.
+    pub fn means(&self, slot: LayerSlot, fallback: &B) -> Result<B> {
+        if self.capacity == 0 {
+            return Ok(fallback.clone());
+        }
+        let leader = self
+            .cfg
+            .leader_mode
+            .leader(slot)
+            .ok_or(Error::InvalidConfig)?;
+        let data = self.data[usize::from(slot.0)]
+            .as_ref()
+            .ok_or(Error::Missing)?;
+        let rows = self.capacity * 8;
+        let offset = if slot == leader {
+            rows * card_bytes(false, false)
+        } else {
+            0
+        };
+        assert!(self.cfg.use_centroids);
+        assert!(rows > 0);
+        region(data, offset, rows * CENTROID_BYTES)
+    }
     pub fn append(&mut self, w: &Weights, mode: KvMode, bytes: &[u8]) -> Result<()> {
         if self.pages >= self.capacity {
             return Err(Error::Limit);
@@ -190,16 +213,23 @@ impl Cards {
         let rows = self.capacity * 8;
         for (slot, buf) in self.data.iter().enumerate() {
             let Some(b) = buf else { continue };
+            let layer = LayerSlot(u8::try_from(slot)?);
+            let leader = self.cfg.leader_mode.leader(layer) == Some(layer);
             let write = |at, data: &[u8]| w.gpu.write_shared(&b.handle, Bytes(at), data);
             for head in 0..8 {
                 let index = head as u64 * self.capacity + self.pages;
                 let c = summarize(bytes, mode, slot * 16 + head, self.cfg.use_centroids)?;
+                if !leader {
+                    assert!(self.cfg.use_centroids);
+                    write(index * CENTROID_BYTES, &c.means)?;
+                    continue;
+                }
                 write(index * 256, &c.codes)?;
                 write(rows * 256 + index * 32, &c.scales)?;
                 let mut plane = 288;
                 if self.cfg.use_centroids {
-                    write(rows * plane + index * 136, &c.means)?;
-                    plane += 136;
+                    write(rows * plane + index * CENTROID_BYTES, &c.means)?;
+                    plane += CENTROID_BYTES;
                 }
                 if self.cfg.ivf_clusters.is_some() {
                     let labels = self.training[slot][head].add(&c.points)?;

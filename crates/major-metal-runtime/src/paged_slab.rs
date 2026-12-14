@@ -394,15 +394,28 @@ impl Slab {
     }
 }
 impl ActiveSet {
+    /// Keep the admitted active-token ceiling in force for later lane continuations.
+    pub(crate) fn mount_config(&self, mut config: KvCacheConfig) -> Result<KvCacheConfig> {
+        config.validate()?;
+        let cap = self.pool.config.max_active_tokens;
+        config.max_context_tokens = config.max_context_tokens.min(cap);
+        if config.kv_disk_spill || config.kv_mode != self.pool.mode {
+            return Err(Error::InvalidConfig);
+        }
+        if self.count >= config.max_context_tokens.0 {
+            return Err(Error::Context);
+        }
+        assert!(config.max_context_tokens <= cap);
+        assert!(config.max_context_tokens.0 > self.count);
+        Ok(config)
+    }
     /// Index the concatenated logical stream once. A cold prefix retains only
     /// cards, boundary state and the bounded per-slot slab.
     pub fn mount(self, w: &Weights, config: KvCacheConfig) -> Result<KvCache> {
+        let config = self.mount_config(config)?;
         self.validate()?;
         let mode = self.pool.mode;
-        if w.fingerprint() != self.pool.source
-            || config.kv_mode != mode
-            || self.count >= config.max_context_tokens.0
-        {
+        if w.fingerprint() != self.pool.source {
             return Err(Error::Provenance);
         }
         let cfg = &self.pool.config;
@@ -435,11 +448,13 @@ impl ActiveSet {
         if !swa_bytes.is_empty() {
             w.gpu.write_shared(&swa.handle, Bytes(0), &swa_bytes)?
         }
-        let index = cards.capacity
-            * 8
-            * self.pool.sparse.bytes_per_stream()
-            * cards.data.iter().flatten().count() as u64
-            + swa.extent_bytes.0;
+        let index = cards
+            .data
+            .iter()
+            .flatten()
+            .try_fold(swa.extent_bytes.0, |n, card| {
+                n.checked_add(card.extent_bytes.0).ok_or(Error::Limit)
+            })?;
         let p = SharedPrefix {
             full: full.clone(),
             swa,

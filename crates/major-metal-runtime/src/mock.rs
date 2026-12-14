@@ -205,6 +205,13 @@ fn grow_pack_strip_and_restore() {
     let mount = SharedPrefixMount::open(&w, file, 2, cfg).unwrap();
     let mut lane = KvCache::new(&w, cfg).unwrap();
     lane.attach(&w, &mount.prefix).unwrap();
+    let mut indexed = KvCache::new(&w, cfg).unwrap();
+    let sparse = crate::SparseIndexConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    indexed.enable_sparse(&w, sparse, None).unwrap();
+    assert_eq!(indexed.attach(&w, &mount.prefix), Err(Error::InvalidConfig));
     assert_eq!(lane.len(), 57);
     let b = &lane.prefix.unwrap().full;
     let mut data = [0; 16];
@@ -212,6 +219,73 @@ fn grow_pack_strip_and_restore() {
         .unwrap();
     assert_eq!(data, [9; 16]);
     assert_eq!(b.extent_bytes.0, 57 * 16 * 8 * 68);
+}
+
+#[test]
+fn sparse_followers_retain_their_own_means_only() {
+    use crate::{SparseIndexConfig, SparseLeaderMode, cards::Cards};
+    let gpu = Arc::new(Mock::default());
+    let w = weights(gpu.clone());
+    let cfg = SparseIndexConfig {
+        enabled: true,
+        leader_mode: SparseLeaderMode::CrossPass4,
+        use_centroids: true,
+        ivf_clusters: Some(8),
+        ivf_nprobe: Some(1),
+        ..Default::default()
+    };
+    let mut cards = Cards::new(&w, cfg, 1).unwrap();
+    let mut page = vec![0; 128 * 128 * 128];
+    for t in page.as_chunks_mut::<{ 128 * 128 }>().0 {
+        for (i, slot) in t.as_chunks_mut::<{ 16 * 128 }>().0.iter_mut().enumerate() {
+            slot.fill(u8::try_from(i + 1).unwrap());
+        }
+    }
+    cards.append(&w, KvMode::Kv8, &page).unwrap();
+    for slot in 0..8u8 {
+        let leader = cfg.leader_mode.leader(LayerSlot(slot)) == Some(LayerSlot(slot));
+        let plane = cards.data[usize::from(slot)].as_ref().unwrap();
+        let means = cards.means(LayerSlot(slot), plane).unwrap();
+        assert_eq!(means.extent_bytes.0, 8 * CENTROID_BYTES);
+        assert_eq!(plane.extent_bytes.0 > means.extent_bytes.0, leader);
+        let mut bytes = [0; 4];
+        gpu.read_shared(&means.handle, Bytes(means.offset_bytes.0 + 132), &mut bytes)
+            .unwrap();
+        let expected = f32::from(slot + 1) * 128f32.sqrt() / (16. * 7.);
+        assert!((f32::from_le_bytes(bytes) - expected).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn stripped_history_only_contains_retained_tokens() {
+    let gpu = Arc::new(Mock::default());
+    let w = weights(gpu.clone());
+    let cfg = KvCacheConfig {
+        kv_mode: KvMode::WhtKv4,
+        max_context_tokens: Tokens(64),
+        kv_disk_spill: false,
+    };
+    let mut kv = KvCache::new(&w, cfg).unwrap();
+    let frame = usize::try_from(CONV_FRAME_BYTES).unwrap();
+    for i in 0..4u8 {
+        gpu.write_shared(
+            &kv.conv.handle,
+            Bytes(u64::from(i) * CONV_FRAME_BYTES),
+            &vec![i + 1; frame],
+        )
+        .unwrap();
+    }
+    for n in 1..=4 {
+        kv.tokens.resize(8 + n, 1);
+        let mut out = std::io::Cursor::new(Vec::new());
+        kv.pack(&w, 8, "short", &mut out).unwrap();
+        let file = Arc::new(File(out.into_inner()));
+        let mount = SharedPrefixMount::open(&w, file, 1, cfg).unwrap();
+        for (i, bytes) in mount.prefix.history.chunks_exact(frame).enumerate() {
+            let expected = u8::try_from((n + i).saturating_sub(2)).unwrap();
+            assert!(bytes.iter().all(|b| *b == expected));
+        }
+    }
 }
 
 struct Disk(Vec<u8>);

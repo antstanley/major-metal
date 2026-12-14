@@ -26,17 +26,21 @@ impl SharedPrefixMount {
         config: KvCacheConfig,
     ) -> Result<Self> {
         config.validate()?;
-        if !(1..=BATCH_LANES_MAX).contains(&lanes) {
+        if !(1..=BATCH_LANES_MAX).contains(&lanes) || config.kv_disk_spill {
             return Err(Error::InvalidConfig);
         }
-        let layout = Ikv::verify(file.as_slice(), &model.fingerprint())?;
+        let data = file.as_slice();
+        let bytes = file.len_bytes();
+        if bytes.0 != data.len() as u64 {
+            return Err(Error::Corrupt);
+        }
+        let layout = Ikv::verify(data, &model.fingerprint())?;
         let h = layout.header();
         if h.kv_mode != config.kv_mode || h.n_tokens >= config.max_context_tokens {
             return Err(Error::InvalidConfig);
         }
         let [(_, f, flen), (_, s, slen), (_, c, clen), _] = layout.sections();
-        let bytes = file.len_bytes();
-        let history = Arc::from(&file.as_slice()[c.range(Bytes(clen), bytes)?]);
+        let history = Arc::from(&data[c.range(Bytes(clen), bytes)?]);
         let buffer = match model.gpu.wrap_mmap_tensors(file.clone(), &[f.0, s.0, c.0]) {
             Ok(handle) => B {
                 handle,
@@ -46,9 +50,7 @@ impl SharedPrefixMount {
             Err(BackendError::Mapping) => {
                 // Do not expose the copy handle: only immutable views survive this upload.
                 let copy = allocate(model, bytes.0)?;
-                model
-                    .gpu
-                    .write_shared(&copy.handle, Bytes(0), file.as_slice())?;
+                model.gpu.write_shared(&copy.handle, Bytes(0), data)?;
                 copy
             }
             Err(e) => return Err(e.into()),
@@ -85,6 +87,7 @@ impl KvCache {
     pub fn attach(&mut self, model: &Weights, p: &SharedPrefix) -> Result<()> {
         if self.config.kv_disk_spill
             || !self.is_empty()
+            || self.sparse.is_some()
             || p.mode != self.config.kv_mode
             || model.manifest.id != p.owner
             || p.count >= self.config.max_context_tokens.0

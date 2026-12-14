@@ -56,9 +56,11 @@ pub const KV_WHT4_ROW_BYTES: u64 = 68;
 pub const SPARSE_PAGE_TOKENS: u64 = 128;
 /// Independent page lists in the two-stage exact Top-K.
 pub const SPARSE_SPLITS: u32 = 32;
+/// One WHT-KV4 key and value mean per page and head.
+pub const CENTROID_BYTES: u64 = 2 * KV_WHT4_ROW_BYTES;
 /// Separate code planes, eight f32 scales, optional K/V means and IVF labels.
 pub const fn card_bytes(centroids: bool, ivf: bool) -> u64 {
-    8 * (32 + 4) + if centroids { 136 } else { 0 } + if ivf { 16 } else { 0 }
+    8 * (32 + 4) + if centroids { CENTROID_BYTES } else { 0 } + if ivf { 16 } else { 0 }
 }
 /// Default far pages attended per global head.
 pub const SPARSE_TOP_K_PAGES_DEFAULT: u32 = 64;

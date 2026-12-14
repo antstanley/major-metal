@@ -98,7 +98,7 @@ kernel void k_sparse_background(device float *out [[buffer(0)]],
         bool shared = page < a.parts;
         uint stride = shared ? a.parts : a.block;
         uint index = kv * stride + (shared ? page : page - a.parts);
-        device const uchar *base = (shared ? front : tail) + 8 * stride * 288 + index * 136;
+        device const uchar *base = (shared ? front : tail) + index * 136;
         float4 key = load_row(base, 68, lane);
         float4 val = load_row(base + 68, 68, lane);
         float z = simd_sum(dot(query, key)) * rsqrt(128.0f) - sink[h] + log(128.0f);

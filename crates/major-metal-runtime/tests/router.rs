@@ -56,6 +56,22 @@ fn routes() {
     assert!(r.route(&query, 1, None).is_err());
 }
 #[test]
+fn filename_route_enforces_the_same_term_limit() {
+    let router = Router::load(&build()).unwrap();
+    for count in 127..=129 {
+        let mut query = String::from("north.md");
+        for n in 2..count {
+            query.push_str(&format!(" term{n}"));
+        }
+        let result = router.route(&query, 1, None);
+        if count <= 128 {
+            assert_eq!(result.unwrap().tier, RouteTier::Tier0Filename);
+        } else {
+            assert!(matches!(result, Err(Error::Limit)));
+        }
+    }
+}
+#[test]
 fn irx_integrity() {
     let mut data = build();
     for i in [0, 8, 12, 20, 28, 40, 44, 52, 84, data.len() - 1] {

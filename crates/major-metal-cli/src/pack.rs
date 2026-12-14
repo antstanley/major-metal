@@ -3,7 +3,7 @@ use crate::{
     cli::{Model, Prompt},
 };
 use major_metal_core::{Tokens, limits::*};
-use major_metal_runtime::{Commands, KvCache, ikv::*};
+use major_metal_runtime::{Commands, ikv::*};
 use std::{
     io::{Read, Seek},
     path::PathBuf,
@@ -49,7 +49,7 @@ pub fn compile(
         &name,
         fingerprint,
     )?;
-    let mut kv = KvCache::new(&app.weights, app.config)?;
+    let mut kv = app.resident_cache(false)?;
     let mut c = Commands::new(&app.weights)?;
     let bos = app.tokenizer.vocab.bos_token_id;
     let all = std::iter::repeat_n(bos, usize::try_from(strip)?)

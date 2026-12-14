@@ -177,8 +177,8 @@ pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
     if pool.is_some() {
         model.sparse.sparse = true
     }
-    let setup = pool.map(|p| Setup::new(p, &model)).transpose()?;
-    let app = App::open(&model, net.lanes, setup.as_ref(), true)?;
+    let mut setup = pool.map(|p| Setup::new(p, &model)).transpose()?;
+    let app = App::open(&model, net.lanes, setup.as_mut(), true)?;
     let pool = setup.map(|p| p.open(&app)).transpose()?;
     let s = Arc::new(Server {
         model: app.weights.manifest.id.to_string(),

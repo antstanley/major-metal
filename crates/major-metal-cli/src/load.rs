@@ -6,7 +6,7 @@ use major_metal_text::Tokenizer;
 use std::{sync::Arc, time::Instant};
 
 /// Includes tokenizer construction and the bounded prompt workspace.
-const HOST_BASE: u64 = 512 * MIB;
+pub(crate) const HOST_BASE: u64 = 512 * MIB;
 const HOST_LANE: u64 = 32 * MIB;
 pub struct App {
     pub device: AppleSiliconDevice,
@@ -28,7 +28,7 @@ impl App {
     pub fn open(
         args: &Model,
         lanes: u8,
-        pool: Option<&crate::pool::Setup>,
+        pool: Option<&mut crate::pool::Setup>,
         serve: bool,
     ) -> Result<Self> {
         let start = Instant::now();
@@ -49,9 +49,6 @@ impl App {
             .transpose()
             .map_err(rt::Error::from)?;
         let mut cfg = reservations(args, lanes, sparse, &device, &prefix, serve)?;
-        if let Some(setup) = pool {
-            setup.reserve(&mut cfg, &device, args, lanes)?
-        }
         MemoryBudget::admit(
             &device,
             file.len_bytes(),
@@ -63,6 +60,10 @@ impl App {
             file.as_slice(),
             args.model.to_str().ok_or("invalid model path")?,
         )?;
+        if let Some(setup) = pool {
+            setup.prepare(&device, &model.manifest, file.as_slice())?;
+            setup.reserve(&mut cfg, &device, args, lanes)?;
+        }
         let budget = MemoryBudget::plan(&device, &model.manifest, &cfg)?;
         let tokenizer = Tokenizer::from_gguf(&model.tokenizer)?;
         let gpu = Arc::new(Metal::new(budget.effective_wired_cap_bytes).map_err(rt::Error::from)?);
@@ -103,6 +104,21 @@ impl App {
     pub fn lane(&self) -> Result<Lane<'_>> {
         self.request_lane(true, None)
     }
+    /// Pack and check must use the same resident cache policy as generation.
+    pub fn resident_cache(&self, mounted: bool) -> Result<KvCache> {
+        let mut kv = KvCache::new(&self.weights, self.config)?;
+        if mounted && let Some(mount) = &self.mount {
+            kv.attach(&self.weights, &mount.prefix)?;
+        }
+        if self.sparse.enabled {
+            kv.enable_sparse(
+                &self.weights,
+                self.sparse,
+                if mounted { self.cards.clone() } else { None },
+            )?;
+        }
+        Ok(kv)
+    }
     pub fn request_lane(&self, mounted: bool, active: Option<ActiveSet>) -> Result<Lane<'_>> {
         if !self.recheck() {
             return Err(rt::Error::Busy.into());
@@ -127,17 +143,7 @@ impl App {
                 self.budget.prefill_chunk_tokens,
             )?);
         }
-        let mut kv = KvCache::new(&self.weights, self.config)?;
-        if mounted && let Some(mount) = &self.mount {
-            kv.attach(&self.weights, &mount.prefix)?;
-        }
-        if self.sparse.enabled {
-            kv.enable_sparse(
-                &self.weights,
-                self.sparse,
-                if mounted { self.cards.clone() } else { None },
-            )?;
-        }
+        let kv = self.resident_cache(mounted)?;
         Ok(Lane::new(
             &self.weights,
             kv,
@@ -150,7 +156,7 @@ impl App {
     }
 }
 
-fn reservations(
+pub(crate) fn reservations(
     args: &Model,
     lanes: u8,
     sparse: SparseIndexConfig,

@@ -418,7 +418,11 @@ impl Args {
         {
             return Err(BackendError::Bounds);
         }
-        let stride = card_bytes(self.flags == 1, clusters > 0) * 8;
+        let stride = if name == "k_sparse_background" {
+            CENTROID_BYTES * 8
+        } else {
+            card_bytes(self.flags == 1, clusters > 0) * 8
+        };
         let a = (prefix * stride).max(4);
         let b = (tail * stride).max(4);
         let split = 8 * 8 * k * u64::from(SPARSE_SPLITS);

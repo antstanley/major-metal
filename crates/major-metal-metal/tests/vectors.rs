@@ -85,6 +85,84 @@ fn split_top_k_exact_with_pins_and_partial_tail() {
 }
 #[test]
 #[ignore = "requires Apple Silicon and Metal"]
+fn ivf_negative_scores_use_each_heads_compact_center_table() {
+    let g = Metal::new(Bytes(8 * MIB)).unwrap();
+    let a = Args {
+        batch: 1,
+        width: 4,
+        height: 12,
+        experts: 1,
+        parts: 12,
+        length: 12 * 128 + 1,
+        param: [96, 1, 0, 0],
+        ..Default::default()
+    };
+    // The WHT of an all-ones query only has a positive first coordinate.
+    let q = buf(&g, &1f32.to_le_bytes().repeat(24 * 128));
+    let mut centers = Vec::new();
+    let mut expected = Vec::new();
+    for head in 0..8 {
+        for id in 0..96 {
+            let best = id == 95 - head;
+            let score = if best { -1f32 } else { -2f32 };
+            centers.extend(score.to_le_bytes().repeat(128));
+            expected.push(u32::from(best));
+        }
+    }
+    let probes = launch(&g, "k_emeans_ivf", a, &[q, buf(&g, &centers)]);
+    assert_eq!(words(&g, probes), expected);
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Metal"]
+fn sparse_background_consumes_one_compact_mean_plane() {
+    let g = Metal::new(Bytes(8 * MIB)).unwrap();
+    let a = Args {
+        batch: 1,
+        width: 4,
+        height: 12,
+        experts: 1,
+        parts: 4,
+        length: 12 * 128 + 1,
+        flags: 1,
+        ..Default::default()
+    };
+    let zero = buf(&g, &vec![0; 12288]);
+    let mut means = vec![0u8; 8 * 4 * 136];
+    for h in 0..8 {
+        // Only page three is omitted. Its value has one positive WHT coefficient.
+        let at = (h * 4 + 3) * 136 + 68;
+        means[at..at + 64].fill(0x88);
+        means[at] = 0x89;
+        means[at + 64..at + 68].copy_from_slice(&(h as f32 + 1.).to_le_bytes());
+    }
+    let ids = [0u32, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        .repeat(8)
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let inputs = [
+        zero.clone(),
+        buf(&g, &means),
+        zero.clone(),
+        buf(&g, &ids),
+        zero,
+    ];
+    let dst = words(&g, launch(&g, "k_sparse_background", a, &inputs));
+    for (head, row) in dst.as_chunks::<130>().0.iter().enumerate() {
+        let expected = ((head / 3) as f32 + 1.) / 128f32.sqrt();
+        assert!(
+            row[..128]
+                .iter()
+                .all(|v| (f32::from_bits(*v) - expected).abs() < 1e-5)
+        );
+        assert!((f32::from_bits(row[128]) - 128f32.ln()).abs() < 1e-5);
+        assert!((f32::from_bits(row[129]) - 1. - 1. / 128.).abs() < 1e-5);
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Silicon and Metal"]
 fn slab_gather_partial_page_and_reuse() {
     let g = Metal::new(Bytes(48 * MIB)).unwrap();
     let a = Args {

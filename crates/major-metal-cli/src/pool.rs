@@ -10,13 +10,17 @@ use major_metal_runtime::{
     *,
 };
 use std::{
+    fs::File,
     io::{Read, Write},
     path::PathBuf,
     sync::Arc,
 };
+// Includes the encoded bytes, decoded tables and a single posting-scoring workspace.
+const INDEX_WORKSPACE_FACTOR: u64 = 12;
 pub struct Setup {
     config: ChunkPoolConfig,
     options: Pool,
+    index: Option<(File, u64)>,
 }
 impl Setup {
     pub fn new(options: Pool, model: &Model) -> Result<Self> {
@@ -41,7 +45,32 @@ impl Setup {
             preload_chunks: options.preload_chunks,
         };
         config.validate(model.config().kv_mode, model.sparse.config()?)?;
-        Ok(Self { config, options })
+        Ok(Self {
+            config,
+            options,
+            index: None,
+        })
+    }
+    pub fn prepare(
+        &mut self,
+        device: &AppleSiliconDevice,
+        manifest: &ModelManifest,
+        model: &[u8],
+    ) -> Result<()> {
+        if let Some(dir) = &self.options.build_index {
+            // The builder is gone before the GPU, cache and HTTP listener are created.
+            MemoryBudget::plan(device, manifest, &build_reservations())?;
+            build(&self.options, dir, ikv::digest(model))?;
+        }
+        let file = File::open(&self.options.router_index)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > irx::IRX_BYTES_MAX {
+            return Err("invalid router index size or file type".into());
+        }
+        self.index = Some((file, meta.len()));
+        assert!(self.index.is_some());
+        assert!(meta.len() <= irx::IRX_BYTES_MAX);
+        Ok(())
     }
     pub fn reserve(
         &self,
@@ -68,17 +97,10 @@ impl Setup {
             + d.rounded(Bytes(direct))?.0
             + d.rounded(Bytes(active.0.min(1024) * stride * 5))?.0;
         r.kv_and_index_bytes.0 += n * extra + cards.0;
-        let irx = if self.options.build_index.is_some() {
-            irx::IRX_BYTES_MAX
-        } else {
-            self.options.router_index.metadata()?.len()
-        };
-        if irx > irx::IRX_BYTES_MAX {
-            return Err("index size exceeds limit".into());
-        }
+        let (_, irx) = self.index.as_ref().ok_or("router index not prepared")?;
         // Bound in-memory tables, posting workspaces and cold transfer copies.
         let bytes = host.0
-            + irx * 12
+            + irx * INDEX_WORKSPACE_FACTOR
             + n * (POOL_STAGING_RING_BYTES + active.0.min(1024) * stride * 5 + 16 * MIB);
         r.host_bytes.0 = cfg
             .ram_budget_bytes
@@ -91,16 +113,12 @@ impl Setup {
     }
     pub fn open(self, app: &App) -> Result<Arc<CartridgePool>> {
         let source = app.weights.fingerprint();
-        if let Some(dir) = &self.options.build_index {
-            build(&self.options, dir, source)?;
+        let (mut file, len) = self.index.ok_or("router index not prepared")?;
+        let mut bytes = vec![0; usize::try_from(len)?];
+        file.read_exact(&mut bytes)?;
+        if file.read(&mut [0])? != 0 {
+            return Err("router index changed during admission".into());
         }
-        let p = &self.options.router_index;
-        let len = p.metadata()?.len();
-        if len > irx::IRX_BYTES_MAX {
-            return Err("router index too large".into());
-        }
-        let mut bytes = Vec::with_capacity(usize::try_from(len)?);
-        std::fs::File::open(p)?.take(len).read_to_end(&mut bytes)?;
         let router = Router::load(&bytes)?;
         let store = ApfsStore(self.options.ikv_dir);
         Ok(CartridgePool::new(
@@ -111,6 +129,12 @@ impl Setup {
             app.config.kv_mode,
             app.sparse,
         )?)
+    }
+}
+fn build_reservations() -> Reservations {
+    Reservations {
+        host_bytes: Bytes(crate::load::HOST_BASE + INDEX_WORKSPACE_FACTOR * irx::IRX_BYTES_MAX),
+        ..Default::default()
     }
 }
 fn build(opts: &Pool, dir: &std::path::Path, source: [u8; 32]) -> Result<()> {
@@ -178,4 +202,64 @@ fn build(opts: &Pool, dir: &std::path::Path, source: [u8; 32]) -> Result<()> {
     temp.as_file().sync_all()?;
     temp.persist_noclobber(&opts.router_index)?;
     Ok(())
+}
+
+#[test]
+fn index_build_and_serving_have_separate_memory_peaks() {
+    use crate::cli::{Cli, CliSubcommand};
+    use clap::Parser;
+    let device = AppleSiliconDevice {
+        id: DeviceId::generate(&SystemIds),
+        name: "Apple M2".into(),
+        unified_memory_bytes: Bytes(8 * GIB),
+        recommended_working_set_bytes: Bytes(16 * GIB / 3),
+        wired_limit_override_bytes: Bytes(0),
+        max_threadgroup_memory_bytes: Bytes(32768),
+        supports_metal4: false,
+        page_size_bytes: 16384,
+    };
+    let args = [
+        "mm",
+        "serve-pool",
+        "-m",
+        "model",
+        "-c",
+        "256",
+        "--kv4",
+        "--sparse",
+        "--max-active-tokens",
+        "1024",
+        "--slab-pages",
+        "64",
+        "--ram-budget-gib",
+        "0",
+        "--build-index",
+        "notes",
+        "--ikv-dir",
+        "chunks",
+        "--router-index",
+        "router.idx",
+    ];
+    let CliSubcommand::ServePool { model, pool, .. } = Cli::parse_from(args).command else {
+        panic!("unexpected subcommand")
+    };
+    let admit = |cfg: &Reservations| {
+        MemoryBudget::admit(
+            &device,
+            Bytes(5_009_281_472),
+            WeightFamily::Trellis,
+            cfg,
+            &SystemIds,
+        )
+    };
+    let sparse = model.sparse.config().unwrap();
+    let base = crate::load::reservations(&model, 1, sparse, &device, &None, true).unwrap();
+    let mut setup = Setup::new(pool, &model).unwrap();
+    assert!(admit(&build_reservations()).is_ok());
+    for size in [4096, irx::IRX_BYTES_MAX] {
+        setup.index = Some((tempfile::tempfile().unwrap(), size));
+        let mut cfg = base;
+        setup.reserve(&mut cfg, &device, &model, 1).unwrap();
+        assert_eq!(admit(&cfg).is_ok(), size == 4096);
+    }
 }

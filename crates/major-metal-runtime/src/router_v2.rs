@@ -16,6 +16,23 @@ fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
 }
+fn terms(query: &str) -> Result<Vec<(&str, String)>> {
+    let mut seen = HashSet::new();
+    let mut terms = Vec::new();
+    for word in words(query) {
+        let whole = word.to_lowercase();
+        if STOP.contains(&whole.as_str()) || !seen.insert(whole.clone()) {
+            continue;
+        }
+        if seen.len() > ROUTER_QUERY_TERMS_MAX as usize || whole.len() > STRING_BYTES_MAX {
+            return Err(Error::Limit);
+        }
+        terms.push((word, whole));
+    }
+    assert_eq!(terms.len(), seen.len());
+    assert!(terms.len() <= u128::BITS as usize);
+    Ok(terms)
+}
 fn split(word: &str) -> Vec<String> {
     let chars: Vec<_> = word.char_indices().collect();
     let mut start = 0;
@@ -56,6 +73,7 @@ pub struct IndexBuilder {
     filenames: HashMap<String, u32>,
     added: HashSet<u32>,
     total: usize,
+    term_bytes: u64,
 }
 impl IndexBuilder {
     /// Register all filenames before adding bodies so hub links are order-independent.
@@ -89,6 +107,7 @@ impl IndexBuilder {
             filenames,
             added: HashSet::new(),
             total: 0,
+            term_bytes: 0,
         })
     }
     pub fn add(&mut self, note: u32, text: &str) -> Result<()> {
@@ -166,7 +185,16 @@ impl IndexBuilder {
         }
         let id = u32::try_from(table.regions.len())?;
         for (term, n) in tf {
-            table.postings.entry(term).or_default().push((id, n))
+            let entry = table.postings.entry(term);
+            if let std::collections::btree_map::Entry::Vacant(v) = &entry {
+                // Reject oversized dictionaries while building, before encoding a full index.
+                let bytes = v.key().len() as u64;
+                self.term_bytes = self.term_bytes.checked_add(bytes).ok_or(Error::Limit)?;
+                if self.term_bytes > IRX_BYTES_MAX || bytes > STRING_BYTES_MAX as u64 {
+                    return Err(Error::Limit);
+                }
+            }
+            entry.or_default().push((id, n))
         }
         if table.postings.len() > ITEMS_MAX {
             return Err(Error::Limit);
@@ -323,20 +351,12 @@ impl Router {
     }
     fn scores(
         &self,
-        query: &str,
+        terms: &[(&str, String)],
         d: &mut RouteDecision,
     ) -> Result<(HashMap<u32, Score>, Vec<f64>)> {
-        let mut seen = HashSet::new();
         let mut regions = HashMap::<u32, Score>::new();
         let mut weights = Vec::new();
-        for w in words(query) {
-            let whole = w.to_lowercase();
-            if STOP.contains(&whole.as_str()) || !seen.insert(whole.clone()) {
-                continue;
-            }
-            if seen.len() > ROUTER_QUERY_TERMS_MAX as usize || whole.len() > STRING_BYTES_MAX {
-                return Err(Error::Limit);
-            }
+        for (w, whole) in terms {
             let forms = split(w);
             let mut partial = HashMap::new();
             let mut combined = 0.;
@@ -348,7 +368,7 @@ impl Router {
                     combined += self.accumulate(s, &mut partial, d, false)?;
                 }
             }
-            let direct = self.accumulate(&whole, &mut partial, d, true)?;
+            let direct = self.accumulate(whole, &mut partial, d, true)?;
             let weight = combined.max(direct);
             if weight == 0. {
                 continue;
@@ -397,9 +417,15 @@ impl Router {
         assert!(d.postings_examined >= n);
         Ok(idf)
     }
-    fn rank(&self, d: &mut RouteDecision, limit: u32, anchor: Option<&str>) -> Result<()> {
+    fn rank(
+        &self,
+        terms: &[(&str, String)],
+        d: &mut RouteDecision,
+        limit: u32,
+        anchor: Option<&str>,
+    ) -> Result<()> {
         let t = &self.index.tables;
-        let (regions, weights) = self.scores(&d.effective_query.clone(), d)?;
+        let (regions, weights) = self.scores(terms, d)?;
         let mut chunks = vec![Score::default(); t.chunks.len()];
         let total = weights.iter().sum::<f64>().max(f64::EPSILON);
         for (id, s) in regions {
@@ -458,8 +484,9 @@ impl Router {
         if effective_query.is_empty() {
             return Err(Error::InvalidConfig);
         }
+        let terms = terms(&effective_query)?;
         let mut d = RouteDecision {
-            effective_query,
+            effective_query: String::new(),
             stripped_suffixes,
             tier: RouteTier::Tier1Primary,
             selected_chunks: vec![],
@@ -467,13 +494,14 @@ impl Router {
             routing_ms: Milliseconds(0.),
             postings_examined: 0,
         };
-        if let Some(i) = self.filename(&d.effective_query, anchor) {
+        if let Some(i) = self.filename(&effective_query, anchor) {
             d.tier = RouteTier::Tier0Filename;
             d.selected_chunks.push(self.chunks()[i].label.clone());
             d.primary_idf_coverage = 1.;
         } else {
-            self.rank(&mut d, limit, anchor)?
+            self.rank(&terms, &mut d, limit, anchor)?
         }
+        d.effective_query = effective_query;
         d.routing_ms = Milliseconds(start.elapsed().as_secs_f64() * 1000.);
         assert!(!d.selected_chunks.is_empty());
         assert!(d.routing_ms.0.is_finite());

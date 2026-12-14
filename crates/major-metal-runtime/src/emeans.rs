@@ -91,8 +91,7 @@ impl Emeans {
         for c in &self.centers {
             out.extend(c.mean.iter().flat_map(|x| x.to_le_bytes()))
         }
-        out.resize(start + 512 * self.k, 0);
         assert!(self.centers.len() <= self.k);
-        assert_eq!(out.len() - start, 512 * self.k);
+        assert_eq!(out.len() - start, 512 * self.centers.len());
     }
 }

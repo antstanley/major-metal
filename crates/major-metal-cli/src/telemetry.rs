@@ -4,7 +4,7 @@ use major_metal_runtime::*;
 use serde_json::{Value, json};
 use std::time::Instant;
 pub fn check(app: &App, file: std::fs::File, max_kl: f64) -> Result<()> {
-    let mut kv = KvCache::new(&app.weights, app.config)?;
+    let mut kv = app.resident_cache(false)?;
     let (reference, name) = match app.weights.manifest.weight_family {
         WeightFamily::Trellis => (ReferenceEngine::LlamaCppMach, "llama_cpp_mach"),
         WeightFamily::BlockQuant => (ReferenceEngine::LlamaCpp, "llama_cpp"),

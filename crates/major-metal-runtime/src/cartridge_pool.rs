@@ -135,6 +135,7 @@ pub struct CartridgePool {
     pub router: Router,
     store: Arc<dyn CartridgeStore>,
     inner: Mutex<Inner>,
+    scoring: Mutex<()>,
     pub(crate) source: [u8; 32],
     pub(crate) mode: KvMode,
     pub(crate) sparse: SparseIndexConfig,
@@ -163,6 +164,7 @@ impl CartridgePool {
             mode,
             sparse,
             inner: Default::default(),
+            scoring: Mutex::new(()),
         });
         if pool.config.preload_chunks {
             pool.preload()?
@@ -268,7 +270,11 @@ impl CartridgePool {
     }
     pub fn select(self: &Arc<Self>, query: &str, request: Tokens) -> Result<ActiveSet> {
         let anchor = self.config.anchor_chunk_label.as_deref();
-        let route = self.router.route(query, self.config.top_chunks, anchor)?;
+        // Admission reserves a single postings workspace shared by all incoming requests.
+        let route = {
+            let _guard = self.scoring.lock().map_err(|_| Error::Busy)?;
+            self.router.route(query, self.config.top_chunks, anchor)?
+        };
         let mut entries = Vec::new();
         let mut count = 0u64;
         for label in anchor
@@ -497,6 +503,17 @@ mod tests {
         let set = pool.select("second", Tokens(2)).unwrap();
         assert_eq!(set.prefix_tokens(), Tokens(2));
         assert_eq!(set.route.selected_chunks, ["b"]);
+        let config = |max| {
+            set.mount_config(KvCacheConfig {
+                kv_mode: KvMode::WhtKv4,
+                max_context_tokens: Tokens(max),
+                kv_disk_spill: false,
+            })
+        };
+        assert!(matches!(config(2), Err(Error::Context)));
+        for n in 3..=5 {
+            assert_eq!(config(n).unwrap().max_context_tokens, Tokens(n.min(4)));
+        }
         let mut data = vec![0; 2 * 8704];
         set.rows(0, &mut data).unwrap();
         assert_eq!(data[8703], 1);

@@ -112,6 +112,12 @@ impl Ikv {
     pub fn file_size(&self) -> Bytes {
         Bytes(self.header.toks_off.0 + self.header.n_tokens.0 * 4)
     }
+    fn history_padding(&self) -> u64 {
+        // The causal ring can still hold stripped BOS inputs for a short prefix.
+        let rows = 3u64.saturating_sub(self.header.n_tokens.0);
+        assert!(rows < 3);
+        rows * CONV_FRAME_BYTES
+    }
     pub fn sections(&self) -> [(Section, Bytes, u64); 4] {
         let h = &self.header;
         let stride = 16 * h.kv_mode.row_bytes();
@@ -238,6 +244,10 @@ impl Ikv {
                 let end = usize::try_from((size - start).min(scratch.len() as u64))?;
                 let dest = &mut scratch[..end];
                 fill(part, start, dest)?;
+                if part == Section::Convolution {
+                    let missing = self.history_padding().saturating_sub(start).min(end as u64);
+                    dest[..usize::try_from(missing)?].fill(0);
+                }
                 hash = fnv(hash, dest);
                 output.write_all(dest).map_err(|_| Error::Io)?;
             }
@@ -291,6 +301,16 @@ impl IkvVerifier {
         let range = Bytes(self.at)
             .range(Bytes(bytes.len() as u64), size)
             .map_err(|_| Error::Truncated)?;
+        let start = self.layout.header.cs_off.0;
+        let end = start + self.layout.history_padding();
+        let lo = start.saturating_sub(self.at).min(bytes.len() as u64);
+        let hi = end.saturating_sub(self.at).min(bytes.len() as u64);
+        if bytes[usize::try_from(lo)?..usize::try_from(hi)?]
+            .iter()
+            .any(|&b| b != 0)
+        {
+            return Err(Error::Integrity);
+        }
         let tail = self.layout.header.toks_off.0.saturating_sub(self.at);
         if tail < bytes.len() as u64 {
             for (pos, &b) in bytes.iter().enumerate().skip(usize::try_from(tail)?) {

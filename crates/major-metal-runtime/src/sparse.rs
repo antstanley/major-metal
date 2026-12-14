@@ -43,8 +43,14 @@ impl SparseIndexConfig {
         assert!(self.top_k_pages > 0);
         Ok(())
     }
-    pub(crate) fn bytes_per_stream(self) -> u64 {
-        card_bytes(self.use_centroids, self.ivf_clusters.is_some())
+    pub(crate) fn bytes_per_stream(self, leader: bool) -> u64 {
+        if leader {
+            card_bytes(self.use_centroids, self.ivf_clusters.is_some())
+        } else if self.use_centroids {
+            CENTROID_BYTES
+        } else {
+            0
+        }
     }
     pub fn reservations(
         self,
@@ -65,7 +71,7 @@ impl SparseIndexConfig {
         }
         let front = prefix.0 / 128;
         let local = context.0 / 128 - front;
-        let stride = self.bytes_per_stream() * 8;
+        let stride = self.bytes_per_stream(true) * 8;
         let n = u64::from(lanes);
         let leaders = if self.leader_mode == SparseLeaderMode::Full8 {
             8
@@ -75,10 +81,13 @@ impl SparseIndexConfig {
         let centers = device
             .rounded(Bytes(u64::from(self.ivf_clusters.unwrap_or(0)) * 4096))?
             .0;
+        let planes = |stride| -> Result<u64> {
+            Ok(device.rounded(Bytes(front * stride))?.0
+                + n * device.rounded(Bytes(local * stride))?.0)
+        };
         let gpu = leaders * n * centers
-            + leaders
-                * (device.rounded(Bytes(front * stride))?.0
-                    + n * device.rounded(Bytes(local * stride))?.0);
+            + leaders * planes(stride)?
+            + (8 - leaders) * planes(self.bytes_per_stream(false) * 8)?;
         let host =
             (n + 1) * (leaders * 8 * u64::from(self.ivf_clusters.unwrap_or(0)) * 1024 + 8 * MIB);
         assert!(gpu >= leaders * stride * (front + local));
@@ -221,10 +230,24 @@ pub(crate) struct Selection {
     pub background: Option<B>,
 }
 impl Sparse {
+    // Each completed page initializes eight centers until K is reached. Zero-filled
+    // capacity must never outrank a trained centroid with a negative dot product.
+    fn trained(&self) -> Result<u32> {
+        let prefix = self.prefix.as_ref().map_or(0, |p| p.inner.pages);
+        let points = u32::try_from((prefix + self.tail.pages) * 8)?;
+        let clusters = points.min(self.cfg.ivf_clusters.unwrap_or(0));
+        assert!(clusters <= EMEANS_CLUSTERS_MAX);
+        assert!(clusters <= points);
+        Ok(clusters)
+    }
     fn refresh(&mut self, w: &Weights) -> Result<()> {
         let Some(k) = self.cfg.ivf_clusters else {
             return Ok(());
         };
+        let trained = self.trained()?;
+        if trained == 0 {
+            return Ok(());
+        }
         let size = u64::from(k) * 4096;
         for (slot, streams) in self.tail.training.iter().enumerate() {
             if streams.is_empty() {
@@ -238,7 +261,8 @@ impl Sparse {
                 self.centers[slot] = Some(crate::kv_cache::allocate(w, size)?)
             }
             let buf = self.centers[slot].as_ref().ok_or(Error::Missing)?;
-            assert_eq!(buf.extent_bytes.0, encoded.len() as u64);
+            assert_eq!(u64::from(trained) * 4096, encoded.len() as u64);
+            assert!(buf.extent_bytes.0 >= encoded.len() as u64);
             assert_eq!(streams.len(), 8);
             w.gpu.write_shared(&buf.handle, Bytes(0), &encoded)?;
         }
@@ -255,6 +279,7 @@ impl Sparse {
             return Err(Error::Context);
         }
         let height = u32::try_from(count.div_ceil(128) - end)? + k + 2;
+        let clusters = self.trained()?;
         assert!(height <= k + 11);
         assert!(end <= 8192);
         Ok(Some(Args {
@@ -267,8 +292,8 @@ impl Sparse {
             length: count,
             flags: u32::from(self.cfg.use_centroids),
             param: [
-                self.cfg.ivf_clusters.unwrap_or(0),
-                self.cfg.ivf_nprobe.unwrap_or(0),
+                clusters,
+                self.cfg.ivf_nprobe.unwrap_or(0).min(clusters),
                 0,
                 0,
             ],
@@ -326,16 +351,15 @@ impl Sparse {
         }
         let ids = c.selections[slot].clone().ok_or(Error::Missing)?;
         let background = if self.cfg.use_centroids {
+            let front = match &self.prefix {
+                Some(prefix) => prefix.inner.means(l.slot, q)?,
+                None => q.clone(),
+            };
+            let tail = self.tail.means(l.slot, q)?;
             Some(c.op(
                 "k_sparse_background",
                 args,
-                &[
-                    q.clone(),
-                    front.clone(),
-                    tail.clone(),
-                    ids.clone(),
-                    sink.clone(),
-                ],
+                &[q.clone(), front, tail, ids.clone(), sink.clone()],
             )?)
         } else {
             None
@@ -347,5 +371,42 @@ impl Sparse {
             height: args.height,
             background,
         }))
+    }
+}
+
+#[test]
+fn warmup_excludes_dormant_ivf_centers() {
+    use crate::emeans::Emeans;
+    let mut e = Emeans::new(128, 16).unwrap();
+    let cfg = SparseIndexConfig {
+        enabled: true,
+        top_k_pages: 1,
+        ivf_clusters: Some(128),
+        ivf_nprobe: Some(128),
+        ..Default::default()
+    };
+    let mut sparse = Sparse {
+        cfg,
+        prefix: None,
+        centers: Default::default(),
+        tail: Cards {
+            cfg,
+            capacity: 16,
+            data: vec![],
+            training: vec![],
+            pages: 0,
+        },
+    };
+    for pages in 1..=16 {
+        sparse.tail.pages = pages;
+        e.add(&[[-1.; 128]; 8]).unwrap();
+        let mut centers = Vec::new();
+        e.encode(&mut centers);
+        assert_eq!(centers.len() as u64, pages * 8 * 512);
+        if let Some(a) = sparse.args(pages * 128 + 1).unwrap() {
+            assert_eq!(a.param[0], a.param[1]);
+            let signature = a.signature("k_emeans_ivf").unwrap();
+            assert_eq!(signature.bytes[2], 8 * centers.len() as u64);
+        }
     }
 }
