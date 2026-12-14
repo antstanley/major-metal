@@ -57,8 +57,18 @@ static inline void quant_mm(device float *dst, device const float *x, device con
     if (expert >= a.experts) { return; }
     device const uchar *row = w + (ulong(expert) * a.height + g.x) * a.length;
     float total = 0;
-    for (uint i = lane; i < a.width; i += MM_SIMD) {
-        total += x[g.y * a.width + i] * quant_at(row, a.tag, i);
+    device const float *v = x + g.y * a.width;
+    // The router and loop controls use FP32 throughout. Keep their lane order.
+    if (a.tag == 0) {
+        device const float *f = (device const float *)row;
+        #pragma unroll 4
+        for (uint i = lane; i < a.width; i += MM_SIMD) {
+            total += v[i] * f[i];
+        }
+    } else {
+        for (uint i = lane; i < a.width; i += MM_SIMD) {
+            total += v[i] * quant_at(row, a.tag, i);
+        }
     }
     float value = simd_sum(total);
     if (lane == 0) {

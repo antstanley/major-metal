@@ -121,7 +121,7 @@ kernel void k_trellis_gemm_f16(device float *out [[buffer(0)]],
 // Elect one dispatch per eight occurrences of an expert. The election and
 // partial-tile mask are uniform across the group, including during barriers.
 static inline uint route_rows(constant Args &a, device const uint *ids, uint y,
-    thread uint *rows, thread uint &matrix) {
+    thread uint *rows, thread uint &matrix, uint lane) {
     if (a.experts == 1) {
         matrix = 0;
         for (uint i = 0; i < 8; i++) { rows[i] = y * 8 + i; }
@@ -130,41 +130,66 @@ static inline uint route_rows(constant Args &a, device const uint *ids, uint y,
     matrix = matrix_id(a, ids, y);
     if (matrix >= a.experts * a.parts) { return 0; }
     uint count = 0;
-    for (uint i = y % a.parts; i < y; i += a.parts) {
-        count += uint(matrix_id(a, ids, i) == matrix);
+    // Each group is one SIMD. Count earlier occurrences in parallel, then
+    // consume the masks in lane order so the row ordering stays stable.
+    uint slot = y / a.parts;
+    for (uint start = 0; start < slot; start += MM_SIMD) {
+        uint i = start + lane;
+        count += uint(i < slot && ids[i] == matrix / a.parts);
     }
-    if (count % 8) { return 0; }
+    if (simd_sum(count) % 8) { return 0; }
     count = 0;
-    for (uint i = y; i < a.batch * a.parts && count < 8; i += a.parts) {
-        if (matrix_id(a, ids, i) == matrix) { rows[count++] = i; }
+    for (uint start = slot; start < a.batch && count < 8; start += MM_SIMD) {
+        uint i = start + lane;
+        uint mask = simd_sum(i < a.batch && ids[i] == matrix / a.parts ? 1u << lane : 0u);
+        for (uint j = 0; j < 8 && mask && count < 8; j++) {
+            rows[count++] = (start + ctz(mask)) * a.parts + y % a.parts;
+            mask &= mask - 1;
+        }
     }
     return count;
 }
 
-kernel void k_trellis_mm_moe_tiled(device float *out [[buffer(0)]],
-    device const float *x [[buffer(1)]], device const ushort *codes [[buffer(2)]],
-    device const uint *desc [[buffer(3)]], device const half *scales [[buffer(4)]],
-    device const float *gain [[buffer(5)]], device const half *lut [[buffer(6)]],
-    device const float *rbs [[buffer(7)]], device const uint *ids [[buffer(8)]],
-    constant Args &a [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    uint m, rows[8];
-    uint n = route_rows(a, ids, g.y, rows, m);
-    if (!n) { return; }
-    device const uint *d = desc + 8 * m;
-    if (!valid_codes(d, a)) { return; }
-    device const half *gamma = scales + m * ((a.width + a.height) / 16);
+// A tile with a single routed row needs no padding or matrix barriers.
+// Two lanes cover each output, splitting sixteen columns into two halves.
+template<uint kind>
+static inline float single_tile(device const float *x, device const ushort *codes,
+    device const uint *d, device const half *gamma, device const half *lut,
+    device const float *rbs, constant Args &a, uint row, uint col) {
+    Quad lo = locate_quad(kind, d[1], row, col);
+    Quad hi = locate_quad(kind, d[1], row, col + 4);
+    device const float4 *v = (device const float4 *)x;
+    float sum = 0;
+    for (uint k = col; k < a.width; k += 16) {
+        half4 w0 = half4(trellis_quad(codes, d, gamma, lut, rbs, a, row, k, lo));
+        half4 w1 = half4(trellis_quad(codes, d, gamma, lut, rbs, a, row, k + 4, hi));
+        sum += dot(float4(w0), float4(half4(v[k / 4])));
+        sum += dot(float4(w1), float4(half4(v[k / 4 + 1])));
+    }
+    return sum + simd_shuffle_xor(sum, 16);
+}
+
+template<uint kind>
+static inline void routed_tile(device float *out, device const float *x,
+    device const ushort *codes, device const uint *d, device const half *gamma, float gain,
+    device const half *lut, device const float *rbs, constant Args &a, thread const uint *rows,
+    uint n, uint column, uint lane, threadgroup Tile &tile) {
     // Each lane fills two groups of four weights in a transposed 16x16 tile.
-    uint row = g.x * 16 + lane % 16;
+    uint row = column + lane % 16;
+    if (n == 1) {
+        device const float *src = x + rows[0] * a.width;
+        float sum = single_tile<kind>(src, codes, d, gamma, lut, rbs, a, row, (lane / 16) * 8);
+        if (lane < 16) { out[rows[0] * a.height + row] = sum * gain; }
+        return;
+    }
     uint col = (lane / 16) * 4;
-    Quad lo = locate_quad(d[0], d[1], row, col);
-    Quad hi = locate_quad(d[0], d[1], row, col + 8);
-    threadgroup Tile tile;
+    Quad lo = locate_quad(kind, d[1], row, col);
+    Quad hi = locate_quad(kind, d[1], row, col + 8);
     Accumulator acc;
     clear_tile(tile, acc, lane);
     for (uint k = 0; k < a.width; k += 16) {
-        float4 first = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, row, k + col, lo);
-        float4 last = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, row, k + col + 8, hi);
+        float4 first = trellis_quad(codes, d, gamma, lut, rbs, a, row, k + col, lo);
+        float4 last = trellis_quad(codes, d, gamma, lut, rbs, a, row, k + col + 8, hi);
         for (uint j = 0; j < 4; j++) {
             uint r = col + j;
             uint i = r * 16 + lane % 16;
@@ -176,7 +201,31 @@ kernel void k_trellis_mm_moe_tiled(device float *out [[buffer(0)]],
     }
     finish_tile(tile, acc);
     for (uint i = lane; i < 16 * n; i += 32) {
-        out[rows[i / 16] * a.height + g.x * 16 + i % 16] = tile.y[i] * gain[m];
+        out[rows[i / 16] * a.height + column + i % 16] = tile.y[i] * gain;
+    }
+}
+
+kernel void k_trellis_mm_moe_tiled(device float *out [[buffer(0)]],
+    device const float *x [[buffer(1)]], device const ushort *codes [[buffer(2)]],
+    device const uint *desc [[buffer(3)]], device const half *scales [[buffer(4)]],
+    device const float *gain [[buffer(5)]], device const half *lut [[buffer(6)]],
+    device const float *rbs [[buffer(7)]], device const uint *ids [[buffer(8)]],
+    constant Args &a [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    uint m, rows[8];
+    uint n = route_rows(a, ids, g.y, rows, m, lane);
+    if (!n) { return; }
+    device const uint *d = desc + 8 * m;
+    if (!valid_codes(d, a)) { return; }
+    device const half *gamma = scales + m * ((a.width + a.height) / 16);
+    threadgroup Tile tile;
+    device const ushort *base = codes + d[2];
+    if (d[0] == 3) {
+        routed_tile<3>(out, x, base, d, gamma, gain[m], lut, rbs, a, rows, n, g.x * 16, lane, tile);
+    } else if (d[0] == 2) {
+        routed_tile<2>(out, x, base, d, gamma, gain[m], lut, rbs, a, rows, n, g.x * 16, lane, tile);
+    } else {
+        routed_tile<0>(out, x, base, d, gamma, gain[m], lut, rbs, a, rows, n, g.x * 16, lane, tile);
     }
 }
 
@@ -185,7 +234,7 @@ kernel void k_q4k_gemm_prefill(device float *out [[buffer(0)]],
     device const uint *ids [[buffer(3)]], constant Args &a [[buffer(4)]],
     uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint m, rows[8];
-    uint n = route_rows(a, ids, g.y, rows, m);
+    uint n = route_rows(a, ids, g.y, rows, m, lane);
     if (!n) { return; }
     threadgroup Tile tile;
     Accumulator acc;

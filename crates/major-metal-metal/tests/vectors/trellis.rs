@@ -142,6 +142,9 @@ fn check(g: &Metal, kind: u32, bits: u32, head: bool) {
         assert_eq!(*got, want, "kind {kind} bits {bits} pair {i}");
     }
     let expected = project(&weights, &x);
+    if kind == 0 && bits == 4 {
+        check_shared(g, a, &inputs, &x, &weights);
+    }
     let routed = Args { experts: 128, ..a };
     for (name, args) in [
         ("k_trellis_mm_head_b1", a),
@@ -152,6 +155,25 @@ fn check(g: &Metal, kind: u32, bits: u32, head: bool) {
             .map(f32::from_bits)
             .collect();
         assert_eq!(actual, expected, "{name} kind {kind} bits {bits}");
+    }
+}
+
+fn check_shared(g: &Metal, a: Args, inputs: &[BufferBinding; 8], x: &[f32], weights: &[u16]) {
+    let mut buffers = inputs.clone();
+    for batch in [2, 3, 4, 5, 7, 8] {
+        let mut sequence = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..batch {
+            let mut input = x.to_vec();
+            input.rotate_left(i as usize);
+            sequence.extend(input.iter().flat_map(|x| x.to_le_bytes()));
+            want.extend(project(weights, &input));
+        }
+        buffers[0] = buf(g, &sequence);
+        buffers[7] = buf(g, &vec![0; 4 * batch as usize]);
+        let result = launch(g, "k_trellis_mm_dec_grp", Args { batch, ..a }, &buffers);
+        let actual: Vec<_> = words(g, result).into_iter().map(f32::from_bits).collect();
+        assert_eq!(actual, want, "batch {batch}");
     }
 }
 

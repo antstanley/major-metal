@@ -1,5 +1,37 @@
 #![forbid(unsafe_code)]
 use major_metal_core::{SessionPhase::*, limits::*, *};
+#[test]
+fn attention_partition_boundary_includes_prefix() {
+    let args = abi::Args {
+        width: 64,
+        length: 64,
+        offset: 63,
+        parts: 8,
+        batch: 1,
+        tag: 68,
+        ..Default::default()
+    };
+    let shape = |a: abi::Args| a.signature("k_attn_full_dec").unwrap();
+    let long = abi::Args { offset: 64, ..args };
+    let sparse = abi::Args {
+        flags: 1,
+        height: 1,
+        ..long
+    };
+    assert_eq!(shape(args).threads, [32, 1, 1]);
+    assert_eq!(shape(long).threads, [256, 1, 1]);
+    assert_eq!(shape(long).grid, [24 * 256, 1, 1]);
+    assert_eq!(shape(sparse).threads, [32, 1, 1]);
+    assert_eq!(shape(long).bytes[6], 64 * 8 * 16 * 68);
+    assert!(
+        abi::Args {
+            height: 2,
+            ..sparse
+        }
+        .signature("k_attn_full_dec")
+        .is_err()
+    );
+}
 struct Fixed;
 impl IdSource for Fixed {
     fn unix_ms(&self) -> u64 {

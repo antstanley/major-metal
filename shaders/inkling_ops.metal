@@ -139,25 +139,30 @@ kernel void k_conv4_kv_clip(device float *dst [[buffer(0)]], device const float 
 kernel void k_situ_moe_route(device uint *dst [[buffer(0)]],
     device const float *logits [[buffer(1)]], device const float *bias [[buffer(2)]],
     constant Args &a [[buffer(3)]], uint t [[thread_index_in_threadgroup]]) {
-    threadgroup float scores[MM_EXPERTS], values[MM_EXPERTS];
-    float v = 1 / (1 + exp(-logits[t]));
-    scores[t] = v + bias[t];
-    values[t] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (t == 0) {
-        float sum = 0;
-        for (uint k = 0; k < MM_TOP_K; k++) {
-            uint best = 0;
-            for (uint i = 1; i < MM_EXPERTS; i++) {
-                if (scores[i] > scores[best]) { best = i; }
-            }
-            scores[best] = -INFINITY;
-            sum += values[best];
-            dst[k] = best;
+    // One SIMD group owns all 128 scores. Keep the top eight in descending
+    // order, resolving ties to the lowest expert index.
+    float4 scores, values;
+    for (uint j = 0; j < 4; j++) {
+        uint i = t + j * MM_SIMD;
+        values[j] = 1 / (1 + exp(-logits[i]));
+        scores[j] = values[j] + bias[i];
+    }
+    float sum = 0, selected = 0;
+    for (uint k = 0; k < MM_TOP_K; k++) {
+        uint best = 0;
+        for (uint j = 1; j < 4; j++) {
+            if (scores[j] > scores[best]) { best = j; }
         }
-        for (uint k = 0; k < MM_TOP_K; k++) {
-            dst[MM_TOP_K + k] = as_type<uint>(8 * values[dst[k]] / max(sum, 1e-20f));
-        }
+        float top = simd_max(scores[best]);
+        uint id = simd_min(scores[best] == top ? t + best * MM_SIMD : uint(MM_EXPERTS));
+        float weight = simd_broadcast(values[best], id % MM_SIMD);
+        if (t == 0) { dst[k] = id; }
+        if (t == k) { selected = weight; }
+        if (t == id % MM_SIMD) { scores[best] = -INFINITY; }
+        sum += weight;
+    }
+    if (t < MM_TOP_K) {
+        dst[MM_TOP_K + t] = as_type<uint>(8 * selected / max(sum, 1e-20f));
     }
 }
 
