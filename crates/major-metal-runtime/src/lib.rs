@@ -67,3 +67,6 @@ mod q4k_ops;
 pub use kv_cache::*;
 mod lanes;
 pub use lanes::*;
+mod router_v2;
+pub use major_metal_format::irx;
+pub use router_v2::*;
