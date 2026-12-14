@@ -116,13 +116,60 @@ A check requires every greedy ID to match, maximum absolute logit difference
 at most 0.05, and KL from reference to candidate at most 0.01. `--max-kl`
 can tighten this threshold.
 
+## Trellis projection benchmark
+
+Build each revision in release mode. Run one process at a time on the
+[1.5 bpw model](#reproduce-the-short-cpu-oracle) with the same context
+capacity, prompt and output length.
+
+```sh
+cargo build --release --locked
+target/release/major-metal bench -m "$MODEL" --kv4 -c 4096 -p Hello -n 18 --lanes 1 --json
+```
+
+On an 8 GB M2, the one-token prompt produced the first output during
+prefill. The decode rate covers the next 17 tokens with a short history.
+The 4,096-token setting reserves capacity.
+
+| Measurement | Baseline `0cff0d6f` | Four-column decoder |
+| --- | ---: | ---: |
+| Decode with profiling enabled (tokens/s) | 1.81 | 7.22 |
+| Median GPU time per step (ms) | 542 | 132 |
+| Median wall time per step (ms) | 550 | 138 |
+
+Both profiled release builds produced the same 18 greedy IDs. A temporary
+probe timed the last 15 steps, measuring GPU time from the first command
+buffer's GPU start to the second's GPU end. The standard release binaries
+measured 1.28 and 7.28 tokens/s in a separate pair of runs. Memory pressure
+caused multi-second stalls in some runs on this machine. The optimized
+release still spent 14.49 seconds in prefill, so compare prefill and decode
+separately.
+
+For a longer prompt, the same optimized release decoded 6.92 tokens/s with
+one lane and 5.58 tokens/s in aggregate with two lanes. On this machine
+one lane gave the best throughput. This command uses the same 41-token input.
+
+```sh
+prompt="A small team wants to run a language model on a laptop with limited memory. "
+prompt="${prompt}Explain how a key and value cache works during generation, why it grows, "
+prompt="${prompt}and what changes when we quantize the cache."
+target/release/major-metal bench -m "$MODEL" --kv4 -c 4096 -p "$prompt" -n 12 --lanes 2 --json
+```
+
+Each SIMD group still owns one output row during decode. Its lanes now
+accumulate four-column FP32 dot products in steps of 128 columns before
+the shared reduction. This changes floating-point rounding. The GPU test
+`circular_codes_all_rates_and_nv4` checks the packed formats, dense weight
+expansion and routed prefill against a bit-at-a-time reader. Use the CPU
+reference above to check the effects of rounding on actual model output.
+
 ## Observed results and remaining checks
 
 On an 8 GB M2 with the default wired limit, the three prefixes of
 `Hello, world` matched all greedy IDs. The largest absolute logit difference
-was 0.00467 and the maximum KL was 8.01 × 10⁻⁸ or less. Two-row prefill
-matched scalar execution exactly. The 16-row test measured 0.00688 or less
-and KL below 4.73 × 10⁻⁷ against scalar execution. The two-lane test uses
+was 0.00465 and the maximum KL was below 7.93 × 10⁻⁸. Two-row prefill
+matched scalar execution exactly. The 16-row test measured 0.00697 or less
+and KL below 4.77 × 10⁻⁷ against scalar execution. The two-lane test uses
 different prompts and compares each result with its own isolated run.
 
 Single-cartridge and cold and resident paged tests compare continuation logits

@@ -39,27 +39,46 @@ kernel void k_trellis_embed(device float *dst [[buffer(0)]],
     dst[g.y * MM_EMBED_DIM + i] = v[t] * float(scale[id]) * sign_at(signs, i) / 48;
 }
 
-static inline float nv4(device const uchar *bytes, uint count, uint i) {
-    constexpr float magnitudes[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
-    uint bits = (bytes[i / 2] >> ((i % 2) * 4)) & 15;
-    uint s = bytes[count / 2 + i / 16];
+// Four consecutive NV4 weights occupy one aligned word and share a scale.
+static inline float4 nv4_quad(device const ushort *codes, uint count, uint i) {
+    constexpr float values[16] = {0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6};
+    uint4 bits = (uint4(codes[i / 4]) >> uint4(0, 4, 8, 12)) & 15;
+    uint s = ((device const uchar *)codes)[count / 2 + i / 16];
     float scale = ldexp(float((s & 7) + (s >= 8 ? 8 : 0)), max(1, int(s >> 3)) - 10);
-    return scale * (bits & 8 ? -1 : 1) * magnitudes[bits & 7];
+    return scale * float4(values[bits.x], values[bits.y], values[bits.z], values[bits.w]);
 }
 
-// The stream wraps inside a 16 by 16 tile. Products have modular 32-bit arithmetic.
-static inline float decode_one(device const ushort *codes, device const uint *d,
-    device const half *lut, uint tile, uint k) {
-    bool vector = d[0] == 3;
-    uint count = d[1] * (vector ? 4 : 16);
-    uint bit = (vector ? k / 4 : k) * d[1];
-    uint s = stream_state(codes + ulong(tile) * count, count, bit);
-    uint index = scalar_index(s, d);
-    if (vector) {
-        uint mult = k % 4 < 2 ? d[4] : d[5];
-        index = ((s * mult) >> (16 + (k % 2) * 8)) & 255;
+// Four adjacent columns share one vector state or four overlapping scalar states.
+// Each iteration advances by whole 16x16 tiles, so the same word offsets apply.
+struct Quad {
+    uint words, first, second, third, shift, kind;
+};
+
+static inline Quad locate_quad(uint kind, uint bits, uint row, uint col) {
+    if (kind == 2) { return {0, 0, 0, 0, 0, 2}; }
+    bool vec = kind == 3;
+    uint words = bits * (vec ? 4 : 16);
+    uint k = (row % 16) * 16 + col % 16;
+    uint bit = (vec ? k / 4 : k) * bits;
+    uint first = bit / 16;
+    uint second = first + 1 == words ? 0 : first + 1;
+    uint third = second + 1 == words ? 0 : second + 1;
+    return {words, first, second, third, bit % 16, kind};
+}
+
+static inline uint4 quad_indices(device const ushort *tile, device const uint *d, Quad q) {
+    uint pair = (uint(tile[q.first]) << 16) | tile[q.second];
+    uint window = pair << q.shift;
+    if (q.kind == 3) {
+        uint state = window >> 16;
+        uint p = state * d[4], r = state * d[5];
+        return (uint4(p, p, r, r) >> uint4(16, 24, 16, 24)) & 255;
     }
-    return float(lut[d[3] + index]);
+    // Only 3-bit groups can cross two boundaries (12 + 3*3 + 16 > 32 bits).
+    if (d[1] == 3) { window |= uint(tile[q.third]) >> (16 - q.shift); }
+    uint4 shifts = 16 - uint4(0, 1, 2, 3) * d[1];
+    uint4 s = (uint4(window) >> shifts) & 65535;
+    return (((s * d[4]) & 65535) >> 10) + (((s * d[5]) & 65535) >> 10);
 }
 
 static inline bool valid_codes(device const uint *d, constant Args &a) {
@@ -82,20 +101,41 @@ static inline bool valid_codes(device const uint *d, constant Args &a) {
     return ulong(d[2]) + words <= a.length / 2;
 }
 
-static inline float trellis_weight(device const ushort *codes, device const uint *d,
+static inline float4 trellis_quad(device const ushort *codes, device const uint *d,
     device const half *gamma, device const half *lut, device const float *rbs,
-    constant Args &a, uint row, uint col) {
-    if (d[0] == 2) {
-        return nv4((device const uchar *)codes, a.width * a.height, row * a.width + col);
+    constant Args &a, uint row, uint col, Quad q) {
+    if (q.kind == 2) {
+        return nv4_quad(codes, a.width * a.height, row * a.width + col);
     }
     uint x = col / 16, y = row / 16;
     uint columns = a.width / 16;
+    // The complete stream is bounded by a.length / 2 (at most 2^29 words).
     uint tile = y * columns + x;
+    uint4 idx = quad_indices(codes + tile * q.words, d, q);
+    device const half *table = lut + d[3];
+    float4 w = float4(table[idx.x], table[idx.y], table[idx.z], table[idx.w]);
     uint wave = (a.height / 16 + columns - 1) - (x + y) - uint(x + y >= columns);
-    float w = decode_one(codes, d, lut, tile, row % 16 * 16 + col % 16);
     w *= float(gamma[d[6] == 1 ? x : wave]);
     if (a.flags & 2) { w *= rbs[row * (a.width / 256) + col / 256]; }
     return w;
+}
+
+// Specialize the inner loop once per matrix, including the variable-rate experts.
+template<uint kind>
+static inline float project_lane(device const float *input, device const ushort *codes,
+    device const uint *d, device const half *gamma, device const half *lut,
+    device const float *rbs, constant Args &a, uint2 group, uint lane) {
+    uint row = group.x;
+    Quad q = locate_quad(kind, d[1], row, lane * 4);
+    // The ABI guarantees 16-byte alignment and widths divisible by 16. Each lane
+    // accumulates four-column dots in increasing order, then we reduce once.
+    device const float4 *src = (device const float4 *)(input + group.y * a.width);
+    float acc = 0;
+    for (uint i = lane * 4; i < a.width; i += MM_SIMD * 4) {
+        float4 w = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, row, i, q);
+        acc += dot(w, src[i / 4]);
+    }
+    return acc;
 }
 
 static inline void project(device float *out, device const float *input,
@@ -107,11 +147,11 @@ static inline void project(device float *out, device const float *input,
     device const uint *d = desc + 8 * m;
     if (!valid_codes(d, a)) { return; }
     device const half *gamma = scales + m * ((a.width + a.height) / 16);
-    float acc = 0;
-    // Fixed lane-strided reduction, including wo. No state spans two SIMD groups.
-    for (uint i = lane; i < a.width; i += MM_SIMD) {
-        float w = trellis_weight(codes + d[2], d, gamma, lut, rbs, a, group.x, i);
-        acc += w * input[group.y * a.width + i];
+    float acc;
+    switch (d[0]) {
+        case 0: acc = project_lane<0>(input, codes, d, gamma, lut, rbs, a, group, lane); break;
+        case 2: acc = project_lane<2>(input, codes, d, gamma, lut, rbs, a, group, lane); break;
+        default: acc = project_lane<3>(input, codes, d, gamma, lut, rbs, a, group, lane); break;
     }
     float total = simd_sum(acc);
     if (lane == 0) {
