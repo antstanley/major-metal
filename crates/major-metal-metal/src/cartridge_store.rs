@@ -1,6 +1,6 @@
 use major_metal_core::{
     Bytes,
-    ports::{CartridgeReader, CartridgeStore, StoreError},
+    ports::{CartridgeReader, CartridgeStore, SpillFile, StoreError},
 };
 use std::fs::{File, Metadata, OpenOptions};
 use std::os::unix::{
@@ -38,11 +38,7 @@ impl CartridgeStore for ApfsStore {
         }
         assert!(original.is_file());
         assert!(file.as_raw_fd() >= 0);
-        // SAFETY: This Darwin fcntl command accepts one int argument. The FD remains
-        // open in Reader, and no pointer is passed or stored.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } != 0 {
-            return Err(StoreError::Io);
-        }
+        uncached(&file)?;
         Ok(Box::new(Reader {
             file,
             path,
@@ -88,4 +84,77 @@ impl CartridgeReader for Reader {
             .map_err(|_| StoreError::Io)?;
         self.verify()
     }
+}
+
+fn uncached(file: &File) -> Result<(), StoreError> {
+    // SAFETY: Darwin accepts one int for F_NOCACHE. The borrowed descriptor
+    // remains open for the syscall, and no pointer is passed or stored.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } != 0 {
+        return Err(StoreError::Io);
+    }
+    Ok(())
+}
+struct Spill {
+    file: File,
+    end: Bytes,
+}
+/// The anonymous file is released by the OS even if the process terminates.
+pub fn spill_file() -> Result<Box<dyn SpillFile>, StoreError> {
+    let file = tempfile::tempfile().map_err(|_| StoreError::Io)?;
+    uncached(&file)?;
+    Ok(Box::new(Spill {
+        file,
+        end: Bytes(0),
+    }))
+}
+impl CartridgeReader for Spill {
+    fn len_bytes(&self) -> Bytes {
+        self.end
+    }
+    fn read_slice_uncached(&self, offset: Bytes, out: &mut [u8]) -> Result<(), StoreError> {
+        let count = Bytes(out.len() as u64);
+        offset
+            .range(count, self.end)
+            .map_err(|_| StoreError::Bounds)?;
+        assert!(offset <= self.end);
+        assert!(count <= self.end);
+        self.file
+            .read_exact_at(out, offset.0)
+            .map_err(|_| StoreError::Io)
+    }
+}
+impl SpillFile for Spill {
+    fn append(&mut self, offset: Bytes, page: &[u8]) -> Result<(), StoreError> {
+        if self.end != offset || page.is_empty() {
+            return Err(StoreError::Bounds);
+        }
+        let next = offset
+            .0
+            .checked_add(page.len() as u64)
+            .ok_or(StoreError::Bounds)?;
+        if next > i64::MAX as u64 {
+            return Err(StoreError::Bounds);
+        }
+        self.file
+            .write_all_at(page, offset.0)
+            .map_err(|_| StoreError::Io)?;
+        assert!(next > self.end.0);
+        assert!(self.file.as_raw_fd() >= 0);
+        self.end = Bytes(next);
+        Ok(())
+    }
+}
+#[test]
+fn uncached_append_only() {
+    let mut file = spill_file().unwrap();
+    let page = vec![7; 16384];
+    file.append(Bytes(0), &page).unwrap();
+    assert_eq!(file.append(Bytes(0), &page), Err(StoreError::Bounds));
+    let mut buf = [0; 32];
+    assert!(
+        file.read_slice_uncached(file.len_bytes(), &mut buf)
+            .is_err()
+    );
+    file.read_slice_uncached(Bytes(8), &mut buf).unwrap();
+    assert_eq!(buf, [7; 32]);
 }

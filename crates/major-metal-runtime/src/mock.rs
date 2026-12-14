@@ -213,3 +213,62 @@ fn grow_pack_strip_and_restore() {
     assert_eq!(data, [9; 16]);
     assert_eq!(b.extent_bytes.0, 57 * 16 * 8 * 68);
 }
+
+struct Disk(Vec<u8>);
+impl CartridgeReader for Disk {
+    fn len_bytes(&self) -> Bytes {
+        Bytes(self.0.len() as u64)
+    }
+    fn read_slice_uncached(
+        &self,
+        at: Bytes,
+        dst: &mut [u8],
+    ) -> std::result::Result<(), StoreError> {
+        let r = at
+            .range(Bytes(dst.len() as u64), self.len_bytes())
+            .map_err(|_| StoreError::Bounds)?;
+        dst.copy_from_slice(&self.0[r]);
+        Ok(())
+    }
+}
+impl SpillFile for Disk {
+    fn append(&mut self, at: Bytes, page: &[u8]) -> std::result::Result<(), StoreError> {
+        assert_eq!(self.len_bytes(), at);
+        self.0.extend_from_slice(page);
+        Ok(())
+    }
+}
+#[test]
+fn spilled_global_pages_survive_reuse() {
+    let gpu = Arc::new(Mock::default());
+    let w = weights(gpu.clone());
+    let cfg = KvCacheConfig {
+        kv_mode: KvMode::Fp16,
+        max_context_tokens: Tokens(257),
+        kv_disk_spill: true,
+    };
+    assert!(KvCache::new(&w, cfg).is_err());
+    let sparse = crate::SparseIndexConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let mut kv = KvCache::with_spill(&w, cfg, sparse, Box::new(Disk(vec![]))).unwrap();
+    let mut c = Commands::new(&w).unwrap();
+    kv.tokens.resize(64, 1);
+    kv.grow(&mut c).unwrap();
+    for p in 1..=2u8 {
+        kv.tokens.resize(128 * usize::from(p), 1);
+        gpu.write_shared(&kv.full.handle, Bytes(0), &[p; 16])
+            .unwrap();
+        kv.grow(&mut c).unwrap();
+        assert_eq!(kv.full.extent_bytes, Bytes(4 * MIB));
+        assert!(kv.swa.extent_bytes.0 > kv.full.extent_bytes.0);
+    }
+    let slab = kv.slab.as_ref().unwrap();
+    let mut dst = [0; 16];
+    for p in 1..=2u8 {
+        slab.rows(128 * u64::from(p - 1), &mut dst).unwrap();
+        assert_eq!(dst, [p; 16]);
+    }
+    assert!(slab.rows(256, &mut dst).is_err());
+}

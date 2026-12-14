@@ -31,10 +31,15 @@ impl KvCacheConfig {
             .max_context_tokens
             .0
             .next_multiple_of(KV_GROW_STEP_TOKENS);
+        let full = if self.kv_disk_spill {
+            n.min(SPARSE_PAGE_TOKENS)
+        } else {
+            n
+        };
         let slots =
-            n * u64::from(GLOBAL_SLOTS) + n.min(KV_SWA_WINDOW_TOKENS) * u64::from(SWA_SLOTS);
+            full * u64::from(GLOBAL_SLOTS) + n.min(KV_SWA_WINDOW_TOKENS) * u64::from(SWA_SLOTS);
         let bytes = slots * 16 * self.kv_mode.row_bytes();
-        assert!(slots >= n);
+        assert!(slots >= full);
         assert!(bytes > 0);
         Ok(Bytes(2 * bytes + CONV_BYTES))
     }
@@ -85,6 +90,12 @@ pub struct SharedPrefix {
 }
 impl KvCache {
     pub fn new(model: &Weights, config: KvCacheConfig) -> Result<Self> {
+        if config.kv_disk_spill {
+            return Err(Error::InvalidConfig);
+        }
+        Self::allocate_cache(model, config)
+    }
+    pub(crate) fn allocate_cache(model: &Weights, config: KvCacheConfig) -> Result<Self> {
         config.validate()?;
         let group = KV_GROW_STEP_TOKENS * 16 * config.kv_mode.row_bytes();
         let conv = allocate(model, CONV_BYTES)?;
@@ -119,14 +130,19 @@ impl KvCache {
         }
         if let Some(s) = &self.slab {
             s.collect(c.model)?;
-            s.active.validate()?
+            s.validate()?
         }
         self.index_completed(c.model)?;
         let n = (self.tokens.len() as u64 + 1).next_multiple_of(KV_GROW_STEP_TOKENS);
+        let full = if self.config.kv_disk_spill {
+            n.min(SPARSE_PAGE_TOKENS)
+        } else {
+            n
+        };
         let bytes = 16 * self.config.kv_mode.row_bytes();
         for (buffer, needed) in [
             (&mut self.swa, n.min(KV_SWA_WINDOW_TOKENS) * bytes * 40),
-            (&mut self.full, n * bytes * 8),
+            (&mut self.full, full * bytes * 8),
         ] {
             if needed <= buffer.extent_bytes.0 {
                 continue;
@@ -191,7 +207,12 @@ impl KvCache {
         assert!(pos < self.config.max_context_tokens.0);
         assert_eq!(pos, self.tokens.len() as u64 + self.tile_offset);
         if global {
-            (&self.full, 8, pos + 1, pos)
+            let at = if self.config.kv_disk_spill {
+                pos % SPARSE_PAGE_TOKENS
+            } else {
+                pos
+            };
+            (&self.full, 8, at + 1, at)
         } else {
             (
                 &self.swa,
@@ -217,13 +238,14 @@ impl KvCache {
         let (prefix, n) = match &self.prefix {
             Some(p) if layer.global => (&p.full, p.count),
             Some(p) => (&p.swa, p.tail),
+            None if layer.global => (cache, pos + 1 - count),
             None => (cache, 0),
         };
         let args = Args {
             batch: 1,
             tag: u32::try_from(row)?,
             width: u32::try_from(count)?,
-            length: pos + 1,
+            length: if layer.global { count } else { pos + 1 },
             parts: u32::try_from(slots)?,
             experts: u32::try_from(slot)?,
             offset: n,
@@ -236,6 +258,7 @@ impl KvCache {
             _ => None,
         };
         if layer.global
+            && n > 0
             && let Some(s) = &self.slab
         {
             return s.attend(c, args, input, cache, selected, prefill);

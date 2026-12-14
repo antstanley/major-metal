@@ -196,8 +196,17 @@ impl KvCache {
             }
         }
         let at = index.tail.pages * 128 * stride - offset;
-        w.gpu
-            .read_shared(&self.full.handle, Bytes(at), &mut page[start..])?;
+        w.gpu.read_shared(
+            &self.full.handle,
+            Bytes(if self.config.kv_disk_spill { 0 } else { at }),
+            &mut page[start..],
+        )?;
+        if self.config.kv_disk_spill {
+            self.slab
+                .as_mut()
+                .ok_or(Error::Missing)?
+                .spill(Bytes(at), &page)?;
+        }
         index.tail.append(w, self.config.kv_mode, &page)?;
         index.refresh(w)?;
         assert_eq!(pages + index.tail.pages, count / 128);

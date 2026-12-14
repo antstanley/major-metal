@@ -126,6 +126,11 @@ pub trait CartridgeReader: Send + Sync {
     fn read_slice_uncached(&self, offset: Bytes, out: &mut [u8]) -> Result<(), StoreError>;
 }
 
+/// Private append-only storage for complete FP16 pages in a single lane.
+pub trait SpillFile: CartridgeReader {
+    fn append(&mut self, offset: Bytes, page: &[u8]) -> Result<(), StoreError>;
+}
+
 /// The first serialized callback reports the current state.
 pub trait MemoryPressureObserver: Send + Sync {
     fn current_state(&self) -> MemoryPressureState;

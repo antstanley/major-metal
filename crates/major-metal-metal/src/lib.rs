@@ -14,7 +14,7 @@ mod mmap;
 mod pressure;
 #[allow(unsafe_code)]
 mod sysctl;
-pub use cartridge_store::ApfsStore;
+pub use cartridge_store::{ApfsStore, spill_file};
 pub use device::Metal;
 use major_metal_core::ports::BackendError;
 pub use mmap::open_mmap;

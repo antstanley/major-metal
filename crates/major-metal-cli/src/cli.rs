@@ -144,6 +144,9 @@ pub struct Model {
     pub kv4: bool,
     #[arg(long)]
     pub kv8: bool,
+    /// Spill complete FP16 pages to an uncached anonymous file per sparse lane.
+    #[arg(long, requires = "sparse", conflicts_with_all = ["kv4","kv8","ikv"])]
+    pub kv_disk_spill: bool,
     /// Mount one immutable cartridge under the same model and KV format.
     #[arg(long)]
     pub ikv: Option<PathBuf>,
@@ -202,7 +205,7 @@ impl Model {
         KvCacheConfig {
             kv_mode: mode,
             max_context_tokens: Tokens(self.context),
-            kv_disk_spill: false,
+            kv_disk_spill: self.kv_disk_spill,
         }
     }
 }
@@ -281,6 +284,7 @@ mod tests {
     fn conflicts() {
         for pair in [
             ["--kv8", "--kv4"],
+            ["--kv8", "--kv-disk-spill"],
             ["-c", "0"],
             ["--lanes", "17"],
             ["-n", "65537"],

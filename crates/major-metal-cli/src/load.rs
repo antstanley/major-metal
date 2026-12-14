@@ -34,6 +34,9 @@ impl App {
         let start = Instant::now();
         let config = args.config();
         let sparse = args.sparse.config()?;
+        if pool.is_some() && config.kv_disk_spill {
+            return Err("disk spill requires an unmounted context".into());
+        }
         if !(1..=BATCH_LANES_MAX).contains(&lanes) {
             return Err("invalid lane count".into());
         }
@@ -112,6 +115,15 @@ impl App {
                 self.budget.prefill_chunk_tokens,
             )?);
         }
+        if self.config.kv_disk_spill {
+            let file = major_metal_metal::spill_file().map_err(rt::Error::from)?;
+            let kv = KvCache::with_spill(&self.weights, self.config, self.sparse, file)?;
+            return Ok(Lane::new(
+                &self.weights,
+                kv,
+                self.budget.prefill_chunk_tokens,
+            )?);
+        }
         let mut kv = KvCache::new(&self.weights, self.config)?;
         if mounted && let Some(mount) = &self.mount {
             kv.attach(&self.weights, &mount.prefix)?;
@@ -167,6 +179,10 @@ fn reservations(
         prefill_scratch_bytes: Bytes(size * ARENA_BYTES),
     };
     let mut cfg = cfg;
+    if suffix.kv_disk_spill {
+        cfg.kv_and_index_bytes.0 += size * spill_reservation(device, sparse)?.0;
+        cfg.host_bytes.0 += size * (POOL_STAGING_RING_BYTES + 4 * MIB);
+    }
     if serve {
         cfg.host_bytes.0 += crate::admission::HOST_HTTP_BYTES;
         if count > 0 && sparse.enabled {

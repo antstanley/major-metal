@@ -5,7 +5,7 @@ use crate::{
     sparse::Selection,
     *,
 };
-use major_metal_core::{abi::Args, limits::*, *};
+use major_metal_core::{abi::Args, limits::*, ports::SpillFile, *};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 const HIT: u32 = 1 << 31;
 
@@ -76,33 +76,105 @@ pub fn slab_reservation(
     if !cfg.paged_slab_enabled {
         return Ok(Bytes(0));
     }
-    let cap = cfg.slab_pages.0 + SLAB_RESERVED_PAGES;
-    let tags = device.rounded(Bytes(table_bytes(cap)))?.0;
-    let slot = device
-        .rounded(Bytes(slot_bytes(mode, cfg.slab_pages.0, cfg.far_v_u3)))?
-        .0;
-    assert!(tags >= table_bytes(cap));
-    assert!(slot > tags);
-    Ok(Bytes(
-        8 * (tags + slot)
-            + if cfg.preload_chunks {
-                0
-            } else {
-                POOL_STAGING_RING_BYTES
-            },
-    ))
+    Layout::pool(cfg, mode).reserve(device)
+}
+#[derive(Clone, Copy)]
+struct Layout {
+    mode: KvMode,
+    slab_pages: Pages,
+    far_v_u3: bool,
+    preload_chunks: bool,
+}
+impl Layout {
+    fn pool(c: &ChunkPoolConfig, mode: KvMode) -> Self {
+        Self {
+            mode,
+            slab_pages: c.slab_pages,
+            far_v_u3: c.far_v_u3,
+            preload_chunks: c.preload_chunks,
+        }
+    }
+    fn spill(sparse: SparseIndexConfig) -> Result<Self> {
+        sparse.validate()?;
+        if !sparse.enabled {
+            return Err(Error::InvalidConfig);
+        }
+        Ok(Self {
+            mode: KvMode::Fp16,
+            slab_pages: Pages(sparse.top_k_pages.max(SLAB_PAGES_MIN)),
+            far_v_u3: false,
+            preload_chunks: false,
+        })
+    }
+    fn reserve(self, device: &AppleSiliconDevice) -> Result<Bytes> {
+        let cfg = self;
+        let mode = cfg.mode;
+        let cap = cfg.slab_pages.0 + SLAB_RESERVED_PAGES;
+        let tags = device.rounded(Bytes(table_bytes(cap)))?.0;
+        let slot = device
+            .rounded(Bytes(slot_bytes(mode, cfg.slab_pages.0, cfg.far_v_u3)))?
+            .0;
+        assert!(tags >= table_bytes(cap));
+        assert!(slot > tags);
+        Ok(Bytes(
+            8 * (tags + slot)
+                + if cfg.preload_chunks {
+                    0
+                } else {
+                    POOL_STAGING_RING_BYTES
+                },
+        ))
+    }
+}
+pub fn spill_reservation(device: &AppleSiliconDevice, sparse: SparseIndexConfig) -> Result<Bytes> {
+    Layout::spill(sparse)?.reserve(device)
+}
+enum Backing {
+    Pool(ActiveSet),
+    Spill(Box<dyn SpillFile>, std::sync::atomic::AtomicU64),
 }
 pub(crate) struct Slab {
-    pub active: ActiveSet,
+    backing: Backing,
+    layout: Layout,
     slots: Vec<(B, B)>,
     source: B,
     meter: Mutex<Meter>,
     bytes: Bytes,
 }
 impl Slab {
-    fn new(w: &Weights, active: ActiveSet, full: B, index: u64) -> Result<Self> {
-        let cfg = &active.pool.config;
-        let row = active.pool.mode;
+    pub(crate) fn validate(&self) -> Result<()> {
+        if let Backing::Pool(active) = &self.backing {
+            active.validate()?
+        }
+        Ok(())
+    }
+    pub(crate) fn spill(&mut self, at: Bytes, page: &[u8]) -> Result<()> {
+        let Backing::Spill(file, _) = &mut self.backing else {
+            return Err(Error::InvalidConfig);
+        };
+        if page.len() as u64 != SPARSE_PAGE_TOKENS * 128 * self.layout.mode.row_bytes() {
+            return Err(Error::Corrupt);
+        }
+        file.append(at, page)?;
+        assert_eq!(file.len_bytes().0, at.0 + page.len() as u64);
+        assert_eq!(self.layout.mode, KvMode::Fp16);
+        Ok(())
+    }
+    pub(crate) fn rows(&self, first: u64, out: &mut [u8]) -> Result<()> {
+        match &self.backing {
+            Backing::Pool(active) => active.rows(first, out),
+            Backing::Spill(file, misses) => {
+                let offset = first
+                    .checked_mul(128 * self.layout.mode.row_bytes())
+                    .ok_or(Error::Limit)?;
+                file.read_slice_uncached(Bytes(offset), out)?;
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+    fn new(w: &Weights, backing: Backing, cfg: Layout, full: B, index: u64) -> Result<Self> {
+        let row = cfg.mode;
         let tags = table_bytes(cfg.slab_pages.0 + SLAB_RESERVED_PAGES);
         let size = slot_bytes(row, cfg.slab_pages.0, cfg.far_v_u3);
         let mut slots = Vec::new();
@@ -121,7 +193,8 @@ impl Slab {
         assert_eq!(slots.len(), 8);
         assert!(bytes.0 >= 8 * size);
         Ok(Self {
-            active,
+            backing,
+            layout: cfg,
             slots,
             source,
             meter: Default::default(),
@@ -146,7 +219,7 @@ impl Slab {
         self.collect(w)?;
         let m = self.meter.lock().map_err(|_| Error::Busy)?;
         let ratio = |i: usize| m.hits[i] as f64 / (m.hits[i] + m.misses[i]).max(1) as f64;
-        let fault = m.misses[0] * 2 * 128 * self.active.pool.mode.row_bytes() / m.steps.max(1);
+        let fault = m.misses[0] * 2 * 128 * self.layout.mode.row_bytes() / m.steps.max(1);
         assert!(ratio(0) <= 1.);
         assert!(ratio(1) <= 1.);
         Ok(SlabCacheStats {
@@ -156,7 +229,10 @@ impl Slab {
             prefill_hit_ratio: ratio(1),
             fault_bytes_per_token: Bytes(fault),
             active_kv_and_index_bytes: self.bytes,
-            nvme_cache_misses: self.active.misses.load(Ordering::Relaxed),
+            nvme_cache_misses: match &self.backing {
+                Backing::Pool(active) => active.misses.load(Ordering::Relaxed),
+                Backing::Spill(_, misses) => misses.load(Ordering::Relaxed),
+            },
         })
     }
     pub(crate) fn attend(
@@ -179,7 +255,7 @@ impl Slab {
                 0,
             )
         };
-        let cfg = &self.active.pool.config;
+        let cfg = self.layout;
         let (slab, tags) = &self.slots[kv.experts as usize];
         let a = Args {
             batch: 1,
@@ -299,7 +375,7 @@ impl Slab {
                 return Err(Error::Corrupt);
             }
             let count = usize::try_from((a.offset - first).min(128))?;
-            self.active.rows(first, &mut scratch[..count * stride])?;
+            self.rows(first, &mut scratch[..count * stride])?;
             for (head, i) in positions {
                 let src = (a.experts as usize * 16 + start + head) * row;
                 let dst = (head * a.width as usize + i) * 256 * row;
@@ -385,12 +461,33 @@ impl ActiveSet {
             kv.enable_sparse(w, self.pool.sparse, Some(front))?;
         }
         if cfg.paged_slab_enabled {
-            kv.slab = Some(Slab::new(w, self, full, index)?)
+            let layout = Layout::pool(cfg, mode);
+            kv.slab = Some(Slab::new(w, Backing::Pool(self), layout, full, index)?)
         }
         Ok(kv)
     }
 }
 impl KvCache {
+    /// Completed FP16 pages move to a lane-private file. Local pages and
+    /// sparse far pages are faulted through the same slab as cold cartridges.
+    pub fn with_spill(
+        w: &Weights,
+        config: KvCacheConfig,
+        sparse: SparseIndexConfig,
+        file: Box<dyn SpillFile>,
+    ) -> Result<Self> {
+        if !config.kv_disk_spill || file.len_bytes() != Bytes(0) {
+            return Err(Error::InvalidConfig);
+        }
+        let layout = Layout::spill(sparse)?;
+        let mut kv = Self::allocate_cache(w, config)?;
+        kv.enable_sparse(w, sparse, None)?;
+        let backing = Backing::Spill(file, Default::default());
+        kv.slab = Some(Slab::new(w, backing, layout, kv.full.clone(), 0)?);
+        assert!(kv.sparse.is_some());
+        assert_eq!(config.kv_mode, KvMode::Fp16);
+        Ok(kv)
+    }
     pub fn slab_stats(&self, model: &Weights) -> Result<Option<SlabCacheStats>> {
         self.slab.as_ref().map(|s| s.stats(model)).transpose()
     }

@@ -81,8 +81,8 @@ fn execute(cli: Cli) -> Result<()> {
             bos_strip,
             label,
         } => {
-            if model.ikv.is_some() {
-                return Err("cannot pack a mounted prefix".into());
+            if model.ikv.is_some() || model.kv_disk_spill {
+                return Err("cannot pack a mounted or spilled prefix".into());
             }
             pack::compile(&model, file, output, bos_strip, label)
         }
@@ -94,8 +94,8 @@ fn execute(cli: Cli) -> Result<()> {
     }
 }
 fn check(model: &cli::Model, reference: std::path::PathBuf, max_kl: f64) -> Result<()> {
-    if model.ikv.is_some() {
-        return Err("check requires an empty context".into());
+    if model.ikv.is_some() || model.kv_disk_spill {
+        return Err("check requires an empty resident context".into());
     }
     if !(0.0..=0.01).contains(&max_kl) {
         return Err("max-kl must be in 0..=0.01".into());
