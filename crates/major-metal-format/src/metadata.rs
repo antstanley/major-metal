@@ -78,10 +78,10 @@ fn array<'a>(c: &mut Cursor<'a>, left: &mut u64) -> Result<Value<'a>> {
         assert_eq!(items.len(), usize::try_from(n)?);
         return Ok(Value::Strings(items));
     }
-    if tag == UINT || tag == BOOL {
+    if matches!(tag, UINT | 5 | BOOL) {
         let mut items = Vec::with_capacity(usize::try_from(n)?);
         for _ in 0..n {
-            let item = if tag == UINT {
+            let item = if tag != BOOL {
                 c.u32()?
             } else {
                 u32::from(c.bytes::<1>()?[0])

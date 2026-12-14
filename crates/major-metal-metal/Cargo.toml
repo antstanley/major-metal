@@ -1,0 +1,18 @@
+[package]
+name = "major-metal-metal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+major-metal-core.workspace = true
+libc = "0.2"
+memmap2 = "0.9"
+
+tempfile = "3"
+[dev-dependencies]
+major-metal-format = { path = "../major-metal-format" }
