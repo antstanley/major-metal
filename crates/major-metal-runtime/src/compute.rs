@@ -6,11 +6,19 @@ use std::sync::Arc;
 pub struct Weights {
     pub(crate) gpu: Arc<dyn ComputeBackend>,
     pub(crate) handle: BufferHandle,
+    file: Arc<dyn MappedFile>,
+    source: std::sync::OnceLock<[u8; 32]>,
     submit_guard: std::sync::Mutex<()>,
     pub directory: Directory,
     pub manifest: ModelManifest,
 }
 impl Weights {
+    /// Fingerprint includes the tokenizer and all weights. Cache only for this immutable mapping.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        *self
+            .source
+            .get_or_init(|| major_metal_format::ikv::digest(self.file.as_slice()))
+    }
     /// Bind a complete mapping. Verify that metadata was borrowed from this exact instance.
     pub fn bind(
         gpu: Arc<dyn ComputeBackend>,
@@ -24,12 +32,14 @@ impl Weights {
         }
         let mut starts: Vec<_> = model.directory.values().map(|t| t.offset).collect();
         starts.sort_unstable();
-        let handle = gpu.wrap_mmap_tensors(file, &starts)?;
+        let handle = gpu.wrap_mmap_tensors(file.clone(), &starts)?;
         assert!(!model.directory.is_empty());
         assert!(model.manifest.file_size_bytes.0 > 0);
         Ok(Self {
             gpu,
             handle,
+            file,
+            source: Default::default(),
             submit_guard: std::sync::Mutex::new(()),
             directory: model.directory,
             manifest: model.manifest,
@@ -276,3 +286,7 @@ impl<'a> Commands<'a> {
         Ok(values)
     }
 }
+
+#[cfg(test)]
+#[path = "mock.rs"]
+mod mock;

@@ -121,3 +121,31 @@ fn live_prefix() {
     eprintln!("{report:?}");
     assert!(report.passed);
 }
+
+#[test]
+#[ignore = "requires a local GGUF, Metal and APFS"]
+fn live_mount() {
+    let w = load();
+    let config = KvCacheConfig {
+        kv_mode: KvMode::WhtKv4,
+        max_context_tokens: Tokens(64),
+        kv_disk_spill: false,
+    };
+    let mut original = KvCache::new(&w, config).unwrap();
+    let mut commands = Commands::new(&w).unwrap();
+    for id in [32269, 11] {
+        commands.prefill_token(&mut original, id).unwrap()
+    }
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    original.pack(&w, 0, "hello", &mut f).unwrap();
+    let file = open_mmap(f.path()).unwrap();
+    let mount = SharedPrefixMount::open(&w, file, 2, config).unwrap();
+    drop(f);
+    let mut restored = KvCache::new(&w, config).unwrap();
+    restored.attach(&w, &mount.prefix).unwrap();
+    assert!(restored.attach(&w, &mount.prefix).is_err());
+    drop(mount);
+    let a = commands.forward(&mut original, 150770, false, 0.).unwrap();
+    let b = commands.forward(&mut restored, 150770, false, 0.).unwrap();
+    assert_eq!(a, b);
+}

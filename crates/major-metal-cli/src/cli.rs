@@ -54,6 +54,20 @@ pub enum CliSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Compile a verified cartridge. Leading BOS tokens are added before prefill.
+    Pack {
+        #[command(flatten)]
+        model: Model,
+        #[arg(short, long)]
+        file: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long,default_value_t=IKV_BOS_STRIP_DEFAULT,
+            value_parser=clap::value_parser!(u32).range(0..=i64::from(IKV_BOS_STRIP_MAX)))]
+        bos_strip: u32,
+        #[arg(long)]
+        label: Option<String>,
+    },
     /// Compare teacher-forced logits to the model family's reference dump.
     Check {
         #[command(flatten)]
@@ -81,6 +95,9 @@ pub struct Model {
     pub kv4: bool,
     #[arg(long)]
     pub kv8: bool,
+    /// Mount one immutable cartridge under the same model and KV format.
+    #[arg(long)]
+    pub ikv: Option<PathBuf>,
 }
 impl Model {
     pub fn config(&self) -> KvCacheConfig {

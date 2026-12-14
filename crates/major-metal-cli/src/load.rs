@@ -14,6 +14,7 @@ pub struct App {
     pub config: KvCacheConfig,
     pub budget: MemoryBudget,
     pub load_ms: f64,
+    pub mount: Option<SharedPrefixMount>,
 }
 impl App {
     pub fn load(args: &Model, lanes: u8) -> Result<Self> {
@@ -25,10 +26,29 @@ impl App {
         let device = MemoryProbe.probe_device()?;
         let file = open_mmap(&args.model).map_err(rt::Error::from)?;
         let size = u64::from(lanes);
+        let prefix = args
+            .ikv
+            .as_ref()
+            .map(open_mmap)
+            .transpose()
+            .map_err(rt::Error::from)?;
+        let mapped = prefix.as_ref().map_or(Bytes(0), |f| f.len_bytes());
+        let count = prefix
+            .as_ref()
+            .map(|f| ikv::Ikv::parse_header(f.as_slice(), mapped))
+            .transpose()?
+            .map_or(0, |p| p.header().n_tokens.0);
+        let mut suffix = config;
+        suffix.max_context_tokens =
+            Tokens(args.context.checked_sub(count).ok_or(rt::Error::Context)?);
+        let kv = device.rounded(suffix.reservation()?)?.0 * size;
+        let charge = kv
+            .checked_add(device.rounded(mapped)?.0)
+            .ok_or(rt::Error::Limit)?;
         let cfg = Reservations {
             host_bytes: Bytes(HOST_BASE + size * HOST_LANE),
             params_bytes: Bytes(size * (INPUT_BYTES + UNIFORM_BYTES)),
-            kv_and_index_bytes: Bytes(size * device.rounded(config.reservation()?)?.0),
+            kv_and_index_bytes: Bytes(charge),
             prefill_scratch_bytes: Bytes(size * ARENA_BYTES),
         };
         MemoryBudget::admit(
@@ -46,10 +66,14 @@ impl App {
         let tokenizer = Tokenizer::from_gguf(&model.tokenizer)?;
         let gpu = Metal::new(budget.effective_wired_cap_bytes).map_err(rt::Error::from)?;
         let weights = Weights::bind(Arc::new(gpu), file.clone(), model)?;
+        let mount = prefix
+            .map(|p| SharedPrefixMount::open(&weights, p, lanes, config))
+            .transpose()?;
         assert!(budget.weights_bytes >= file.len_bytes());
         assert!(budget.prefill_chunk_tokens.0 > 0);
         Ok(Self {
             weights,
+            mount,
             tokenizer,
             config,
             budget,
@@ -57,7 +81,10 @@ impl App {
         })
     }
     pub fn lane(&self) -> Result<Lane<'_>> {
-        let kv = KvCache::new(&self.weights, self.config)?;
+        let mut kv = KvCache::new(&self.weights, self.config)?;
+        if let Some(mount) = &self.mount {
+            kv.attach(&self.weights, &mount.prefix)?;
+        }
         Ok(Lane::new(
             &self.weights,
             kv,

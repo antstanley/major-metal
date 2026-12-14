@@ -391,6 +391,7 @@ dependencies = [
  "major-metal-runtime",
  "major-metal-text",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

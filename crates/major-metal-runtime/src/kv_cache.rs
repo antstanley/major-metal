@@ -76,14 +76,23 @@ pub struct SharedPrefix {
     pub(crate) swa: B,
     pub(crate) count: u64,
     pub(crate) tail: u64,
+    pub(crate) history: std::sync::Arc<[u8]>,
+    pub(crate) mode: KvMode,
+    pub(crate) owner: ModelId,
 }
 impl KvCache {
     pub fn new(model: &Weights, config: KvCacheConfig) -> Result<Self> {
         config.validate()?;
         let group = KV_GROW_STEP_TOKENS * 16 * config.kv_mode.row_bytes();
+        let conv = allocate(model, CONV_BYTES)?;
+        model.gpu.write_shared(
+            &conv.handle,
+            Bytes(0),
+            &vec![0; usize::try_from(CONV_BYTES)?],
+        )?;
         Ok(Self {
             config,
-            conv: allocate(model, CONV_BYTES)?,
+            conv,
             full: allocate(model, group * 8)?,
             swa: allocate(model, group * 40)?,
             tokens: Vec::new(),

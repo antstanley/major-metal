@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod cli;
 mod load;
+mod pack;
 mod telemetry;
 use clap::Parser;
 use cli::{Cli, CliSubcommand::*};
@@ -62,11 +63,26 @@ fn execute(cli: Cli) -> Result<()> {
             let app = App::load(&model, lanes)?;
             telemetry::bench(&app, &text, Tokens(max_tokens), lanes, json)
         }
+        Pack {
+            model,
+            file,
+            output,
+            bos_strip,
+            label,
+        } => {
+            if model.ikv.is_some() {
+                return Err("cannot pack a mounted prefix".into());
+            }
+            pack::compile(&model, file, output, bos_strip, label)
+        }
         Check {
             model,
             reference,
             max_kl,
         } => {
+            if model.ikv.is_some() {
+                return Err("check requires an empty context".into());
+            }
             if !(0.0..=0.01).contains(&max_kl) {
                 return Err("max-kl must be in 0..=0.01".into());
             }

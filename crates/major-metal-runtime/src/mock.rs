@@ -1,0 +1,214 @@
+//! Deterministic test adapter for transfer, growth, and command lifetime checks.
+#![allow(clippy::unwrap_used)]
+use super::*;
+use crate::{KvCache, KvCacheConfig, SharedPrefixMount};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+type DeviceResult<T> = std::result::Result<T, BackendError>;
+struct File(Vec<u8>);
+impl MappedFile for File {
+    fn len_bytes(&self) -> Bytes {
+        Bytes(self.0.len() as u64)
+    }
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+    fn page_size_bytes(&self) -> u32 {
+        4096
+    }
+}
+#[derive(Default)]
+struct Batch {
+    submitted: bool,
+    copies: Vec<(BufferBinding, BufferBinding)>,
+}
+#[derive(Default)]
+struct Mock {
+    batches: Mutex<HashMap<CommandBatchId, Batch>>,
+    serial: AtomicU64,
+    reject: AtomicU64,
+}
+fn storage(h: &BufferHandle) -> DeviceResult<&Mutex<Vec<u8>>> {
+    h.0.downcast_ref().ok_or(BackendError::Binding)
+}
+fn bytes(b: &BufferBinding) -> DeviceResult<std::ops::Range<usize>> {
+    let n = storage(&b.handle)?.lock().unwrap().len();
+    b.offset_bytes
+        .range(b.extent_bytes, Bytes(n as u64))
+        .map_err(|_| BackendError::Bounds)
+}
+impl ComputeBackend for Mock {
+    fn capability_tier(&self) -> MetalCapabilityTier {
+        MetalCapabilityTier::Metal3Simdgroup
+    }
+    fn alloc_shared(&self, len: Bytes) -> DeviceResult<BufferHandle> {
+        if len.0 > ARENA_BYTES || len.0 == 0 {
+            return Err(BackendError::Allocation);
+        }
+        Ok(BufferHandle(Arc::new(Mutex::new(vec![
+            0u8;
+            usize::try_from(
+                len.0
+            )
+            .unwrap()
+        ]))))
+    }
+    fn read_shared(&self, h: &BufferHandle, at: Bytes, dst: &mut [u8]) -> DeviceResult<()> {
+        let buf = storage(h)?.lock().unwrap();
+        let r = at
+            .range(Bytes(dst.len() as u64), Bytes(buf.len() as u64))
+            .map_err(|_| BackendError::Bounds)?;
+        dst.copy_from_slice(&buf[r]);
+        Ok(())
+    }
+    fn write_shared(&self, h: &BufferHandle, at: Bytes, src: &[u8]) -> DeviceResult<()> {
+        let mut buf = storage(h)?.lock().unwrap();
+        let r = at
+            .range(Bytes(src.len() as u64), Bytes(buf.len() as u64))
+            .map_err(|_| BackendError::Bounds)?;
+        buf[r].copy_from_slice(src);
+        Ok(())
+    }
+    fn wrap_mmap_nocopy(&self, _: Arc<dyn MappedFile>) -> DeviceResult<BufferHandle> {
+        Err(BackendError::Mapping)
+    }
+    fn begin_command_batch(&self) -> DeviceResult<CommandBatchId> {
+        let id = CommandBatchId(self.serial.fetch_add(1, Ordering::Relaxed) + 1);
+        self.batches.lock().unwrap().insert(id, Batch::default());
+        Ok(id)
+    }
+    fn encode_dispatch(
+        &self,
+        id: CommandBatchId,
+        plan: &KernelDispatchPlan,
+        b: &[BufferBinding],
+    ) -> DeviceResult<()> {
+        let mut batches = self.batches.lock().unwrap();
+        let batch = batches.get_mut(&id).ok_or(BackendError::Command)?;
+        if batch.submitted || plan.kernel_name != "k_copy" || b.len() != 3 {
+            return Err(BackendError::Binding);
+        }
+        if bytes(&b[0])?.len() != bytes(&b[1])?.len() {
+            return Err(BackendError::Bounds);
+        }
+        batch.copies.push((b[0].clone(), b[1].clone()));
+        Ok(())
+    }
+    fn encode_barrier(&self, id: CommandBatchId) -> DeviceResult<()> {
+        if !self.batches.lock().unwrap().contains_key(&id) {
+            return Err(BackendError::Command);
+        }
+        Ok(())
+    }
+    fn commit_async(&self, id: CommandBatchId) -> DeviceResult<()> {
+        let mut batches = self.batches.lock().unwrap();
+        let batch = batches.get_mut(&id).ok_or(BackendError::Command)?;
+        if batch.submitted || id.0 == self.reject.load(Ordering::Relaxed) {
+            return Err(BackendError::Busy);
+        }
+        batch.submitted = true;
+        Ok(())
+    }
+    fn wait_batch(&self, id: CommandBatchId) -> DeviceResult<Milliseconds> {
+        let batch = self
+            .batches
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .ok_or(BackendError::Command)?;
+        if !batch.submitted {
+            return Err(BackendError::Command);
+        }
+        for (dst, src) in batch.copies {
+            let r = bytes(&src)?;
+            let data = storage(&src.handle)?.lock().unwrap()[r].to_vec();
+            self.write_shared(&dst.handle, dst.offset_bytes, &data)?;
+        }
+        Ok(Milliseconds(1.))
+    }
+    fn commit_and_wait(&self, id: CommandBatchId) -> DeviceResult<Milliseconds> {
+        self.commit_async(id)?;
+        self.wait_batch(id)
+    }
+    fn discard_uncommitted(&self, id: CommandBatchId) -> DeviceResult<()> {
+        let mut batches = self.batches.lock().unwrap();
+        if batches.get(&id).is_none_or(|b| b.submitted) {
+            return Err(BackendError::Command);
+        }
+        batches.remove(&id);
+        Ok(())
+    }
+}
+fn weights(gpu: Arc<Mock>) -> Weights {
+    Weights {
+        handle: gpu.alloc_shared(Bytes(1)).unwrap(),
+        gpu,
+        file: Arc::new(File(vec![1])),
+        source: Default::default(),
+        submit_guard: Default::default(),
+        directory: Default::default(),
+        manifest: ModelManifest {
+            id: ModelId::generate(&SystemIds),
+            file_path: "memory".into(),
+            file_size_bytes: Bytes(1),
+            weight_family: WeightFamily::Trellis,
+            bits_per_weight: 1.5,
+            trellis_tensors: Default::default(),
+            quant_tensors: Default::default(),
+        },
+    }
+}
+#[test]
+fn failed_second_commit_drains_first() {
+    let gpu = Arc::new(Mock::default());
+    let w = weights(gpu.clone());
+    let mut c = Commands::new(&w).unwrap();
+    let src = c.upload(&[5; 16]).unwrap();
+    let dst = c.scratch(16).unwrap();
+    for _ in 0..2 {
+        c.copy(&src, dst.clone()).unwrap()
+    }
+    gpu.reject.store(2, Ordering::Relaxed);
+    assert_eq!(c.drain(true), Err(Error::Backend(BackendError::Busy)));
+    assert!(gpu.batches.lock().unwrap().is_empty());
+    assert!(c.ops.is_empty());
+    let mut value = [0; 16];
+    gpu.read_shared(&dst.handle, dst.offset_bytes, &mut value)
+        .unwrap();
+    assert_eq!(value, [5; 16]);
+}
+#[test]
+fn grow_pack_strip_and_restore() {
+    let gpu = Arc::new(Mock::default());
+    let w = weights(gpu.clone());
+    let cfg = KvCacheConfig {
+        kv_mode: KvMode::WhtKv4,
+        max_context_tokens: Tokens(128),
+        kv_disk_spill: false,
+    };
+    let mut kv = KvCache::new(&w, cfg).unwrap();
+    let mut c = Commands::new(&w).unwrap();
+    kv.tokens = vec![8; 64];
+    let start = Bytes(8 * 16 * 8 * 68);
+    gpu.write_shared(&kv.full.handle, start, &[9; 16]).unwrap();
+    kv.grow(&mut c).unwrap();
+    kv.tokens.push(2);
+    let mut out = std::io::Cursor::new(Vec::new());
+    kv.pack(&w, 8, "chunk", &mut out).unwrap();
+    let file = Arc::new(File(out.into_inner()));
+    let mount = SharedPrefixMount::open(&w, file, 2, cfg).unwrap();
+    let mut lane = KvCache::new(&w, cfg).unwrap();
+    lane.attach(&w, &mount.prefix).unwrap();
+    assert_eq!(lane.len(), 57);
+    let b = &lane.prefix.unwrap().full;
+    let mut data = [0; 16];
+    gpu.read_shared(&b.handle, b.offset_bytes, &mut data)
+        .unwrap();
+    assert_eq!(data, [9; 16]);
+    assert_eq!(b.extent_bytes.0, 57 * 16 * 8 * 68);
+}
