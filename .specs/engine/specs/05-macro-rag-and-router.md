@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** Not started. This page is the design contract for code that is not yet on the branch. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** The runtime and format crates implement the local IRX1 profile. Multi-million-token corpus sizing remains unverified. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). KV cartridges and sparse attention live in [`04-kv-sparse-and-ikv.md`](04-kv-sparse-and-ikv.md).
 
@@ -62,6 +62,23 @@ pub trait CartridgeReader: Send + Sync {
 ```
 
 Both traits live in `major-metal-core`. Opening an indexed name returns a reader pinned to one immutable file instance. Use that reader for header bytes, digest verification and every subsequent page read. Reject changes to the backing data and discard cached state before reopening. The OS adapter provides exact bounded reads. The runtime passes those bytes to `major-metal-format` for parsing and incremental BLAKE3 validation.
+
+### Local IRX1 byte profile
+
+Use an 84-byte little-endian header. Magic and u32 version occupy the first 12 bytes.
+Next come u32 counts for chunks, notes, regions, body terms, metadata terms and stems,
+two f32 average lengths, the u64 payload length and the 32-byte BLAKE3 of the payload.
+The last two counts and second average are zero. Body regions include filename metadata.
+Files that only bind cartridge header hashes cannot supply the required chunk digests.
+
+The payload starts with the corpus label. Strings use a u32 byte count followed by UTF-8.
+Chunks store label, basename and a raw full-file digest. Notes store filename and u32 chunk
+index. Regions store u32 note index, token count and single-link target note index
+(u32 maximum means absent). Lexicographically ordered terms store the term string,
+u32 posting count and pairs of u32 region index and u16 frequency in ascending region order.
+The disk profile caps the index at 128 MiB with 65,536 chunks, 1,048,576 notes,
+1,048,576 regions, 1,048,576 distinct terms and 8,388,608 total postings. Each string
+is at most 4096 bytes. The per-query postings limit still applies independently.
 
 ### Apple Silicon memory profiles (`16.74M`-token / `105`-chunk corpus)
 

@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** Not started. This page is the design contract for code that is not yet on the branch. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** The runtime and format crates implement the local IKV1 profile. Independent writer verification remains open. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in [`01-domain-model.md`](01-domain-model.md) and Metal execution in [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md).
 
@@ -43,7 +43,7 @@ This component does **not** own: multi-chunk corpus routing or disk/RAM LRU chun
 
 ### Configuration and entities
 
-- **`KvCacheConfig`** selects `kv_mode`, positive `max_context_tokens`, `grow_step_tokens = 64` and a `kv_disk_spill` flag. Only FP16 supports disk spill. Its uncached reads share the admission and staging rules of page 05.
+- **`KvCacheConfig`** selects `kv_mode`, positive `max_context_tokens`, `grow_step_tokens = 64` and a `kv_disk_spill` flag. Only FP16 supports disk spill. Its uncached reads share the admission and staging rules of page 05. The CLI enables it with `--kv-disk-spill --sparse` for an unmounted generation lane. The `SpillFile` port extends `CartridgeReader` with exact, sequential page appends to private storage.
 - **`SparseIndexConfig`**: selects `enabled`, `page_tokens` (`128`), `top_k_pages` (`64`), `local_window_tokens` (`1024`), `pin_header_pages` (`2`), `leader_mode` (`full_8`, `basin_4`, `cross_pass_4`), `use_centroids`, and optional `ivf_clusters` / `ivf_nprobe`.
 - **`IkvCartridgeHeader`** (`ikv_`) describes a validated `4096`-byte header. Fields are `magic` (`IKV1` plus four zero bytes), `version = 1`, `kv_mode`, `n_tokens` after stripping, `swa_len`, `bos_stripped`, `n_swa = 40`, `n_full = 8`, `row_bytes`, `content_hash_u64`, section offsets `kv_full_off`, `kv_swa_off`, `cs_off`, `toks_off` and a nonempty `label` up to `256` UTF-8 bytes.
 - **`SharedPrefixMount`** (`pfx_`) identifies an immutable mount by `cartridge_id` (`ikv_`), `prefix_tokens`, `prefix_vram_bytes` and `shared_lanes_count` (`1..=16`). A mount retains the underlying data until all lanes and in-flight batches release it. The prefix length must match the validated cartridge.
@@ -53,6 +53,31 @@ Validate IVF settings as a pair on enabled sparse attention with `1 <= ivf_nprob
 For FP16, KV8 and WHT-KV4 the corresponding row widths are `256`, `128` and `68` bytes. Global KV occupies `2 × 8 × 8 × row_bytes × n_tokens` bytes. SWA occupies `2 × 40 × 8 × row_bytes × swa_len` bytes. Validate `swa_len <= min(n_tokens, 1024)`. The WHT global rows plus token IDs cost `8,708` bytes per token before header, SWA, convolution state and padding.
 
 Check all little-endian offsets and lengths using `u64` arithmetic. Each section starts on a `4096`-byte boundary after the header. Reject overlap, truncation, malformed labels or mismatched v1 FNV-1a `content_hash_u64`. Check the independent index digests under page 05. Host mappings must separately satisfy the probed OS alignment. Use checked copies for incompatible spans.
+
+### Local IKV1 byte profile
+
+The following fixes the disk representation for this implementation. A matching magic alone
+does not imply compatibility with another writer. All offsets below are byte offsets. Integers
+are little-endian. Runtime IDs never go on disk.
+
+| Start | Encoding |
+|---|---|
+| 0 | Magic (8 bytes), version (u32), mode (u32, FP16 0, KV8 1, WHT-KV4 2) |
+| 16 | Stored token count (u64) |
+| 24 | Six u32s for SWA length, stripped count, SWA slots, full slots, row width and label length |
+| 48 | FNV-1a-64 over the entire file with bytes 48 through 55 treated as zero |
+| 56 | Four u64 offsets for global rows, SWA rows, convolution history and token IDs |
+| 88 | UTF-8 label followed by zero bytes through offset 343 |
+| 344 | Layout tag `MMKV0001`, then 32 raw BLAKE3 bytes for the full source GGUF |
+| 384 | Zero padding up to the first section |
+
+Each section starts at the next 4096-byte boundary. The token array ends at EOF.
+Global and SWA rows are chronological, then slot, K before V, then head.
+The convolution section stores the last three unnormalized inputs, oldest first,
+each with 48 executions of 6656 little-endian f32 values. Missing rows are zero.
+Token IDs are u32. The provenance digest includes vocabulary, merges and weights.
+The parser keeps this evidence separate from the public header projection. A different
+digest requires independently established compatibility. No cross-model pairs ship enabled.
 
 ### Leader-sharing schedule (`SparseLeaderMode`)
 

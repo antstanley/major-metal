@@ -1,0 +1,23 @@
+[package]
+name = "major-metal-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "major-metal"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+major-metal-core.workspace = true
+major-metal-runtime.workspace = true
+major-metal-text.workspace = true
+major-metal-metal.workspace = true
+serde_json.workspace = true
+httparse = "1.10"
+tempfile = "3"
+clap = { version = "4.6", features = ["derive"] }

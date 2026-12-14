@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** Not started. This page is the design contract for code that is not yet on the branch. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** Domain types, ports and lifecycle checks live in `major-metal-core`. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global conventions live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Wire and storage shapes are formalized in [`canonical-types.schema.json`](canonical-types.schema.json).
 

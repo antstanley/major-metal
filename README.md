@@ -1,13 +1,120 @@
 # major-metal
 
-A clean-room, safe-Rust and Apple Metal inference engine specification for **Syzygy Research Majorana-1 (`1.716 bpw`)**, **Majorana-1S (`1.500 bpw`)**, and **Thinking Machines Inkling 2 Mini (`inkling2_loop`, `Q4_K_M`)** on Apple Silicon (`M1` through `M5+`, `8 GB` to `192 GB` unified memory).
+Run Inkling text models locally on Apple Silicon. The Rust workspace loads a GGUF,
+runs the 48-step loop on Metal, and exposes a command line and an HTTP/1.1 server.
+You can precompute a prefix once, share it between lanes, or route a query to a
+small set of cartridges.
 
-This repository uses a strict **spec-first** workflow governed by `.specs/`:
+## Quick start
 
-- Start at [`.specs/README.md`](.specs/README.md) for the complete index of canonical policies and engine design pages.
-- Read [`.specs/engine/specs/00-overview.md`](.specs/engine/specs/00-overview.md) for the problem statement, architecture shape, and current repository scope.
-- Read [`.specs/architecture-principles.md`](.specs/architecture-principles.md) and [`.specs/development-guidelines.md`](.specs/development-guidelines.md) for the hexagonal safe-Rust architecture and Tiger Style discipline.
+Use an Apple Silicon Mac, Rust 1.100.1 and a writable APFS directory for the
+model and any mapped cartridges. The loader takes a private copy-on-write
+snapshot next to each file and unlinks it before binding its pages. Metal
+compiles the embedded shaders at runtime.
+
+The short smoke test uses the [Majorana-1S GGUF](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/tree/1.5bpw).
+Save the model locally and set `MODEL` to its path.
+
+```sh
+cargo build --release --locked
+export MODEL="$PWD/.local/Majorana-1-1.5bpw.gguf"
+export MM="$PWD/target/release/major-metal"
+"$MM" run -m "$MODEL" -c 64 --greedy -p Hello -n 4
+"$MM" chat -m "$MODEL" -c 1024 --kv4 --effort none --hide-thinking
+"$MM" bench -m "$MODEL" -c 64 --kv4 --lanes 2 -n 4 --json
+```
+
+`run` takes a raw continuation prompt from `-p` or a UTF-8 file from `-f`.
+Add `--effort none|minimal|low|medium|high|xhigh` for Inkling chat formatting.
+In `chat`, enter `/exit` to leave. Use `--help` on any subcommand for sampling,
+LoopCD and memory options. The first prediction is timed with prefill.
+Decode rates count subsequent predictions.
+
+### Memory and context
+
+The engine checks the device working set, wired limit, physical memory and
+host reservations before allocating. A rejected plan reports the required
+bytes and cap when available. Reduce context or lane count, or use `--kv4`.
+The process never changes system settings. FP16 is the default. `--kv8` and
+`--kv4` select the compressed formats.
+
+- `-c` includes the prompt, the output allowance and any single mounted prefix.
+- `--sparse` selects far pages per head while retaining the header and recent
+  window. Set `--top-k-pages`, `--sparse-leaders 8|4|cross_pass_4` and optionally
+  `--centroids` or both `--ivf-clusters` and `--ivf-nprobe`.
+- For an unmounted sparse FP16 lane, `--kv-disk-spill` moves complete global
+  pages to a private temporary file. Allow 32 KiB of disk space per token per
+  lane. Admission includes the slab, index and staging memory.
+- Metal 3 is available as a fallback. Set `MAJOR_METAL_TIER=metal3` to force it.
+  The Metal 4 path requires an eligible device and successful pipeline probes.
+
+## Serve
+
+```sh
+"$MM" serve -m "$MODEL" -c 1024 --kv4 --bind 127.0.0.1:8080
+```
+
+In a second terminal, discover the loaded model ID and request a completion.
+
+```sh
+URL=http://127.0.0.1:8080
+curl -fsS "$URL/health"
+curl -fsS "$URL/info"
+ID=$(curl -fsS "$URL/v1/models" | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
+curl -N "$URL/v1/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$ID\",\"prompt\":\"Hello\",\"max_tokens\":4,\"temperature\":0,\"stream\":true}"
+curl -fsS "$URL/generate" -H 'Content-Type: application/json' \
+  -d '{"prompt":"Hello","max_tokens":8,"temperature":0,"effort":"none"}'
+```
+
+`/v1/chat/completions` accepts text messages and function tools. Callers
+execute tools and return results with the matching `tool_call_id`. The two
+versioned completion routes support SSE. `/generate` returns one JSON response
+with telemetry. See the [wire contracts](.specs/engine/specs/06-cli-and-http-server.md).
+The server has no authentication or TLS. A non-loopback bind requires
+`--allow-remote`. Keep it on a trusted network.
+
+## Pack and route
+
+For a single prefix, use the same GGUF and KV mode for packing and serving.
+The default pack pass prepends eight BOS tokens and strips them from the
+stored token sequence. The output path must be new.
+
+```sh
+mkdir -p .local/notes .local/chunks
+printf 'The survey closed on Monday.\n' > .local/notes/survey.md
+"$MM" pack -m "$MODEL" -c 256 --kv4 -f .local/notes/survey.md \
+  -o .local/chunks/survey.ikv
+"$MM" serve -m "$MODEL" -c 512 --kv4 --ikv .local/chunks/survey.ikv
+```
+
+For retrieval, stop the single-prefix server, add one matching Markdown file
+for each cartridge basename, and build the index on first launch.
+
+```sh
+"$MM" serve-pool -m "$MODEL" -c 256 --kv4 --ikv-dir .local/chunks \
+  --router-index .local/router.idx --build-index .local/notes \
+  --max-active-tokens 1024 --slab-pages 64 --ram-budget-gib 0
+```
+
+Omit `--build-index` to reuse the index. For a pool, `-c` limits live tokens and
+`--max-active-tokens` limits the total with the routed prefix. A zero RAM cache
+still requires staging memory. The loader checks whole-file digests, so
+rebuild the index after replacing a cartridge. The local
+[IKV1](.specs/engine/specs/04-kv-sparse-and-ikv.md) and
+[IRX1](.specs/engine/specs/05-macro-rag-and-router.md) profiles require matching
+provenance. Compatibility with other writers and cross-quantization reuse
+remain unverified.
+
+## Verification
+
+See [validation and fixture instructions](docs/validation.md) and
+[the spec index](.specs/README.md). The M2 checks use Majorana-1S.
+Full-model parity for Majorana-1 at 1.716 bpw, Inkling 2 Mini Q4_K_M and
+Metal 4 execution on M5 hardware remain open.
 
 ## License
 
-Dual-licensed under **Apache-2.0 OR MIT**. This specification and any resulting implementation are clean-room designs inspired by published research and open systems (`Eriskii/erisinky`, `antstanley/inky-lambda`, `inkling-llama-hive`, and `SyzygyResearch/llama.cpp-mach`), containing zero copied GPL source code.
+Apache-2.0 OR MIT. The engine follows the
+[clean-room development policy](.specs/architecture-principles.md#clean-room-licensing-boundary).
+Model files and external reference programs have their own terms.

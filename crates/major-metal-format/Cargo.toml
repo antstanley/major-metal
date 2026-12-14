@@ -1,0 +1,16 @@
+[package]
+name = "major-metal-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+major-metal-core.workspace = true
+blake3 = { version = "1.8", features = ["pure"] }
+
+[dev-dependencies]
+proptest.workspace = true

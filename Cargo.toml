@@ -1,0 +1,33 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0 OR MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+major-metal-core = { path = "crates/major-metal-core" }
+major-metal-format = { path = "crates/major-metal-format" }
+major-metal-runtime = { path = "crates/major-metal-runtime" }
+major-metal-metal = { path = "crates/major-metal-metal" }
+major-metal-text = { path = "crates/major-metal-text" }
+proptest = "1.11"
+serde_json = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+cast_possible_truncation = "deny"
+
+[profile.release]
+overflow-checks = true
+
+# A debug cartridge operation still fingerprints several GiB of model bytes.
+[profile.dev.package.blake3]
+opt-level = 3

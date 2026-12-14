@@ -1,0 +1,309 @@
+use crate::{Commands, Error, Layer, Result, Weights};
+use major_metal_core::{abi::Args, limits::*, ports::*, *};
+pub(crate) type B = BufferBinding;
+const CHANNELS: u64 = CONV_CHANNELS;
+pub const CONV_BYTES: u64 = 4 * CONV_FRAME_BYTES;
+pub const COPY_BYTES: u64 = 4 * MIB;
+
+/// Upper context includes the mounted prefix. Only FP16 rows support disk spill.
+#[derive(Debug, Clone, Copy)]
+pub struct KvCacheConfig {
+    pub kv_mode: KvMode,
+    pub max_context_tokens: Tokens,
+    pub kv_disk_spill: bool,
+}
+impl KvCacheConfig {
+    pub const GROW_STEP_TOKENS: u64 = KV_GROW_STEP_TOKENS;
+    pub fn validate(self) -> Result<()> {
+        if !(1..=CONTEXT_TOKENS_MAX).contains(&self.max_context_tokens.0)
+            || (self.kv_disk_spill && self.kv_mode != KvMode::Fp16)
+        {
+            return Err(Error::InvalidConfig);
+        }
+        assert!(self.max_context_tokens.0 > 0);
+        assert!(self.kv_mode.row_bytes() <= 256);
+        Ok(())
+    }
+    /// Reserve the previous buffers too, since growth must finish copying before release.
+    pub fn reservation(self) -> Result<Bytes> {
+        self.validate()?;
+        let n = self
+            .max_context_tokens
+            .0
+            .next_multiple_of(KV_GROW_STEP_TOKENS);
+        let full = if self.kv_disk_spill {
+            n.min(SPARSE_PAGE_TOKENS)
+        } else {
+            n
+        };
+        let slots =
+            full * u64::from(GLOBAL_SLOTS) + n.min(KV_SWA_WINDOW_TOKENS) * u64::from(SWA_SLOTS);
+        let bytes = slots * 16 * self.kv_mode.row_bytes();
+        assert!(slots >= full);
+        assert!(bytes > 0);
+        Ok(Bytes(2 * bytes + CONV_BYTES))
+    }
+}
+pub(crate) fn region(b: &B, start: u64, len: u64) -> Result<B> {
+    Bytes(start).range(Bytes(len), b.extent_bytes)?;
+    let offset = b.offset_bytes.0.checked_add(start).ok_or(Error::Limit)?;
+    if !offset.is_multiple_of(16) {
+        return Err(Error::InvalidConfig);
+    }
+    assert!(len <= b.extent_bytes.0);
+    assert!(offset >= start);
+    Ok(B {
+        handle: b.handle.clone(),
+        offset_bytes: Bytes(offset),
+        extent_bytes: Bytes(len),
+    })
+}
+pub(crate) fn allocate(model: &Weights, n: u64) -> Result<B> {
+    Ok(B {
+        handle: model.gpu.alloc_shared(Bytes(n))?,
+        offset_bytes: Bytes(0),
+        extent_bytes: Bytes(n),
+    })
+}
+/// Token-major rows. Each execution uses one physical stream, even on repeated passes.
+pub struct KvCache {
+    pub(crate) config: KvCacheConfig,
+    pub(crate) conv: B,
+    pub(crate) full: B,
+    pub(crate) swa: B,
+    pub(crate) prefix: Option<SharedPrefix>,
+    pub(crate) tile_offset: u64,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) slab: Option<crate::paged_slab::Slab>,
+    pub(crate) sparse: Option<crate::sparse::Sparse>,
+}
+/// Immutable device views can be cloned across lanes without duplicating the prefix.
+#[derive(Clone)]
+pub struct SharedPrefix {
+    pub(crate) full: B,
+    pub(crate) swa: B,
+    pub(crate) count: u64,
+    pub(crate) tail: u64,
+    pub(crate) history: std::sync::Arc<[u8]>,
+    pub(crate) mode: KvMode,
+    pub(crate) owner: ModelId,
+}
+impl KvCache {
+    pub fn new(model: &Weights, config: KvCacheConfig) -> Result<Self> {
+        if config.kv_disk_spill {
+            return Err(Error::InvalidConfig);
+        }
+        Self::allocate_cache(model, config)
+    }
+    pub(crate) fn allocate_cache(model: &Weights, config: KvCacheConfig) -> Result<Self> {
+        config.validate()?;
+        let group = KV_GROW_STEP_TOKENS * 16 * config.kv_mode.row_bytes();
+        let conv = allocate(model, CONV_BYTES)?;
+        model.gpu.write_shared(
+            &conv.handle,
+            Bytes(0),
+            &vec![0; usize::try_from(CONV_BYTES)?],
+        )?;
+        Ok(Self {
+            config,
+            conv,
+            full: allocate(model, group * 8)?,
+            swa: allocate(model, group * 40)?,
+            tokens: Vec::new(),
+            tile_offset: 0,
+            slab: None,
+            sparse: None,
+            prefix: None,
+        })
+    }
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.tokens.len() as u64 + self.tile_offset + self.prefix.as_ref().map_or(0, |p| p.count)
+    }
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub(crate) fn grow(&mut self, c: &mut Commands<'_>) -> Result<()> {
+        if self.len() >= self.config.max_context_tokens.0 {
+            return Err(Error::Context);
+        }
+        if let Some(s) = &self.slab {
+            s.collect(c.model)?;
+            s.validate()?
+        }
+        self.index_completed(c.model)?;
+        let n = (self.tokens.len() as u64 + 1).next_multiple_of(KV_GROW_STEP_TOKENS);
+        let full = if self.config.kv_disk_spill {
+            n.min(SPARSE_PAGE_TOKENS)
+        } else {
+            n
+        };
+        let bytes = 16 * self.config.kv_mode.row_bytes();
+        for (buffer, needed) in [
+            (&mut self.swa, n.min(KV_SWA_WINDOW_TOKENS) * bytes * 40),
+            (&mut self.full, full * bytes * 8),
+        ] {
+            if needed <= buffer.extent_bytes.0 {
+                continue;
+            }
+            let next = allocate(c.model, needed)?;
+            let mut at = 0;
+            while at < buffer.extent_bytes.0 {
+                let len = COPY_BYTES.min(buffer.extent_bytes.0 - at);
+                assert!(len > 0);
+                assert!(len.is_multiple_of(4));
+                c.copy(&region(buffer, at, len)?, region(&next, at, len)?)?;
+                at += len;
+            }
+            c.flush()?;
+            *buffer = next;
+        }
+        Ok(())
+    }
+    pub(crate) fn convolve(
+        &self,
+        c: &mut Commands<'_>,
+        layer: Layer,
+        kind: u32,
+        x: &B,
+        extra: Option<&B>,
+    ) -> Result<B> {
+        let (start, width, key) = match kind {
+            0 => (0, 1024, "attn_k_conv"),
+            1 => (1024, 1024, "attn_v_conv"),
+            2 => (2048, 2304, "attn_post_conv"),
+            3 => (4352, 2304, "ffn_post_conv"),
+            _ => return Err(Error::InvalidConfig),
+        };
+        let view = |delay: u64| {
+            let slot = (self.len() + 4 - delay) % 4;
+            let index = slot * u64::from(EXECUTIONS) + u64::from(layer.execution);
+            region(&self.conv, 4 * (index * CHANNELS + start), 4 * width)
+        };
+        let name = format!("blk.{}.{key}.weight", layer.physical);
+        let args = Args {
+            batch: 1,
+            width: u32::try_from(width)?,
+            flags: u32::from(extra.is_some()),
+            ..Args::default()
+        };
+        let y = c.op(
+            "k_conv4_kv_clip",
+            args,
+            &[
+                x.clone(),
+                c.model.tensor(&name)?,
+                view(1)?,
+                view(2)?,
+                view(3)?,
+                extra.unwrap_or(x).clone(),
+            ],
+        )?;
+        c.copy(x, view(0)?)?;
+        Ok(y)
+    }
+    fn position(&self, global: bool, pos: u64) -> (&B, u64, u64, u64) {
+        assert!(pos < self.config.max_context_tokens.0);
+        assert_eq!(pos, self.tokens.len() as u64 + self.tile_offset);
+        if global {
+            let at = if self.config.kv_disk_spill {
+                pos % SPARSE_PAGE_TOKENS
+            } else {
+                pos
+            };
+            (&self.full, 8, at + 1, at)
+        } else {
+            (
+                &self.swa,
+                40,
+                (pos + 1).min(KV_SWA_WINDOW_TOKENS),
+                pos % KV_SWA_WINDOW_TOKENS,
+            )
+        }
+    }
+    pub(crate) fn attention(
+        &self,
+        c: &mut Commands<'_>,
+        layer: Layer,
+        input: [B; 5],
+        kv: [B; 2],
+        prefill: bool,
+    ) -> Result<B> {
+        let pos = self.tokens.len() as u64 + self.tile_offset;
+        let (cache, slots, count, index) = self.position(layer.global, pos);
+        let slot = u64::from(layer.slot.0);
+        let row = self.config.kv_mode.row_bytes();
+        let dest = region(cache, (index * slots + slot) * 16 * row, 16 * row)?;
+        let (prefix, n) = match &self.prefix {
+            Some(p) if layer.global => (&p.full, p.count),
+            Some(p) => (&p.swa, p.tail),
+            None if layer.global => (cache, pos + 1 - count),
+            None => (cache, 0),
+        };
+        let args = Args {
+            batch: 1,
+            tag: u32::try_from(row)?,
+            width: u32::try_from(count)?,
+            length: if layer.global { count } else { pos + 1 },
+            parts: u32::try_from(slots)?,
+            experts: u32::try_from(slot)?,
+            offset: n,
+            ..Args::default()
+        };
+        c.encode_into("k_kv_wht4_pack", args, &kv, dest)?;
+        let op = attention_kernel(prefill, layer.global);
+        let selected = match &self.sparse {
+            Some(s) if layer.global => s.select(c, self.len() + 1, layer, &input[0], &input[3])?,
+            _ => None,
+        };
+        if layer.global
+            && n > 0
+            && let Some(s) = &self.slab
+        {
+            return s.attend(c, args, input, cache, selected, prefill);
+        }
+        let [q, r, bias, sink, placeholder] = input;
+        if let Some(p) = selected {
+            let mut inputs = vec![q, r, bias, sink, cache.clone(), prefix.clone(), p.ids];
+            let flags = if let Some(bg) = p.background {
+                inputs.push(bg);
+                2
+            } else {
+                1
+            };
+            let name = if flags == 2 { "k_attn_sparse" } else { op };
+            return c.op(
+                name,
+                Args {
+                    flags,
+                    height: p.height,
+                    ..args
+                },
+                &inputs,
+            );
+        }
+        c.op(
+            op,
+            args,
+            &[q, r, bias, sink, cache.clone(), prefix.clone(), placeholder],
+        )
+    }
+}
+fn attention_kernel(prefill: bool, global: bool) -> &'static str {
+    match (prefill, global) {
+        (true, _) => "k_attn_prefill",
+        (false, true) => "k_attn_full_dec",
+        (false, false) => "k_attn_swa_dec",
+    }
+}
+impl Commands<'_> {
+    pub(crate) fn copy(&mut self, x: &B, dst: B) -> Result<()> {
+        let args = Args {
+            batch: 1,
+            width: u32::try_from(dst.extent_bytes.0 / 4)?,
+            ..Args::default()
+        };
+        self.encode_into("k_copy", args, std::slice::from_ref(x), dst)
+    }
+}
