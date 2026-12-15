@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 major-metal-core.workspace = true
-fancy-regex = "0.20"
+regex-automata = "0.4"
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -32,8 +32,7 @@ impl IdSource for SystemIds {
     }
 }
 
-fn uuid7(source: &impl IdSource) -> u128 {
-    let ms = source.unix_ms();
+fn uuid7_at(ms: u64, source: &impl IdSource) -> u128 {
     assert!(ms < 1 << 48);
     let a = u128::from(source.entropy() & 0xfff);
     let b = u128::from(source.entropy() & ((1 << 62) - 1));
@@ -41,6 +40,10 @@ fn uuid7(source: &impl IdSource) -> u128 {
     assert_eq!((id >> 76) & 15, 7);
     assert_eq!((id >> 62) & 3, 2);
     id
+}
+
+fn uuid7(source: &impl IdSource) -> u128 {
+    uuid7_at(source.unix_ms(), source)
 }
 macro_rules! ids {
     ($($name:ident => $prefix:literal),*) => {$(
@@ -71,6 +74,35 @@ macro_rules! ids {
 ids!(DeviceId=>"dev", BudgetId=>"bud", ModelId=>"mdl", TokenizerId=>"tok",
 SessionId=>"ses",DispatchId=>"dsp",ParityId=>"par",CartridgeId=>"ikv",PrefixId=>"pfx",
 IndexId=>"irx",GenerationId=>"gen",ChatId=>"chk");
+
+impl SessionId {
+    /// Constructs a session ID from an already-validated millisecond timestamp
+    /// so callers sample the UTC clock once.
+    #[must_use]
+    pub fn generate_at(ms: u64, source: &impl IdSource) -> Self {
+        let id = uuid7_at(ms, source);
+        assert_eq!((id >> 62) & 3, 2);
+        assert_eq!((id >> 76) & 15, 7);
+        Self(id)
+    }
+}
+
+impl DispatchId {
+    /// Monotonic process-local dispatch ID for hot GPU submission paths without
+    /// per-dispatch clock syscalls or SipHash randomness.
+    #[must_use]
+    pub fn next_fast() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(seq, u64::MAX);
+        let lo = u128::from(seq & ((1u64 << 62) - 1));
+        let hi = u128::from(seq >> 62);
+        let id = (hi << 80) | (7u128 << 76) | (2u128 << 62) | lo;
+        assert_eq!((id >> 62) & 3, 2);
+        assert_eq!((id >> 76) & 15, 7);
+        Self(id)
+    }
+}
 
 /// Gregorian UTC time, limited to four-digit years and nonnegative Unix timestamps.
 #[derive(Debug, Clone, PartialEq, Eq)]

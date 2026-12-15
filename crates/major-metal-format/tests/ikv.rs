@@ -19,6 +19,13 @@ fn incremental_ikv() {
         assert_eq!(size, file.file_size());
         assert_eq!(HEADER_SIZE as u64, IKV_HEADER_BYTES);
         assert!(Ikv::verify(&data, &[1; 32]).is_err());
+        assert_eq!(Ikv::verify(&data, &MODEL).unwrap().header().label, "α");
+        let (verified, computed_digest) = Ikv::verify_with_digest(&data, &MODEL).unwrap();
+        assert_eq!(verified.header().label, "α");
+        assert_eq!(computed_digest, digest);
+        let mut no_hash = IkvVerifier::start_without_digest(&data, size, &MODEL).unwrap();
+        no_hash.update(&data[HEADER_SIZE..]).unwrap();
+        assert!(no_hash.finish(Some(digest)).is_err());
         let start = || IkvVerifier::start(&data, size, &MODEL).unwrap();
         assert!(start().finish(Some(digest)).is_err());
         let mut good = start();
