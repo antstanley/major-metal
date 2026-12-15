@@ -27,6 +27,7 @@ cast_possible_truncation = "deny"
 
 [profile.release]
 overflow-checks = true
+lto = "thin"
 
 # A debug cartridge operation still fingerprints several GiB of model bytes.
 [profile.dev.package.blake3]

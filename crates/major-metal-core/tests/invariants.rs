@@ -166,6 +166,105 @@ fn reply_ids_are_single_use() {
     assert!(replies(&[call.clone(), tool.clone(), tool]).is_err());
     assert!(replies(&[call.clone(), call]).is_err());
 }
+#[test]
+fn dispatch_next_fast_is_monotonic_and_uuid7_shaped() {
+    let a = DispatchId::next_fast();
+    let b = DispatchId::next_fast();
+    assert_ne!(a, b);
+    let sa = a.to_string();
+    let sb = b.to_string();
+    assert!(sa.starts_with("dsp_"));
+    assert_eq!(sa.len(), 40);
+    assert_ne!(sa, sb);
+}
+#[test]
+fn session_new_validates_time_before_id_and_samples_once() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct OutOfRange;
+    impl IdSource for OutOfRange {
+        fn unix_ms(&self) -> u64 {
+            1u64 << 48
+        }
+        fn entropy(&self) -> u64 {
+            1
+        }
+    }
+    struct Ticking(AtomicU64);
+    impl IdSource for Ticking {
+        fn unix_ms(&self) -> u64 {
+            self.0.fetch_add(1000, Ordering::Relaxed)
+        }
+        fn entropy(&self) -> u64 {
+            42
+        }
+    }
+    let model = ModelId::generate(&Fixed);
+    assert_eq!(
+        SessionState::new(model, Tokens(4), &OutOfRange).err(),
+        Some(CoreError::InvalidTime)
+    );
+    let clock = Ticking(AtomicU64::new(951_782_400_000));
+    let session = SessionState::new(model, Tokens(4), &clock).unwrap();
+    assert_eq!(clock.0.load(Ordering::Relaxed), 951_782_401_000);
+    assert_eq!(
+        session.id.to_string(),
+        "ses_00dd9aa6-e000-702a-8000-00000000002a"
+    );
+    assert_eq!(session.created_at.to_string(), "2000-02-29T00:00:00.000Z");
+}
+#[test]
+fn session_record_validates_incrementally_and_clears_on_reset() {
+    let model = ModelId::generate(&Fixed);
+    let mut s = SessionState::new(model, Tokens(16), &Fixed).unwrap();
+    s.transition(Prefilling).unwrap();
+    let reply_a = ChatTurn {
+        role: Role::Tool {
+            tool_call_id: "a".into(),
+        },
+        content: "ok".into(),
+    };
+    let call_a = ChatTurn {
+        role: Role::Assistant {
+            thinking: None,
+            tool_calls: vec![FunctionCall {
+                id: "a".into(),
+                name: "find".into(),
+                arguments: "{}".into(),
+            }],
+        },
+        content: String::new(),
+    };
+    let dup_in_turn = ChatTurn {
+        role: Role::Assistant {
+            thinking: None,
+            tool_calls: vec![
+                FunctionCall {
+                    id: "x".into(),
+                    name: "find".into(),
+                    arguments: "{}".into(),
+                },
+                FunctionCall {
+                    id: "x".into(),
+                    name: "find".into(),
+                    arguments: "{}".into(),
+                },
+            ],
+        },
+        content: String::new(),
+    };
+    assert_eq!(s.record(reply_a.clone()), Err(CoreError::InvalidChat));
+    assert_eq!(s.record(dup_in_turn), Err(CoreError::InvalidChat));
+    assert!(s.turns().is_empty());
+    s.record(call_a.clone()).unwrap();
+    assert_eq!(s.record(call_a.clone()), Err(CoreError::InvalidChat));
+    s.record(reply_a.clone()).unwrap();
+    assert_eq!(s.record(reply_a), Err(CoreError::InvalidChat));
+    s.transition(Decoding).unwrap();
+    s.transition(Paused).unwrap();
+    s.transition(Idle).unwrap();
+    s.transition(Prefilling).unwrap();
+    s.record(call_a).unwrap();
+}
 proptest::proptest! {
  #[test]
  fn ranges_never_wrap(start:u64,len:u64,limit:u64){

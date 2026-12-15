@@ -4,7 +4,7 @@
 mod chat_codec;
 mod tokenizer;
 pub use chat_codec::*;
-pub use tokenizer::Tokenizer;
+pub use tokenizer::{Tokenizer, Utf8Stream};
 
 /// Redacted tokenizer and chat errors, safe for diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

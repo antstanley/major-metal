@@ -40,7 +40,8 @@ impl<'a> Cursor<'a> {
     }
 }
 pub(crate) fn align(offset: u64, alignment: u64) -> Result<u64> {
-    if alignment == 0 || !alignment.is_multiple_of(8) {
+    // Metal buffer bindings require at least 16-byte alignment for tensor data.
+    if alignment < 16 || !alignment.is_multiple_of(16) {
         return Err(Error::Alignment);
     }
     let n = offset

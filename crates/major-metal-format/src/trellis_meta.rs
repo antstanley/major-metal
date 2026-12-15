@@ -143,8 +143,18 @@ impl Matrix<'_> {
         } else {
             typed(dir, &name("rbs"), 0, &[w / 256, h])?.offset
         };
-        if dir.contains_key(&name("io_scale")) {
-            typed(dir, &name("io_scale"), 0, &[w + h])?;
+        if let Some(io_scale) = dir.get(&name("io_scale")) {
+            let valid_dims = if n > 1 {
+                io_scale.dims.as_slice() == [w + h, n]
+            } else {
+                io_scale.dims.as_slice() == [w + h] || io_scale.dims.as_slice() == [w + h, 1]
+            };
+            if !valid_dims {
+                return Err(Error::Shape);
+            }
+            if io_scale.tag != 0 {
+                return Err(Error::Trellis);
+            }
         }
         assert!(min <= max);
         assert!(max <= TRELLIS_BIT_RATE_MAX);
@@ -307,4 +317,116 @@ fn head(dir: &Directory, data: &[u8], rot_in: u32, rot_out: u32) -> Result<Trell
         group.bit_rate_max = group.bit_rate_max.max(g.bit_rate_max);
     }
     Ok(group)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matrix_dir(
+        w: u64,
+        h: u64,
+        n: u64,
+        io_scale: Option<(u32, Vec<u64>)>,
+    ) -> (Directory, Vec<u8>) {
+        // Hash 1-bit tile: w*h/16 words per slice.
+        let words_per = w * h / 16;
+        let total_words = words_per * n;
+        let mut data = Vec::new();
+        let desc_off = 0u64;
+        for i in 0..n {
+            let mut tile = [0u8; 32];
+            tile[0..4].copy_from_slice(&0u32.to_le_bytes()); // Hash
+            tile[4..8].copy_from_slice(&1u32.to_le_bytes()); // 1 bit
+            tile[8..12].copy_from_slice(&u32::try_from(i * words_per).unwrap().to_le_bytes());
+            data.extend_from_slice(&tile);
+        }
+        let mut dir = Directory::new();
+        dir.insert(
+            "m.trellis_desc".into(),
+            Tensor {
+                tag: 26,
+                dims: vec![8, n],
+                offset: desc_off,
+                length: 32 * n,
+            },
+        );
+        dir.insert(
+            "m.trellis_gamma".into(),
+            Tensor {
+                tag: 1,
+                dims: vec![(w + h) / 16, n],
+                offset: 0,
+                length: 2 * ((w + h) / 16) * n,
+            },
+        );
+        dir.insert(
+            "m.trellis_signs".into(),
+            Tensor {
+                tag: 24,
+                dims: vec![(w + h) / 8, n],
+                offset: 0,
+                length: ((w + h) / 8) * n,
+            },
+        );
+        dir.insert(
+            "m.trellis_scale".into(),
+            Tensor {
+                tag: 0,
+                dims: vec![n],
+                offset: 0,
+                length: 4 * n,
+            },
+        );
+        dir.insert(
+            "m.trellis_codes".into(),
+            Tensor {
+                tag: 25,
+                dims: vec![total_words],
+                offset: 0,
+                length: 2 * total_words,
+            },
+        );
+        if let Some((tag, dims)) = io_scale {
+            dir.insert(
+                "m.trellis_io_scale".into(),
+                Tensor {
+                    tag,
+                    dims,
+                    offset: 0,
+                    length: 4,
+                },
+            );
+        }
+        (dir, data)
+    }
+
+    #[test]
+    fn io_scale_accepts_1d_or_2d_for_single_and_requires_2d_for_experts() {
+        let m1 = Matrix {
+            stem: "m",
+            suffix: "",
+            input: 256,
+            output: 32,
+            count: 1,
+            rot_in: 256,
+            rot_out: 32,
+        };
+        let (d, data) = matrix_dir(256, 32, 1, Some((0, vec![288])));
+        assert!(m1.check(&d, &data).is_ok());
+        let (d, data) = matrix_dir(256, 32, 1, Some((0, vec![288, 1])));
+        assert!(m1.check(&d, &data).is_ok());
+        let (d, data) = matrix_dir(256, 32, 1, Some((0, vec![288, 2])));
+        assert_eq!(m1.check(&d, &data).err(), Some(Error::Shape));
+        let (d, data) = matrix_dir(256, 32, 1, Some((1, vec![288])));
+        assert_eq!(m1.check(&d, &data).err(), Some(Error::Trellis));
+
+        let m2 = Matrix { count: 2, ..m1 };
+        let (d, data) = matrix_dir(256, 32, 2, Some((0, vec![288, 2])));
+        assert!(m2.check(&d, &data).is_ok());
+        let (d, data) = matrix_dir(256, 32, 2, Some((0, vec![288])));
+        assert_eq!(m2.check(&d, &data).err(), Some(Error::Shape));
+        let (d, data) = matrix_dir(256, 32, 2, Some((1, vec![288, 2])));
+        assert_eq!(m2.check(&d, &data).err(), Some(Error::Trellis));
+    }
 }

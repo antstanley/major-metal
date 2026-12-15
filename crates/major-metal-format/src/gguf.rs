@@ -84,6 +84,9 @@ fn tensor(c: &mut Cursor<'_>) -> Result<Tensor> {
     })
 }
 fn directory(c: &mut Cursor<'_>, count: u64, alignment: u64) -> Result<Directory> {
+    if alignment < 16 || !alignment.is_multiple_of(16) {
+        return Err(Error::Alignment);
+    }
     let mut tensors = HashMap::new();
     for _ in 0..count {
         let name = c.string()?;
@@ -352,25 +355,30 @@ mod tests {
     #[test]
     fn directory_guards() {
         let parse = |d: &[u8], a| directory(&mut Cursor { data: d, at: 0 }, 2, a);
-        let ok = file(24, &[0, 24], 48);
-        assert_eq!(parse(&ok, 24).unwrap()["b"].offset, 96);
+        let ok = file(32, &[0, 32], 56);
+        assert_eq!(parse(&ok, 32).unwrap()["b"].offset, 128);
         assert_eq!(parse(&ok, 0).err(), Some(Error::Alignment));
         assert_eq!(parse(&ok, 7).err(), Some(Error::Alignment));
-        assert_eq!(parse(&ok[..ok.len() - 1], 24).err(), Some(Error::Truncated));
+        assert_eq!(parse(&ok, 8).err(), Some(Error::Alignment));
+        assert_eq!(parse(&ok, 24).err(), Some(Error::Alignment));
+        assert_eq!(parse(&ok[..ok.len() - 1], 32).err(), Some(Error::Truncated));
         assert_eq!(
-            parse(&file(24, &[0, 23], 48), 24).err(),
+            parse(&file(32, &[0, 31], 56), 32).err(),
             Some(Error::Alignment)
         );
-        assert_eq!(parse(&file(8, &[0, 16], 48), 8).err(), Some(Error::Overlap));
         assert_eq!(
-            parse(&file(8, &[0, u64::MAX - 7], 48), 8).err(),
+            parse(&file(16, &[0, 16], 48), 16).err(),
+            Some(Error::Overlap)
+        );
+        assert_eq!(
+            parse(&file(16, &[0, u64::MAX - 15], 48), 16).err(),
             Some(Error::Overflow)
         );
     }
     proptest::proptest! {
      #[test]
      fn round_trip_rows(pages in 1u32..100){
-      let alignment=pages*8;
+      let alignment=pages*16;
       let stride=24u64.next_multiple_of(u64::from(alignment));
       let data=file(alignment,&[0,stride],usize::try_from(stride).unwrap()+24);
       let d=directory(&mut Cursor{data:&data,at:0},2,u64::from(alignment)).unwrap();

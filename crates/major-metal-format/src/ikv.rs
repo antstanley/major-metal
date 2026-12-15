@@ -262,10 +262,19 @@ impl Ikv {
             .map_err(|_| Error::Io)?;
         output.flush().map_err(|_| Error::Io)
     }
+    /// Verify layout, FNV integrity, history padding, and token bounds without
+    /// computing an unused BLAKE3 digest.
     pub fn verify(data: &[u8], source: &[u8; 32]) -> Result<Self> {
-        let mut verifier = IkvVerifier::start(data, Bytes(data.len() as u64), source)?;
+        let mut verifier =
+            IkvVerifier::start_without_digest(data, Bytes(data.len() as u64), source)?;
         verifier.update(&data[HEADER_SIZE..])?;
         verifier.finish(None)
+    }
+    /// Verify the cartridge and compute its whole-file BLAKE3 digest in one pass.
+    pub fn verify_with_digest(data: &[u8], source: &[u8; 32]) -> Result<(Self, [u8; 32])> {
+        let mut verifier = IkvVerifier::start(data, Bytes(data.len() as u64), source)?;
+        verifier.update(&data[HEADER_SIZE..])?;
+        verifier.finish_with_digest()
     }
 }
 
@@ -274,16 +283,26 @@ impl Ikv {
 pub struct IkvVerifier {
     layout: Ikv,
     hash: u64,
-    blake: blake3::Hasher,
+    blake: Option<blake3::Hasher>,
     at: u64,
     token: [u8; 4],
 }
 impl IkvVerifier {
-    pub fn start(header: &[u8], length: Bytes, source: &[u8; 32]) -> Result<Self> {
+    fn start_inner(
+        header: &[u8],
+        length: Bytes,
+        source: &[u8; 32],
+        compute_digest: bool,
+    ) -> Result<Self> {
         let layout = Ikv::parse_header(header, length)?;
         layout.check_source(source)?;
-        let mut blake = blake3::Hasher::new();
-        blake.update(&header[..HEADER_SIZE]);
+        let blake = if compute_digest {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&header[..HEADER_SIZE]);
+            Some(hasher)
+        } else {
+            None
+        };
         let mut bytes = layout.bytes()?;
         bytes[HASH_AT..HASH_AT + 8].fill(0);
         assert_eq!(layout.file_size(), length);
@@ -295,6 +314,14 @@ impl IkvVerifier {
             at: IKV_HEADER_BYTES,
             token: [0; 4],
         })
+    }
+    /// Start incremental verification while also computing the whole-file BLAKE3 digest.
+    pub fn start(header: &[u8], length: Bytes, source: &[u8; 32]) -> Result<Self> {
+        Self::start_inner(header, length, source, true)
+    }
+    /// Start incremental verification without hashing the payload with BLAKE3.
+    pub fn start_without_digest(header: &[u8], length: Bytes, source: &[u8; 32]) -> Result<Self> {
+        Self::start_inner(header, length, source, false)
     }
     pub fn update(&mut self, bytes: &[u8]) -> Result<()> {
         let size = self.layout.file_size();
@@ -322,21 +349,39 @@ impl IkvVerifier {
             }
         }
         self.hash = fnv(self.hash, bytes);
-        self.blake.update(bytes);
+        if let Some(blake) = &mut self.blake {
+            blake.update(bytes);
+        }
         self.at = range.end as u64;
         assert!(self.at <= size.0);
         assert_eq!(range.len(), bytes.len());
         Ok(())
     }
     pub fn finish(self, expected: Option<[u8; 32]>) -> Result<Ikv> {
-        if self.at != self.layout.file_size().0
-            || self.hash != self.layout.header.content_hash_u64
-            || expected.is_some_and(|e| e != *self.blake.finalize().as_bytes())
+        if self.at != self.layout.file_size().0 || self.hash != self.layout.header.content_hash_u64
         {
             return Err(Error::Integrity);
+        }
+        if let Some(expected_digest) = expected {
+            let blake = self.blake.ok_or(Error::Integrity)?;
+            if expected_digest != *blake.finalize().as_bytes() {
+                return Err(Error::Integrity);
+            }
         }
         assert!(self.at > IKV_HEADER_BYTES);
         assert_eq!(self.hash, self.layout.header.content_hash_u64);
         Ok(self.layout)
+    }
+    /// Finalize verification and return the computed whole-file BLAKE3 digest.
+    pub fn finish_with_digest(self) -> Result<(Ikv, [u8; 32])> {
+        if self.at != self.layout.file_size().0 || self.hash != self.layout.header.content_hash_u64
+        {
+            return Err(Error::Integrity);
+        }
+        let blake = self.blake.ok_or(Error::Integrity)?;
+        let hash = *blake.finalize().as_bytes();
+        assert!(self.at > IKV_HEADER_BYTES);
+        assert_eq!(self.hash, self.layout.header.content_hash_u64);
+        Ok((self.layout, hash))
     }
 }

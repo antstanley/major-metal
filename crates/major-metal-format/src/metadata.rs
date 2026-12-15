@@ -48,6 +48,9 @@ fn scalar<'a>(c: &mut Cursor<'a>, tag: u32) -> Result<Value<'a>> {
 }
 
 fn array_header(c: &mut Cursor<'_>, left: &mut u64) -> Result<(u32, u64)> {
+    if c.at > METADATA_BYTES_MAX {
+        return Err(Error::Limit);
+    }
     let tag = c.u32()?;
     let count = c.u64()?;
     let min = match tag {
@@ -59,8 +62,14 @@ fn array_header(c: &mut Cursor<'_>, left: &mut u64) -> Result<(u32, u64)> {
         return Err(Error::Limit);
     }
     *left = left.checked_sub(count).ok_or(Error::Limit)?;
-    if count > (u64::try_from(c.data.len())? - c.at) / min {
+    let data_len = u64::try_from(c.data.len())?;
+    let file_rem = data_len.saturating_sub(c.at);
+    if count > file_rem / min {
         return Err(Error::Truncated);
+    }
+    let bounded_rem = METADATA_BYTES_MAX.min(data_len).saturating_sub(c.at);
+    if count > bounded_rem / min {
+        return Err(Error::Limit);
     }
     assert!(count <= METADATA_VALUES_MAX);
     assert!(min > 0);
@@ -73,7 +82,10 @@ fn array<'a>(c: &mut Cursor<'a>, left: &mut u64) -> Result<Value<'a>> {
     if tag == STRING {
         let mut items = Vec::with_capacity(usize::try_from(n)?);
         for _ in 0..n {
-            items.push(c.string()?)
+            items.push(c.string()?);
+            if c.at > METADATA_BYTES_MAX {
+                return Err(Error::Limit);
+            }
         }
         assert_eq!(items.len(), usize::try_from(n)?);
         return Ok(Value::Strings(items));
@@ -110,13 +122,18 @@ fn array<'a>(c: &mut Cursor<'a>, left: &mut u64) -> Result<Value<'a>> {
         } else if kind == STRING {
             for _ in 0..count {
                 c.string()?;
+                if c.at > METADATA_BYTES_MAX {
+                    return Err(Error::Limit);
+                }
             }
         } else {
-            c.take(
-                count
-                    .checked_mul(scalar_width(kind)?)
-                    .ok_or(Error::Overflow)?,
-            )?;
+            let span = count
+                .checked_mul(scalar_width(kind)?)
+                .ok_or(Error::Overflow)?;
+            if c.at.checked_add(span).ok_or(Error::Overflow)? > METADATA_BYTES_MAX {
+                return Err(Error::Limit);
+            }
+            c.take(span)?;
         }
     }
     Ok(Value::Other)
@@ -275,5 +292,55 @@ impl<'a> Metadata<'a> {
             tokens,
             merges,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn string_array_cannot_scan_past_metadata_bytes_max() {
+        // Construct a single STRING array whose strings total > METADATA_BYTES_MAX (64 MiB),
+        // followed by extra payload so the file is not truncated.
+        let count = 70u64;
+        let item_len = usize::try_from(GGUF_STRING_BYTES_MAX).unwrap();
+        let mut data =
+            Vec::with_capacity(usize::try_from(METADATA_BYTES_MAX).unwrap() + 8 * 1024 * 1024);
+        push_str(&mut data, "big");
+        data.extend_from_slice(&ARRAY.to_le_bytes());
+        data.extend_from_slice(&STRING.to_le_bytes());
+        data.extend_from_slice(&count.to_le_bytes());
+        let chunk = vec![b'a'; item_len];
+        for _ in 0..count {
+            data.extend_from_slice(&(item_len as u64).to_le_bytes());
+            data.extend_from_slice(&chunk);
+        }
+        let mut cursor = Cursor { data: &data, at: 0 };
+        assert_eq!(Metadata::parse(&mut cursor, 1).err(), Some(Error::Limit));
+        // Must have stopped as soon as cursor crossed METADATA_BYTES_MAX, not at EOF.
+        assert!(cursor.at < (data.len() as u64));
+        assert!(cursor.at <= METADATA_BYTES_MAX + GGUF_STRING_BYTES_MAX + 8);
+    }
+
+    #[test]
+    fn array_header_bounds_against_metadata_bytes_max() {
+        // File exceeds 64 MiB and cursor is just below METADATA_BYTES_MAX,
+        // while the array claims 1000 u64s (8000 bytes).
+        let mut data = vec![0u8; usize::try_from(METADATA_BYTES_MAX).unwrap() + 65536];
+        let at = usize::try_from(METADATA_BYTES_MAX).unwrap() - 64;
+        data[at..at + 4].copy_from_slice(&10u32.to_le_bytes()); // U64 tag
+        data[at + 4..at + 12].copy_from_slice(&1000u64.to_le_bytes());
+        let mut cursor = Cursor {
+            data: &data,
+            at: at as u64,
+        };
+        let mut left = METADATA_VALUES_MAX;
+        assert_eq!(array_header(&mut cursor, &mut left), Err(Error::Limit));
     }
 }

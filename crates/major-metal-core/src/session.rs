@@ -85,6 +85,8 @@ pub struct SessionState {
     context_tokens: Tokens,
     max_context_tokens: Tokens,
     turns: Vec<ChatTurn>,
+    known_calls: HashMap<String, String>,
+    replied_calls: HashSet<String>,
 }
 impl SessionState {
     /// Allocate an empty session. Context includes any mounted prefix.
@@ -92,14 +94,21 @@ impl SessionState {
         if max.0 == 0 {
             return Err(CoreError::Context);
         }
+        // Sample the clock once and validate before UUIDv7 construction so
+        // out-of-range timestamps return Err(InvalidTime) instead of panicking.
+        let ms = source.unix_ms();
+        let created_at = Timestamp::from_ms(ms)?;
+        let id = SessionId::generate_at(ms, source);
         let session = Self {
-            id: SessionId::generate(source),
+            id,
             model_id,
-            created_at: Timestamp::from_ms(source.unix_ms())?,
+            created_at,
             phase: SessionPhase::Idle,
             context_tokens: Tokens(0),
             max_context_tokens: max,
             turns: vec![],
+            known_calls: HashMap::new(),
+            replied_calls: HashSet::new(),
         };
         assert!(session.turns.is_empty());
         assert!(session.context_tokens.0 < max.0);
@@ -108,9 +117,12 @@ impl SessionState {
     fn invariant(&self) {
         assert!(self.max_context_tokens.0 > 0);
         assert!(self.context_tokens <= self.max_context_tokens);
+        assert!(self.replied_calls.len() <= self.known_calls.len());
         if matches!(self.phase, SessionPhase::Idle | SessionPhase::Closed) {
             assert_eq!(self.context_tokens.0, 0);
             assert!(self.turns.is_empty());
+            assert!(self.known_calls.is_empty());
+            assert!(self.replied_calls.is_empty());
         }
     }
     /// Inspect progress without exposing mutable state.
@@ -133,7 +145,9 @@ impl SessionState {
             (Closed, _) => return Err(CoreError::InvalidSession),
             (_, Closed) | (Paused | Failed(_), Idle) => {
                 self.context_tokens = Tokens(0);
-                self.turns.clear()
+                self.turns.clear();
+                self.known_calls.clear();
+                self.replied_calls.clear();
             }
             (Idle | Paused, Prefilling)
             | (Prefilling, Decoding)
@@ -166,7 +180,7 @@ impl SessionState {
         self.invariant();
         Ok(())
     }
-    /// Record one validated turn on a live lane.
+    /// Record one validated turn on a live lane in O(tool_calls) time.
     pub fn record(&mut self, turn: ChatTurn) -> Result<(), CoreError> {
         self.invariant();
         if !matches!(
@@ -175,11 +189,38 @@ impl SessionState {
         ) {
             return Err(CoreError::InvalidSession);
         }
-        self.turns.push(turn);
-        if let Err(err) = replies(&self.turns) {
-            self.turns.pop();
-            return Err(err);
+        match &turn.role {
+            Role::Assistant { tool_calls, .. } => {
+                if tool_calls.len() > limits::HTTP_TOOL_COUNT_MAX as usize {
+                    return Err(CoreError::InvalidChat);
+                }
+                let mut batch = HashSet::with_capacity(tool_calls.len());
+                for call in tool_calls {
+                    if call.id.trim().is_empty()
+                        || call.name.trim().is_empty()
+                        || self.known_calls.contains_key(&call.id)
+                        || !batch.insert(call.id.as_str())
+                    {
+                        return Err(CoreError::InvalidChat);
+                    }
+                }
+                for call in tool_calls {
+                    let prev = self.known_calls.insert(call.id.clone(), call.name.clone());
+                    assert!(prev.is_none());
+                }
+            }
+            Role::Tool { tool_call_id } => {
+                if !self.known_calls.contains_key(tool_call_id)
+                    || self.replied_calls.contains(tool_call_id)
+                {
+                    return Err(CoreError::InvalidChat);
+                }
+                let inserted = self.replied_calls.insert(tool_call_id.clone());
+                assert!(inserted);
+            }
+            Role::User | Role::System => {}
         }
+        self.turns.push(turn);
         self.invariant();
         Ok(())
     }
