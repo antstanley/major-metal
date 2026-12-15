@@ -28,7 +28,9 @@ jobs:
           url=https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.126
           curl -fsSL --retry 3 "$url/cargo-nextest-0.9.126-universal-apple-darwin.tar.gz" -o nextest.tgz
           echo 'c33e20b118dced1a5bef9c5a6244fce2e8bbc12cf1ad7edb9afed44701817a2b  nextest.tgz' | shasum -a 256 -c -
-          tar -xzf nextest.tgz -C "$HOME/.cargo/bin" cargo-nextest
+          mkdir -p nextest-bin
+          tar -xzf nextest.tgz -C nextest-bin cargo-nextest
+          echo "$RUNNER_TEMP/nextest-bin" >> "$GITHUB_PATH"
 
       - name: Check the workspace
         run: |
