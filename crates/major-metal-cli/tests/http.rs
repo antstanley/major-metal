@@ -38,6 +38,27 @@ fn json_body(s: &str) -> Value {
     serde_json::from_str(s.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 #[test]
+fn automatic_config_is_local_to_serve_and_cannot_enable_remote_access() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("server.toml");
+    let failure = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_major-metal"))
+            .current_dir(dir.path())
+            .arg("serve")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        String::from_utf8(result.stderr).unwrap()
+    };
+    assert!(failure(&[]).contains("cannot read server config"));
+    std::fs::write(&file, "model='x.gguf'\nbind='0.0.0.0:8080'").unwrap();
+    assert!(failure(&[]).contains("requires --allow-remote"));
+    std::fs::write(&file, "typo=true").unwrap();
+    assert!(failure(&[]).contains("unknown server setting"));
+    assert!(failure(&["-m", "x", "--bind", "0.0.0.0:8080"]).contains("requires --allow-remote"));
+}
+#[test]
 #[ignore = "requires local GGUF, loopback sockets and Metal"]
 fn live_http() {
     let mut p = Command::new(env!("CARGO_BIN_EXE_major-metal"))

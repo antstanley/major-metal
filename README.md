@@ -13,11 +13,11 @@ snapshot next to each file and unlinks it before binding its pages. Metal
 compiles the embedded shaders at runtime.
 
 The short smoke test uses the [Majorana-1S GGUF](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/tree/1.5bpw).
-Save the model locally and set `MODEL` to its path.
+Save the model as `.local/1s.gguf` to use the included server settings.
 
 ```sh
 cargo build --release --locked
-export MODEL="$PWD/.local/Majorana-1-1.5bpw.gguf"
+export MODEL="$PWD/.local/1s.gguf"
 export MM="$PWD/target/release/major-metal"
 "$MM" run -m "$MODEL" -c 64 --greedy -p Hello -n 4
 "$MM" chat -m "$MODEL" -c 1024 --kv4 --effort none --hide-thinking
@@ -50,11 +50,30 @@ The process never changes system settings. FP16 is the default. `--kv8` and
 
 ## Serve
 
+From the repository root, start the server with [server.toml](server.toml).
+It uses `.local/1s.gguf`, a 4,096-token context, KV4, and one lane on
+`127.0.0.1:8080`. Edit the file and restart to change these settings.
+
 ```sh
+./target/release/major-metal serve
+```
+
+`serve` reads `./server.toml` when you omit both `--model` and `--config`.
+Use `--config FILE` to select a different file. Explicit options override file
+values. Passing `-m` or `--model` alone skips automatic discovery, so existing
+commands keep their defaults.
+
+```sh
+"$MM" serve --config server.toml --bind 127.0.0.1:9090
 "$MM" serve -m "$MODEL" -c 1024 --kv4 --bind 127.0.0.1:8080
 ```
 
-In a second terminal, discover the loaded model ID and request a completion.
+Use a flat TOML file up to 64 KiB. Keys follow the long option names with
+underscores, such as `top_k_pages = 64`. Use booleans for switches, integers for
+counts, and strings for paths, `bind`, and `sparse_leaders`. Paths in the file
+are relative to its directory. Paths passed as flags use the working directory.
+
+In a second terminal, use the configured address to request a completion.
 
 ```sh
 URL=http://127.0.0.1:8080
@@ -72,7 +91,8 @@ execute tools and return results with the matching `tool_call_id`. The two
 versioned completion routes support SSE. `/generate` returns one JSON response
 with telemetry. See the [wire contracts](.specs/engine/specs/06-cli-and-http-server.md).
 The server has no authentication or TLS. A non-loopback bind requires
-`--allow-remote`. Keep it on a trusted network.
+`--allow-remote` on the command line. A config file cannot enable remote access
+on its own. Keep the server on a trusted network.
 
 ## Pack and route
 
@@ -96,6 +116,9 @@ for each cartridge basename, and build the index on first launch.
   --router-index .local/router.idx --build-index .local/notes \
   --max-active-tokens 1024 --slab-pages 64 --ram-budget-gib 0
 ```
+
+`serve-pool` accepts `--config FILE` explicitly. Supply `model`, `ikv_dir`, and
+`router_index` in that file or through their corresponding flags.
 
 Omit `--build-index` to reuse the index. For a pool, `-c` limits live tokens and
 `--max-active-tokens` limits the total with the routed prefix. A zero RAM cache

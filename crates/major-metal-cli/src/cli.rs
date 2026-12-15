@@ -18,6 +18,10 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum CliSubcommand {
     /// Serve the versioned completion APIs and diagnostics.
+    #[command(
+        override_usage = "major-metal serve [OPTIONS]",
+        after_help = "With no --model or --config, serve reads ./server.toml."
+    )]
     Serve {
         #[command(flatten)]
         model: Model,
@@ -25,6 +29,10 @@ pub enum CliSubcommand {
         network: Network,
     },
     /// Serve routed IKV1 cartridges with a paged prefix.
+    #[command(
+        override_usage = "major-metal serve-pool [OPTIONS]",
+        after_help = "Supply model, ikv_dir and router_index in --config or on the command line."
+    )]
     ServePool {
         #[command(flatten)]
         model: Model,
@@ -96,8 +104,12 @@ pub enum CliSubcommand {
 }
 #[derive(Args)]
 pub struct Network {
+    /// Read TOML server settings. Command-line options take precedence.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8080")]
     pub bind: std::net::SocketAddr,
+    /// Allow a non-loopback bind on this unauthenticated server. Command line only.
     #[arg(long)]
     pub allow_remote: bool,
     #[arg(long,default_value_t=1,value_parser=lanes())]

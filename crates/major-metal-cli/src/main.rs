@@ -8,9 +8,9 @@ mod http;
 mod load;
 mod pack;
 mod pool;
+mod server_config;
 mod sse;
 mod telemetry;
-use clap::Parser;
 use cli::{Cli, CliSubcommand::*};
 use load::App;
 use major_metal_core::{limits::*, *};
@@ -19,7 +19,8 @@ use major_metal_text::{Effort, Reply};
 use std::io::{self, BufRead, Read, Write};
 type Result<T> = std::result::Result<T, error::CliError>;
 fn main() -> std::process::ExitCode {
-    match execute(Cli::parse()) {
+    let cli = server_config::parse(std::env::args_os().collect()).unwrap_or_else(|e| e.exit());
+    match execute(cli) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{}", e.envelope());

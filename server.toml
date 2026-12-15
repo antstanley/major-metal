@@ -1,0 +1,7 @@
+# Start from the project root with ./target/release/major-metal serve
+# Relative paths are resolved from this file's directory.
+model = ".local/1s.gguf"
+context = 4096
+kv4 = true
+lanes = 1
+bind = "127.0.0.1:8080"
