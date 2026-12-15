@@ -5,7 +5,7 @@ use crate::{
 };
 use major_metal_core::{limits::*, *};
 use major_metal_runtime::{ActiveSet, SamplingParams};
-use major_metal_text::{Effort, Tool};
+use major_metal_text::{Effort, Tokenizer, Tool};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,6 +13,16 @@ pub enum Kind {
     Chat,
     Completion,
     Native,
+}
+pub struct PreparedJob {
+    kind: Kind,
+    stream: bool,
+    mounted: bool,
+    query: String,
+    prompt: Vec<u32>,
+    sampling: SamplingParams,
+    requested_max: Option<u64>,
+    tools: Vec<Tool>,
 }
 pub struct Job {
     pub kind: Kind,
@@ -247,17 +257,27 @@ fn sampling(v: &Value, kind: Kind, model: &str) -> Http<SamplingParams> {
         temperature: number("temperature")?,
         top_p: number("top_p")?,
         top_k,
+        seed: SystemIds.entropy(),
         ..Default::default()
     };
     params.validate().map_err(|_| Failure::Bad)?;
     Ok(params)
 }
-fn input(v: &Value, kind: Kind, s: &Server, tools: &[Tool]) -> Http<(Vec<u32>, String)> {
-    let tok = &s.app.tokenizer;
+fn tokenize_input(
+    v: &Value,
+    kind: Kind,
+    tok: &Tokenizer,
+    tools: &[Tool],
+    max_ctx: usize,
+) -> Http<(Vec<u32>, String)> {
     if kind != Kind::Chat {
         let prompt = nonempty(&v["prompt"])?;
         if kind == Kind::Completion {
-            return Ok((tok.encode(prompt).map_err(|_| Failure::Bad)?, prompt.into()));
+            return Ok((
+                tok.encode_bounded(prompt, max_ctx)
+                    .map_err(|_| Failure::Bad)?,
+                prompt.into(),
+            ));
         }
         let level = match v.get("effort") {
             Some(x) => nonempty(x)?.parse().map_err(|_| Failure::Bad)?,
@@ -268,7 +288,8 @@ fn input(v: &Value, kind: Kind, s: &Server, tools: &[Tool]) -> Http<(Vec<u32>, S
             content: prompt.into(),
         };
         return Ok((
-            tok.chat(&[turn], level, tools).map_err(|_| Failure::Bad)?,
+            tok.chat_bounded(&[turn], level, tools, max_ctx)
+                .map_err(|_| Failure::Bad)?,
             prompt.into(),
         ));
     }
@@ -285,7 +306,7 @@ fn input(v: &Value, kind: Kind, s: &Server, tools: &[Tool]) -> Http<(Vec<u32>, S
         .content
         .clone();
     let tokens = tok
-        .chat(&turns, Effort::default(), tools)
+        .chat_bounded(&turns, Effort::default(), tools, max_ctx)
         .map_err(|_| Failure::Bad)?;
     Ok((tokens, query))
 }
@@ -301,19 +322,28 @@ fn argument_cost(v: &Value) -> Http<u64> {
     }
     Ok(total)
 }
-pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Http<Job> {
-    lease.charge(json_cost(body)?)?;
+pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Http<PreparedJob> {
+    s.gate.check_ready()?;
+    let parse_cost = json_cost(body)?;
+    lease.charge(parse_cost)?;
     let v: Value = serde_json::from_slice(body).map_err(|_| Failure::Bad)?;
     let sampling = sampling(&v, kind, &s.model)?;
     let stream = flag(&v, "stream", false)?;
     let mounted = flag(&v, "use_prefix", true)?;
+    if mounted && s.pool.is_none() && s.app.mount.is_none() && v.get("use_prefix").is_some() {
+        return Err(Failure::Bad);
+    }
+    let mut temp_cost = parse_cost;
     if kind == Kind::Chat {
-        lease.charge(argument_cost(&v)?)?;
+        let arg_cost = argument_cost(&v)?;
+        lease.charge(arg_cost)?;
+        temp_cost = temp_cost.checked_add(arg_cost).ok_or(Failure::Capacity)?;
     }
     let tools = tools(&v)?;
-    let (prompt, query) = input(&v, kind, s, &tools)?;
-    let n = prompt.len() as u64;
-    let max = match v.get("max_tokens") {
+    let max_ctx =
+        usize::try_from(s.app.config.max_context_tokens.0).map_err(|_| Failure::Internal)?;
+    let (prompt, mut query) = tokenize_input(&v, kind, &s.app.tokenizer, &tools, max_ctx)?;
+    let requested_max = match v.get("max_tokens") {
         None => None,
         Some(x) => Some(
             x.as_u64()
@@ -321,7 +351,59 @@ pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Ht
                 .ok_or(Failure::Bad)?,
         ),
     };
-    let requested = Tokens(n + max.unwrap_or(1));
+    drop(v);
+    lease.release(temp_cost);
+
+    let n = prompt.len() as u64;
+    if prompt.is_empty() {
+        return Err(Failure::Bad);
+    }
+    let mut remaining = s
+        .app
+        .config
+        .max_context_tokens
+        .0
+        .checked_sub(n)
+        .ok_or(Failure::Bad)?;
+    if mounted && let Some(pool) = &s.pool {
+        let pool_rem = pool
+            .config
+            .max_active_tokens
+            .0
+            .checked_sub(n)
+            .ok_or(Failure::Bad)?;
+        remaining = remaining.min(pool_rem);
+    } else {
+        query.clear();
+        query.shrink_to_fit();
+        if mounted && let Some(mount) = &s.app.mount {
+            remaining = remaining
+                .checked_sub(mount.prefix_tokens.0)
+                .ok_or(Failure::Bad)?;
+        }
+    }
+    let min_needed = requested_max.unwrap_or(1);
+    if min_needed == 0 || min_needed > remaining {
+        return Err(Failure::Bad);
+    }
+    let query_bytes = query.len() as u64;
+    lease.charge(8 * n + query_bytes)?;
+    assert!(n > 0);
+    assert!(min_needed <= remaining);
+    Ok(PreparedJob {
+        kind,
+        stream,
+        mounted,
+        query,
+        prompt,
+        sampling,
+        requested_max,
+        tools,
+    })
+}
+pub fn finalize(s: &Server, job: PreparedJob, lease: &mut Lease<'_>) -> Http<Job> {
+    let n = job.prompt.len() as u64;
+    let requested = Tokens(n + job.requested_max.unwrap_or(1));
     let mut remaining = s
         .app
         .config
@@ -331,33 +413,48 @@ pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Ht
         .ok_or(Failure::Bad)?;
     let mut prefix = Tokens(0);
     let mut active = None;
-    if mounted && let Some(pool) = &s.pool {
-        let set = pool.select(&query, requested).map_err(Failure::runtime)?;
+    if job.mounted
+        && let Some(pool) = &s.pool
+    {
+        let query_bytes = job.query.len() as u64;
+        let selected = pool.select(&job.query, requested).map_err(Failure::runtime);
+        drop(job.query);
+        lease.release(query_bytes);
+        let set = selected?;
         prefix = set.prefix_tokens();
-        remaining = remaining.min(pool.config.max_active_tokens.0 - n - prefix.0);
+        let pool_rem = pool
+            .config
+            .max_active_tokens
+            .0
+            .checked_sub(n.checked_add(prefix.0).ok_or(Failure::Bad)?)
+            .ok_or(Failure::Bad)?;
+        remaining = remaining.min(pool_rem);
         active = Some(set);
-    } else if mounted && let Some(mount) = &s.app.mount {
+    } else if job.mounted
+        && let Some(mount) = &s.app.mount
+    {
         prefix = mount.prefix_tokens;
         remaining = remaining.checked_sub(prefix.0).ok_or(Failure::Bad)?;
-    } else if mounted && v.get("use_prefix").is_some() {
+    }
+    let max = Tokens(
+        job.requested_max
+            .unwrap_or(remaining.min(GENERATE_MAX_TOKENS_CAP)),
+    );
+    if max.0 == 0 || max.0 > remaining || job.prompt.is_empty() {
         return Err(Failure::Bad);
     }
-    let max = Tokens(max.unwrap_or(remaining.min(GENERATE_MAX_TOKENS_CAP)));
-    if max.0 == 0 || max.0 > remaining || prompt.is_empty() {
-        return Err(Failure::Bad);
-    }
-    lease.charge(8 * (n + max.0))?;
+    lease.charge(8 * max.0)?;
     assert!(max.0 <= remaining);
     assert!(n > 0);
     Ok(Job {
-        kind,
-        stream,
-        mounted,
+        kind: job.kind,
+        stream: job.stream,
+        mounted: job.mounted,
         active,
-        prompt,
-        sampling,
+        prompt: job.prompt,
+        sampling: job.sampling,
         max,
-        tools,
+        tools: job.tools,
         prefix,
     })
 }
@@ -365,6 +462,52 @@ pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Ht
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_tokenizer() -> Tokenizer {
+        let mut next = 256u32;
+        let mut tokens = Vec::with_capacity(270);
+        for b in 0..=u8::MAX {
+            let value = match b {
+                33..=126 | 161..=172 | 174..=255 => u32::from(b),
+                _ => {
+                    let v = next;
+                    next += 1;
+                    v
+                }
+            };
+            tokens.push(char::from_u32(value).unwrap().to_string());
+        }
+        let controls = [
+            "<|begin_of_text|>",
+            "<|message_model|>",
+            "<|message_system|>",
+            "<|message_user|>",
+            "<|message_tool|>",
+            "<|content_text|>",
+            "<|content_thinking|>",
+            "<|content_invoke_tool_json|>",
+            "<|content_xml|>",
+            "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ];
+        for c in controls {
+            tokens.push(c.to_string());
+        }
+        Tokenizer::from_gguf(&TokenizerData {
+            tokens: tokens.iter().map(String::as_str).collect(),
+            merges: vec![],
+            vocab: TokenizerVocab {
+                id: TokenizerId::generate(&SystemIds),
+                vocab_size: u32::try_from(tokens.len()).unwrap(),
+                merge_count: 0,
+                bos_token_id: 256,
+                eos_token_id: 266,
+                eot_token_id: 265,
+                think_start_token_id: 262,
+                think_end_token_id: 265,
+            },
+        })
+        .unwrap()
+    }
     #[test]
     fn json_and_sampling() {
         for n in [63, 64, 65] {
@@ -385,6 +528,35 @@ mod tests {
         ] {
             assert!(sampling(&v, Kind::Native, "m").is_err());
         }
+    }
+    #[test]
+    fn sampling_uses_fresh_entropy_seeds() {
+        let req = json!({"model":"m","messages":[]});
+        let seeds: HashSet<u64> = (0..8)
+            .map(|_| sampling(&req, Kind::Chat, "m").unwrap().seed)
+            .collect();
+        assert!(seeds.len() > 1, "expected fresh seeds, got {seeds:?}");
+    }
+    #[test]
+    fn max_context_bounds_tokenization() {
+        let tok = test_tokenizer();
+        let long = "a".repeat(256);
+        let comp = json!({"model":"m","prompt":long});
+        assert!(tokenize_input(&comp, Kind::Completion, &tok, &[], 256).is_ok());
+        assert_eq!(
+            tokenize_input(&comp, Kind::Completion, &tok, &[], 32),
+            Err(Failure::Bad)
+        );
+        let chat = json!({"model":"m","messages":[{"role":"user","content":"hello world"}]});
+        let full = tokenize_input(&chat, Kind::Chat, &tok, &[], 512)
+            .unwrap()
+            .0
+            .len();
+        assert!(tokenize_input(&chat, Kind::Chat, &tok, &[], full).is_ok());
+        assert_eq!(
+            tokenize_input(&chat, Kind::Chat, &tok, &[], full - 1),
+            Err(Failure::Bad)
+        );
     }
     #[test]
     fn strict_tools() {
