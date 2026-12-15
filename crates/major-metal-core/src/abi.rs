@@ -209,9 +209,14 @@ impl Args {
         };
         assert!(m <= 256);
         assert!(rows > 0);
+        let y = if self.batch > 1 && self.parts == 1 && self.experts == 1 {
+            self.batch.div_ceil(4)
+        } else {
+            self.batch * self.parts
+        };
         Signature::groups(
             self.height,
-            self.batch * self.parts,
+            y,
             32,
             vec![
                 4 * h * rows,
@@ -279,34 +284,55 @@ impl Args {
             "k_depth_mix" if (1..=5).contains(&w) && n <= 4 => {
                 Signature::groups(1, self.batch, 256, vec![e * n, e * n, e, e, e, e, e])
             }
-            "k_rms" if matches!(w, 2304 | 128 | 16) && self.tag <= 3 => Signature::groups(
-                1,
+            "k_rms"
+                if matches!(w, 2304 | 128 | 16)
+                    && self.tag <= 3
+                    && (self.parts == 0 || self.batch.is_multiple_of(self.parts)) =>
+            {
+                let gain_rows = if self.parts == 0 {
+                    n
+                } else {
+                    u64::from(self.parts)
+                };
+                Signature::groups(
+                    1,
+                    self.batch,
+                    32,
+                    vec![
+                        w * n * 4,
+                        w * n * 4,
+                        if matches!(self.tag, 1 | 3) {
+                            4
+                        } else {
+                            w * gain_rows * 4
+                        },
+                    ],
+                )
+            }
+            "k_sum" | "k_gate" if w > 0 && w <= 4096 => Signature::groups(
+                self.width.div_ceil(32),
                 self.batch,
                 32,
-                vec![
-                    w * n * 4,
-                    w * n * 4,
-                    if matches!(self.tag, 1 | 3) {
-                        4
-                    } else {
-                        w * n * 4
-                    },
-                ],
+                vec![w * n * 4, w * n * 4, w * n * 4],
             ),
-            "k_sum" | "k_gate" if w > 0 && w <= 4096 => {
-                Signature::groups(self.width.div_ceil(32), 1, 32, vec![w * 4, w * 4, w * 4])
-            }
             "k_copy" if w > 0 && w <= 1048576 => {
                 Signature::groups(self.width.div_ceil(32), 1, 32, vec![w * 4, w * 4])
             }
             "k_expand" if matches!(h, 8 | 16) => {
-                Signature::groups(72, self.height, 32, vec![e * h, e])
+                Signature::groups(72, self.height * self.batch, 32, vec![e * h * n, e * n])
             }
             "k_loop_ctrl" => Signature::groups(72, 1, 32, vec![e, e, e, e, e]),
             "k_concat" => Signature::groups(72, 1, 32, vec![2 * e, e, e]),
-            "k_situ_moe_route" => Signature::groups(1, 1, 32, vec![64, 512, 512]),
-            "k_situ" => Signature::groups(36, 8, 32, vec![8 * 1152 * 4, 8 * 2304 * 4]),
-            "k_trellis_moe_comb_dec" => Signature::groups(72, 1, 32, vec![e, 8 * e, 64]),
+            "k_situ_moe_route" => Signature::groups(1, self.batch, 32, vec![64 * n, 512 * n, 512]),
+            "k_situ" => Signature::groups(
+                36,
+                8 * self.batch,
+                32,
+                vec![8 * 1152 * 4 * n, 8 * 2304 * 4 * n],
+            ),
+            "k_trellis_moe_comb_dec" => {
+                Signature::groups(72, self.batch, 32, vec![e * n, 8 * e * n, 64 * n])
+            }
             "k_conv4_kv_clip"
                 if matches!(w, 1024 | 2304)
                     && self.flags <= 1
@@ -392,9 +418,12 @@ impl Args {
         if self.flags == 2 {
             sizes.push(24 * 130 * 4)
         }
-        // One group per head. Long dense histories use eight independent
-        // partial softmax reductions. Sparse background already has a sum.
-        let threads = if self.flags == 0 && prefix + count >= 128 {
+        // One group per head. Long dense and multi-page sparse histories use eight
+        // independent partial softmax reductions.
+        let threads = if self.flags == 2
+            || (self.flags == 1 && self.height >= 2)
+            || (self.flags == 0 && prefix + count >= 128)
+        {
             256
         } else {
             32
@@ -447,10 +476,10 @@ impl Args {
             "k_sparse_split" => Signature::groups(SPARSE_SPLITS, 8, 32, vec![split, scores]),
             "k_sparse_top" => Signature::groups(1, 8, 32, vec![sel, split]),
             "k_sparse_background" if self.flags == 1 => {
-                Signature::groups(1, 24, 32, vec![24 * 130 * 4, 12288, a, b, sel, 96])
+                Signature::groups(1, 24, 256, vec![24 * 130 * 4, 12288, a, b, sel, 96])
             }
             "k_emeans_ivf" if clusters > 0 => {
-                Signature::groups(1, 8, 32, vec![8 * 4 * clusters, 12288, 8 * 512 * clusters])
+                Signature::groups(1, 8, 256, vec![8 * 4 * clusters, 12288, 8 * 512 * clusters])
             }
             _ => Err(BackendError::Binding),
         }
@@ -465,6 +494,13 @@ impl Args {
         let v3 = self.flags & 2 != 0;
         let pin = u64::from(SLAB_RESERVED_PAGES);
         let pages = self.length.div_ceil(SPARSE_PAGE_TOKENS);
+        let boundary = self.length.saturating_sub(KV_SWA_WINDOW_TOKENS) / SPARSE_PAGE_TOKENS;
+        let far = if boundary > u64::from(SPARSE_PIN_HEADER_PAGES) {
+            let pinned = u64::from(SPARSE_PIN_HEADER_PAGES) + (pages - boundary);
+            n.saturating_sub(pinned)
+        } else {
+            0
+        };
         if self.length > CONTEXT_TOKENS_MAX
             || self.offset == 0
             || self.offset >= self.length
@@ -473,6 +509,7 @@ impl Args {
             || n == 0
             || n > cap
             || n > pages
+            || far > cap - pin
             || self.width > SPARSE_TOP_K_PAGES_MAX + 11
             || self.flags > 7
             || self.flags & 1 == 0 && n != pages
@@ -506,7 +543,7 @@ impl Args {
             "k_attn_sparse_paged" => Signature::groups(
                 1,
                 24,
-                32,
+                256,
                 vec![
                     12288,
                     12288,
@@ -582,5 +619,160 @@ impl Args {
             grid: [tiles * 32, rows, 1],
             ..shape
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slab_rejects_far_page_capacity_off_by_one() {
+        // length = 10240 (multiple of 128): pages = 80, boundary = 72, pinned = 2 + 8 = 10.
+        // slab_pages = 64 -> cap = 75 (64 far slots + 11 reserved).
+        let base = Args {
+            batch: 1,
+            width: 75, // 10 pinned + 65 far pages -> overflows 64 far slots
+            height: SLAB_PAGES_MIN + SLAB_RESERVED_PAGES,
+            tag: 68,
+            flags: 1,
+            length: 10_240,
+            offset: 10_112,
+            ..Default::default()
+        };
+        assert_eq!(
+            base.signature("k_slab_plan").err(),
+            Some(BackendError::Bounds)
+        );
+
+        // 10 pinned + 64 far pages = 74 fits in 64 far slots.
+        let ok = Args { width: 74, ..base };
+        assert!(ok.signature("k_slab_plan").is_ok());
+
+        // length = 10241 (non-multiple of 128): pages = 81, boundary = 72, pinned = 2 + 9 = 11.
+        // 11 pinned + 64 far pages = 75 fits; 76 rejected.
+        let partial_ok = Args {
+            width: 75,
+            length: 10_241,
+            ..base
+        };
+        assert!(partial_ok.signature("k_slab_plan").is_ok());
+        assert_eq!(
+            Args {
+                width: 76,
+                ..partial_ok
+            }
+            .signature("k_slab_plan")
+            .err(),
+            Some(BackendError::Bounds)
+        );
+
+        // Short context (length = 2): boundary = 0, every page is pinned (far = 0).
+        let short = Args {
+            batch: 1,
+            width: 1,
+            height: 75,
+            tag: 128,
+            flags: 0,
+            length: 2,
+            offset: 1,
+            ..Default::default()
+        };
+        assert!(short.signature("k_slab_plan").is_ok());
+
+        // Unselected mode (flags = 0) at exact multiple of 128: pages = 80 -> 70 far > 69 far slots.
+        let dense_overflow = Args {
+            batch: 1,
+            width: 80,
+            height: 80,
+            tag: 68,
+            flags: 0,
+            length: 10_240,
+            offset: 10_112,
+            ..Default::default()
+        };
+        assert_eq!(
+            dense_overflow.signature("k_slab_plan").err(),
+            Some(BackendError::Bounds)
+        );
+    }
+
+    #[test]
+    fn optimized_kernel_signatures_match_grid_contracts() {
+        // project_shared dense trellis batch launches div_ceil(4) groups on Y.
+        let trellis = Args {
+            width: 2304,
+            height: 3072,
+            batch: 7,
+            parts: 1,
+            experts: 1,
+            length: 4 * MIB,
+            ..Default::default()
+        };
+        let sig = trellis.signature("k_trellis_mm_dec_grp").unwrap();
+        assert_eq!(sig.grid, [3072 * 32, 2, 1]);
+        assert_eq!(sig.threads, [32, 1, 1]);
+
+        // Batched elementwise kernels accept batch > 1 and shared k_rms gain via parts.
+        let rms_shared = Args {
+            width: EMBEDDING,
+            batch: 16,
+            parts: 1,
+            tag: 0,
+            ..Default::default()
+        };
+        let rms_sig = rms_shared.signature("k_rms").unwrap();
+        assert_eq!(rms_sig.grid, [32, 16, 1]);
+        assert_eq!(rms_sig.bytes[2], 4 * u64::from(EMBEDDING));
+        assert!(
+            Args {
+                parts: 3,
+                ..rms_shared
+            }
+            .signature("k_rms")
+            .is_err()
+        );
+
+        let situ = Args {
+            batch: 16,
+            ..Default::default()
+        };
+        let situ_sig = situ.signature("k_situ").unwrap();
+        assert_eq!(situ_sig.grid, [36 * 32, 8 * 16, 1]);
+
+        // 8-simdgroup parallel sparse, paged, background, and IVF kernels.
+        let sparse = Args {
+            batch: 1,
+            width: 12,
+            height: 21,
+            experts: 10,
+            parts: 12,
+            block: 0,
+            flags: 1,
+            length: 20 * 128 + 1,
+            param: [64, 4, 0, 0],
+            ..Default::default()
+        };
+        assert_eq!(
+            sparse.signature("k_sparse_background").unwrap().threads,
+            [256, 1, 1]
+        );
+        assert_eq!(
+            sparse.signature("k_emeans_ivf").unwrap().threads,
+            [256, 1, 1]
+        );
+        let paged = Args {
+            batch: 1,
+            width: 1,
+            height: 75,
+            tag: 68,
+            length: 2,
+            offset: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            paged.signature("k_attn_sparse_paged").unwrap().threads,
+            [256, 1, 1]
+        );
     }
 }

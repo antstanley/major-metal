@@ -85,22 +85,36 @@ kernel void k_sparse_background(device float *out [[buffer(0)]],
     device const float4 *q [[buffer(1)]], device const uchar *front [[buffer(2)]],
     device const uchar *tail [[buffer(3)]], device const uint *ids [[buffer(4)]],
     device const float *sink [[buffer(5)]], constant Args &a [[buffer(6)]],
-    uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]]) {
+    threadgroup atomic_uint mask[256];
+    threadgroup float4 values[8 * MM_SIMD];
+    threadgroup float2 stats[8];
     uint h = g.y, kv = h / 3;
-    float4 query = q[h * 32 + lane], acc = 0;
-    float peak = 0, total = 1;
-    for (uint page = 2; page < a.width; page++) {
-        bool skip = false;
-        for (uint i = lane; i < a.experts; i += 32) {
-            skip |= ids[kv * a.height + 2 + i] == page;
+    uint tid = part * MM_SIMD + lane;
+    atomic_store_explicit(&mask[tid], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < a.experts; i += 256) {
+        uint p = ids[kv * a.height + 2 + i];
+        if (p < a.width) {
+            atomic_fetch_or_explicit(&mask[p >> 5], 1u << (p & 31), memory_order_relaxed);
         }
-        if (simd_any(skip)) { continue; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Rotate Q once into WHT domain so key/val centroids need zero per-page WHTs.
+    float4 query = wht128(q[h * 32 + lane], lane);
+    float4 acc = 0;
+    float peak = part == 0 ? 0.0f : -INFINITY, total = part == 0 ? 1.0f : 0.0f;
+    for (uint page = 2 + part; page < a.width; page += parts) {
+        if (atomic_load_explicit(&mask[page >> 5], memory_order_relaxed) & (1u << (page & 31))) {
+            continue;
+        }
         bool shared = page < a.parts;
         uint stride = shared ? a.parts : a.block;
         uint index = kv * stride + (shared ? page : page - a.parts);
         device const uchar *base = (shared ? front : tail) + index * 136;
-        float4 key = load_row(base, 68, lane);
-        float4 val = load_row(base + 68, 68, lane);
+        float4 key = load_coordinates(base, 68, lane);
+        float4 val = load_coordinates(base + 68, 68, lane);
         float z = simd_sum(dot(query, key)) * rsqrt(128.0f) - sink[h] + log(128.0f);
         float next = max(peak, z);
         float r = exp(peak - next), w = exp(z - next);
@@ -108,7 +122,25 @@ kernel void k_sparse_background(device float *out [[buffer(0)]],
         total = r * total + w;
         peak = next;
     }
+    values[part * MM_SIMD + lane] = acc;
+    if (lane == 0) { stats[part] = float2(peak, total); }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (part != 0) { return; }
+    float peak_all = stats[0].x;
+    for (uint i = 1; i < parts; i++) {
+        if (stats[i].y > 0.0f) { peak_all = max(peak_all, stats[i].x); }
+    }
+    float4 acc_all = 0;
+    float total_all = 0;
+    for (uint i = 0; i < parts; i++) {
+        if (stats[i].y > 0.0f) {
+            float scale = exp(stats[i].x - peak_all);
+            acc_all += values[i * MM_SIMD + lane] * scale;
+            total_all += stats[i].y * scale;
+        }
+    }
+    acc_all = wht128(acc_all, lane);
     uint base = h * 130;
-    for (uint i = 0; i < 4; i++) { out[base + lane * 4 + i] = acc[i]; }
-    if (!lane) { out[base + 128] = peak; out[base + 129] = total; }
+    for (uint i = 0; i < 4; i++) { out[base + lane * 4 + i] = acc_all[i]; }
+    if (!lane) { out[base + 128] = peak_all; out[base + 129] = total_all; }
 }

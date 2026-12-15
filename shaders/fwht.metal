@@ -46,9 +46,12 @@ static inline void rotate(device float *dst, device const float *src,
     device const uint *ids, constant Args &a, uint2 group, uint tid,
     threadgroup float *v, bool out) {
     uint m = matrix_id(a, ids, group.y);
-    if (m >= a.experts * a.parts) { return; }
     uint n = fixed_block ? fixed_block : a.block, len = out ? a.height : a.width;
     uint start = group.x * n, base = group.y * len + start;
+    if (m >= a.experts * a.parts) {
+        for (uint i = tid; i < n; i += 256) { dst[base + i] = 0.0f; }
+        return;
+    }
     uint sign_base = (a.width + a.height) * m + (out ? a.width : 0) + start;
     if (n == 1 || desc[8 * m] == 2) {
         for (uint i = tid; i < n; i += 256) { dst[base + i] = src[base + i]; }

@@ -150,6 +150,7 @@ fn weights(gpu: Arc<Mock>) -> Weights {
         gpu,
         file: Arc::new(File(vec![1])),
         batcher: Default::default(),
+        resolved: Default::default(),
         source: Default::default(),
         submit_guard: Default::default(),
         directory: Default::default(),
@@ -345,4 +346,69 @@ fn spilled_global_pages_survive_reuse() {
         assert_eq!(dst, [p; 16]);
     }
     assert!(slab.rows(256, &mut dst).is_err());
+}
+
+#[test]
+fn drain_clears_selections_and_checkpoint_clears_on_error() {
+    let gpu = Arc::new(Mock::default());
+    let w = weights(gpu.clone());
+    let mut c = Commands::new(&w).unwrap();
+    let src = c.upload(&[7; 16]).unwrap();
+    let dst = c.scratch(16).unwrap();
+    c.selections[0] = Some(dst.clone());
+    c.copy(&src, dst.clone()).unwrap();
+    c.flush().unwrap();
+    assert!(c.selections.iter().all(Option::is_none));
+    assert!(c.ops.is_empty());
+    assert_eq!(c.cursor, 0);
+
+    // Failed checkpoint must clear queued ops and params while preserving live cursor.
+    let src2 = c.upload(&[3; 16]).unwrap();
+    let dst2 = c.scratch(16).unwrap();
+    let cursor_before = c.cursor;
+    c.copy(&src2, dst2).unwrap();
+    gpu.reject.store(2, Ordering::Relaxed);
+    assert_eq!(c.checkpoint(), Err(Error::Backend(BackendError::Busy)));
+    assert!(c.ops.is_empty());
+    assert!(c.params.is_empty());
+    assert_eq!(c.cursor, cursor_before);
+
+    // abort_recording resets everything cleanly.
+    c.selections[3] = Some(src2);
+    c.abort_recording();
+    assert!(c.ops.is_empty());
+    assert!(c.data.is_empty());
+    assert!(c.params.is_empty());
+    assert_eq!(c.cursor, 0);
+    assert!(c.selections.iter().all(Option::is_none));
+}
+
+#[test]
+fn prefill_aborts_recording_if_grow_fails() {
+    let gpu = Arc::new(Mock::default());
+    let w = weights(gpu.clone());
+    let cfg = KvCacheConfig {
+        kv_mode: KvMode::WhtKv4,
+        max_context_tokens: Tokens(256),
+        kv_disk_spill: false,
+    };
+    let mut kv = KvCache::new(&w, cfg).unwrap();
+    let mut c = Commands::new(&w).unwrap();
+    // Fill to the 64-token grow boundary so prefill() triggers kv.grow().
+    kv.tokens.resize(64, 1);
+    // Stage a pending upload, scratch cursor, op, and selection, then force kv.grow() to fail
+    // during its buffer copy before flush (hitting OPS_MAX).
+    let src = c.upload(&[9; 16]).unwrap();
+    let dst = c.scratch(16).unwrap();
+    c.selections[0] = Some(dst.clone());
+    for _ in 0..OPS_MAX {
+        c.copy(&src, dst.clone()).unwrap();
+    }
+    assert_eq!(c.prefill(&mut kv, &[1, 2]), Err(Error::Limit));
+    assert!(c.ops.is_empty());
+    assert!(c.data.is_empty());
+    assert!(c.params.is_empty());
+    assert_eq!(c.cursor, 0);
+    assert!(c.selections.iter().all(Option::is_none));
+    assert_eq!(kv.tokens.len(), 64);
 }

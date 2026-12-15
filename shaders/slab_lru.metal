@@ -12,40 +12,66 @@ kernel void k_slab_plan(device uint2 *result [[buffer(0)]],
     device const uint *ids [[buffer(1)]], device const uint2 *old [[buffer(2)]],
     constant Args &a [[buffer(3)]], uint2 g [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    if (lane != 0) { return; }
+    threadgroup uint2 stags[1035];
+    threadgroup uint2 sres[267];
     uint base = g.y * a.width;
     device uint2 *tags = result + 8 * a.width + g.y * a.height;
-    for (uint j = 0; j < a.height; j++) { tags[j] = old[g.y * a.height + j]; }
+    uint limit = uint((a.offset + 127) / 128);
+    uint step = uint(a.length);
+    for (uint j = lane; j < a.height; j += 32) {
+        stags[j] = old[g.y * a.height + j];
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < a.width; i++) {
         uint p = (a.flags & 1) ? ids[base + i] : i;
         uint line = UINT_MAX;
-        if (p < (a.offset + 127) / 128) {
-            uint fixed = slab_fixed(p, uint(a.length));
-            for (uint j = 0; j < a.height; j++) {
-                if (fixed == UINT_MAX ? j < SLAB_PIN : j != fixed) { continue; }
-                if (tags[j].x == p + 1) {
-                    tags[j].y = uint(a.length);
-                    line = j | SLAB_HIT;
-                    break;
+        if (p < limit) {
+            uint fixed = slab_fixed(p, step);
+            if (fixed != UINT_MAX) {
+                if (fixed < a.height && stags[fixed].x == p + 1) {
+                    if (lane == 0) { stags[fixed].y = step; }
+                    line = fixed | SLAB_HIT;
+                }
+            } else {
+                uint found = UINT_MAX;
+                for (uint j = SLAB_PIN + lane; j < a.height; j += 32) {
+                    if (stags[j].x == p + 1) { found = j; break; }
+                }
+                uint hit = simd_min(found);
+                if (hit < a.height) {
+                    if (lane == 0) { stags[hit].y = step; }
+                    line = hit | SLAB_HIT;
                 }
             }
         }
-        result[base + i] = uint2(p, line);
+        if (lane == 0) { sres[i] = uint2(p, line); }
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < a.width; i++) {
-        uint2 entry = result[base + i];
-        if (entry.y != UINT_MAX || entry.x >= (a.offset + 127) / 128) { continue; }
-        uint line = slab_fixed(entry.x, uint(a.length));
+        uint2 entry = sres[i];
+        if (entry.y != UINT_MAX || entry.x >= limit) { continue; }
+        uint line = slab_fixed(entry.x, step);
         if (line == UINT_MAX) {
-            uint time = uint(a.length);
-            for (uint j = SLAB_PIN; j < a.height; j++) {
-                if (tags[j].y < time) { line = j; time = tags[j].y; }
+            uint best_time = step;
+            uint best_j = UINT_MAX;
+            for (uint j = SLAB_PIN + lane; j < a.height; j += 32) {
+                uint t = stags[j].y;
+                if (t < best_time) { best_time = t; best_j = j; }
+            }
+            uint min_time = simd_min(best_time);
+            if (min_time < step) {
+                line = simd_min(best_time == min_time ? best_j : UINT_MAX);
             }
         }
         if (line >= a.height) { continue; }
-        tags[line] = uint2(entry.x + 1, uint(a.length));
-        result[base + i].y = line;
+        if (lane == 0) {
+            stags[line] = uint2(entry.x + 1, step);
+            sres[i].y = line;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+    for (uint i = lane; i < a.width; i += 32) { result[base + i] = sres[i]; }
+    for (uint j = lane; j < a.height; j += 32) { tags[j] = stags[j]; }
 }
 
 static inline uint value_bytes(constant Args &a, uint line) {
@@ -60,24 +86,32 @@ static inline ulong slab_row(constant Args &a, uint h, uint line, uint t) {
 }
 
 static inline void compress_v(device uchar *dst, device const uchar *src) {
-    for (uint group = 0; group < 16; group++) {
-        uint packed = 0;
-        for (uint i = 0; i < 8; i++) {
-            uint j = 8 * group + i;
-            uint nibble = (src[j / 2] >> (4 * (j % 2))) & 15;
-            uint code = uint(clamp(rint((float(nibble) - 8) * 0.5f) + 4, 0.0f, 7.0f));
-            packed |= code << (3 * i);
+    device const uint *src_u = (device const uint *)src;
+    device uint *dst_u = (device uint *)dst;
+    for (uint q4 = 0; q4 < 4; q4++) {
+        uint p[4];
+        for (uint g = 0; g < 4; g++) {
+            uint word = src_u[q4 * 4 + g];
+            uint packed = 0;
+            for (uint i = 0; i < 8; i++) {
+                uint nibble = (word >> (4 * i)) & 15;
+                uint code = uint(clamp(rint((float(nibble) - 8) * 0.5f) + 4, 0.0f, 7.0f));
+                packed |= code << (3 * i);
+            }
+            p[g] = packed;
         }
-        for (uint j = 0; j < 3; j++) { dst[3 * group + j] = uchar(packed >> (8 * j)); }
+        dst_u[3 * q4 + 0] = p[0] | (p[1] << 24);
+        dst_u[3 * q4 + 1] = (p[1] >> 8) | (p[2] << 16);
+        dst_u[3 * q4 + 2] = (p[2] >> 16) | (p[3] << 8);
     }
     ((device float *)dst)[12] = ((device const float *)src)[16] * 2;
 }
-static inline float4 slab_v3(device const uchar *src, uint lane) {
+static inline float4 slab_v3_coords(device const uchar *src, uint lane) {
     uint i = 3 * (lane / 2);
     uint bits = uint(src[i]) | (uint(src[i + 1]) << 8) | (uint(src[i + 2]) << 16);
     bits >>= 12 * (lane % 2);
     uint4 codes = uint4(bits, bits >> 3, bits >> 6, bits >> 9) & 7;
-    return wht128((float4(codes) - 4) * ((device const float *)src)[12], lane);
+    return (float4(codes) - 4) * ((device const float *)src)[12];
 }
 
 kernel void k_slab_gather_wht4(device uchar *slab [[buffer(0)]],
@@ -94,29 +128,33 @@ kernel void k_slab_gather_wht4(device uchar *slab [[buffer(0)]],
     device const uchar *k = source + row * a.tag;
     device const uchar *v = k + (a.param[0] ? 1 : 8) * a.tag;
     device uchar *dst = slab + slab_row(a, head, item.y, t);
-    for (uint i = 0; i < a.tag; i++) { dst[i] = k[i]; }
+    uint words = a.tag / 4;
+    device uint *dst_u = (device uint *)dst;
+    device const uint *k_u = (device const uint *)k;
+    for (uint i = 0; i < words; i++) { dst_u[i] = k_u[i]; }
     if (value_bytes(a, item.y) == 52) {
         compress_v(dst + a.tag, v);
     } else {
-        for (uint i = 0; i < a.tag; i++) { dst[a.tag + i] = v[i]; }
+        device const uint *v_u = (device const uint *)v;
+        for (uint i = 0; i < words; i++) { dst_u[words + i] = v_u[i]; }
     }
 }
 
-kernel void k_attn_sparse_paged(device float4 *dst [[buffer(0)]],
-    device const float4 *q [[buffer(1)]], device const float *rel [[buffer(2)]],
-    device const float *bias [[buffer(3)]], device const float *sink [[buffer(4)]],
-    device const uchar *cache [[buffer(5)]], device const uint2 *plan [[buffer(6)]],
-    device const uchar *slab [[buffer(7)]], device const float *bg [[buffer(8)]],
-    constant Args &a [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-    uint h = g.y, kv = h / 3;
+template<bool transformed>
+static inline AttentionPartial paged_attention(device const float4 *q,
+    device const float *rel, device const float *bias, device const float *sink,
+    device const uchar *cache, device const uint2 *plan, device const uchar *slab,
+    device const float *bg, constant Args &a, uint h, uint lane, uint part, uint parts) {
+    uint kv = h / 3;
     float4 query = q[h * 32 + lane], acc = 0;
-    float peak = 0, total = 1;
-    if (a.flags & 4) {
+    if (transformed) { query = wht128(query, lane); }
+    float peak = part == 0 ? 0.0f : -INFINITY, total = part == 0 ? 1.0f : 0.0f;
+    if ((a.flags & 4) && part == 0) {
         peak = bg[h * 130 + 128]; total = bg[h * 130 + 129];
         for (uint j = 0; j < 4; j++) { acc[j] = bg[h * 130 + lane * 4 + j]; }
+        if (transformed) { acc = wht128(acc, lane); }
     }
-    for (uint i = 0; i < a.width * 128; i++) {
+    for (uint i = part; i < a.width * 128; i += parts) {
         uint2 map = plan[kv * a.width + i / 128];
         if (map.x >= (a.length + 127) / 128) { continue; }
         uint pos = map.x * 128 + i % 128;
@@ -126,14 +164,20 @@ kernel void k_attn_sparse_paged(device float4 *dst [[buffer(0)]],
             uint line = map.y & ~SLAB_HIT;
             if (line >= a.height) { continue; }
             device const uchar *k = slab + slab_row(a, kv, line, i % 128);
-            key = load_row(k, a.tag, lane);
-            val = value_bytes(a, line) == 52 ? slab_v3(k + a.tag, lane) :
-                load_row(k + a.tag, a.tag, lane);
+            key = transformed ? load_coordinates(k, 68, lane) : load_row(k, a.tag, lane);
+            if (value_bytes(a, line) == 52) {
+                float4 vc = slab_v3_coords(k + a.tag, lane);
+                val = transformed ? vc : wht128(vc, lane);
+            } else {
+                val = transformed ? load_coordinates(k + 68, 68, lane) :
+                    load_row(k + a.tag, a.tag, lane);
+            }
         } else {
             ulong row = ((pos - a.offset) * 8 + a.experts) * 16 + kv;
             device const uchar *k = cache + row * a.tag;
-            key = load_row(k, a.tag, lane);
-            val = load_row(k + 8 * a.tag, a.tag, lane);
+            key = transformed ? load_coordinates(k, 68, lane) : load_row(k, a.tag, lane);
+            val = transformed ? load_coordinates(k + 8 * 68, 68, lane) :
+                load_row(k + 8 * a.tag, a.tag, lane);
         }
         uint distance = uint(a.length) - pos - 1;
         float b = distance < 1024 && lane < 16 ?
@@ -145,5 +189,29 @@ kernel void k_attn_sparse_paged(device float4 *dst [[buffer(0)]],
         total = r * total + w;
         peak = next;
     }
-    dst[h * 32 + lane] = acc / total;
+    return {acc, peak, total};
+}
+
+kernel void k_attn_sparse_paged(device float4 *dst [[buffer(0)]],
+    device const float4 *q [[buffer(1)]], device const float *rel [[buffer(2)]],
+    device const float *bias [[buffer(3)]], device const float *sink [[buffer(4)]],
+    device const uchar *cache [[buffer(5)]], device const uint2 *plan [[buffer(6)]],
+    device const uchar *slab [[buffer(7)]], device const float *bg [[buffer(8)]],
+    constant Args &a [[buffer(9)]], uint2 g [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint part [[simdgroup_index_in_threadgroup]],
+    uint parts [[simdgroups_per_threadgroup]]) {
+    threadgroup float4 values[8 * MM_SIMD];
+    threadgroup float2 stats[8];
+    uint h = g.y;
+    AttentionPartial p;
+    if (a.tag == 68) {
+        p = paged_attention<true>(q, rel, bias, sink, cache, plan, slab, bg, a, h, lane, part, parts);
+    } else {
+        p = paged_attention<false>(q, rel, bias, sink, cache, plan, slab, bg, a, h, lane, part, parts);
+    }
+    float4 result = merge_attention(p, values, stats, part, lane, parts);
+    if (part == 0) {
+        if (a.tag == 68) { result = wht128(result, lane); }
+        dst[h * 32 + lane] = result;
+    }
 }

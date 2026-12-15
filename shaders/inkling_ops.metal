@@ -7,13 +7,22 @@ kernel void k_argmax(
     float best = -INFINITY;
     uint token = MM_VOCAB;
     bool bad = false;
-    for (uint i = lane; i < MM_VOCAB; i += MM_SIMD) {
-        float x = logits[i];
+    constexpr uint quads = MM_VOCAB / 4;
+    device const float4 *v = (device const float4 *)logits;
+    for (uint q = lane; q < quads; q += MM_SIMD) {
+        float4 x = v[q];
+        uint base = q * 4;
+        bad |= !(isfinite(x.x) && isfinite(x.y) && isfinite(x.z) && isfinite(x.w));
+        if (x.x > best) { best = x.x; token = base; }
+        if (x.y > best) { best = x.y; token = base + 1; }
+        if (x.z > best) { best = x.z; token = base + 2; }
+        if (x.w > best) { best = x.w; token = base + 3; }
+    }
+    uint tail = quads * 4 + lane;
+    if (tail < MM_VOCAB) {
+        float x = logits[tail];
         bad |= !isfinite(x);
-        if (x > best) {
-            best = x;
-            token = i;
-        }
+        if (x > best) { best = x; token = tail; }
     }
     float top = simd_max(best);
     uint id = simd_min(best == top ? token : uint(MM_VOCAB));
@@ -26,21 +35,53 @@ kernel void k_argmax(
 kernel void k_rms(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],
     device const float *gain [[buffer(2)]], constant Args &a [[buffer(3)]],
     uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
-    uint base = g.y * a.width;
+    uint gain_row = a.parts ? (g.y % a.parts) : g.y;
+    if (a.width == 128) {
+        uint idx = g.y * 32 + lane;
+        uint gidx = gain_row * 32 + lane;
+        float4 xv = ((device const float4 *)x)[idx];
+        float4 gv = (a.tag == 0 || a.tag == 2) ? ((device const float4 *)gain)[gidx] : float4(1.0f);
+        float4 tv = a.tag == 2 ? xv * gv : xv;
+        float ss = simd_sum(dot(tv, tv));
+        float cap = sqrt(512.0f);
+        float s = a.tag >= 2 ? cap / max(sqrt(ss), cap) : rsqrt(ss / 128.0f + 1e-6f);
+        if (a.flags != 0) {
+            s *= 1.0f + 0.1f * log(max(1.0f, float(a.offset + 1) / 8192.0f));
+        }
+        ((device float4 *)dst)[idx] = xv * s * gv;
+        return;
+    }
+    if (a.width == 16) {
+        uint idx = g.y * 16 + lane;
+        uint gidx = gain_row * 16 + lane;
+        float xv = lane < 16 ? x[idx] : 0.0f;
+        float gv = (lane < 16 && (a.tag == 0 || a.tag == 2)) ? gain[gidx] : 1.0f;
+        float tv = a.tag == 2 ? xv * gv : xv;
+        float ss = simd_sum(tv * tv);
+        float s = a.tag >= 2 ? 8.0f / max(sqrt(ss), 8.0f) : rsqrt(ss / 16.0f + 1e-6f);
+        if (a.flags != 0) {
+            s *= 1.0f + 0.1f * log(max(1.0f, float(a.offset + 1) / 8192.0f));
+        }
+        if (lane < 16) { dst[idx] = xv * s * gv; }
+        return;
+    }
+    uint quads = a.width / 4;
+    device const float4 *x4 = (device const float4 *)(x + g.y * a.width);
+    device const float4 *g4 = (device const float4 *)(gain + gain_row * a.width);
+    device float4 *d4 = (device float4 *)(dst + g.y * a.width);
     float sum = 0;
-    for (uint j = lane; j < a.width; j += 32) {
-        float t = x[base + j] * (a.tag == 2 ? gain[base + j] : 1);
-        sum += t * t;
+    for (uint j = lane; j < quads; j += 32) {
+        float4 t = x4[j] * (a.tag == 2 ? g4[j] : float4(1.0f));
+        sum += dot(t, t);
     }
     float ss = simd_sum(sum);
-    float cap = a.width == 16 ? 8 : sqrt(512.0f);
+    float cap = sqrt(512.0f);
     float s = a.tag >= 2 ? cap / max(sqrt(ss), cap) : rsqrt(ss / a.width + 1e-6f);
     if (a.flags != 0) {
-        s *= 1 + 0.1f * log(max(1.0f, float(a.offset + 1) / 8192.0f));
+        s *= 1.0f + 0.1f * log(max(1.0f, float(a.offset + 1) / 8192.0f));
     }
-    for (uint j = lane; j < a.width; j += 32) {
-        uint i = base + j;
-        dst[i] = x[i] * s * ((a.tag == 0 || a.tag == 2) ? gain[i] : 1);
+    for (uint j = lane; j < quads; j += 32) {
+        d4[j] = x4[j] * s * ((a.tag == 0 || a.tag == 2) ? g4[j] : float4(1.0f));
     }
 }
 
@@ -106,19 +147,27 @@ kernel void k_copy(device uint *dst [[buffer(0)]], device const uint *x [[buffer
 
 kernel void k_sum(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],
     device const float *y [[buffer(2)]], constant Args &a [[buffer(3)]],
-    uint i [[thread_position_in_grid]]) {
-    if (i < a.width) { dst[i] = x[i] + y[i]; }
+    uint2 g [[thread_position_in_grid]]) {
+    if (g.x < a.width) {
+        uint i = g.y * a.width + g.x;
+        dst[i] = x[i] + y[i];
+    }
 }
 
 kernel void k_gate(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],
     device const float *y [[buffer(2)]], constant Args &a [[buffer(3)]],
-    uint i [[thread_position_in_grid]]) {
-    if (i < a.width) { dst[i] = x[i] / (1 + exp(-y[i])); }
+    uint2 g [[thread_position_in_grid]]) {
+    if (g.x < a.width) {
+        uint i = g.y * a.width + g.x;
+        dst[i] = x[i] / (1 + exp(-y[i]));
+    }
 }
 
 kernel void k_expand(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],
     constant Args &a [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
-    if (g.x < MM_EMBED_DIM) { dst[g.y * MM_EMBED_DIM + g.x] = x[g.x]; }
+    if (g.x < MM_EMBED_DIM) {
+        dst[g.y * MM_EMBED_DIM + g.x] = x[(g.y / a.height) * MM_EMBED_DIM + g.x];
+    }
 }
 
 kernel void k_conv4_kv_clip(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],
@@ -138,13 +187,16 @@ kernel void k_conv4_kv_clip(device float *dst [[buffer(0)]], device const float 
 
 kernel void k_situ_moe_route(device uint *dst [[buffer(0)]],
     device const float *logits [[buffer(1)]], device const float *bias [[buffer(2)]],
-    constant Args &a [[buffer(3)]], uint t [[thread_index_in_threadgroup]]) {
+    constant Args &a [[buffer(3)]], uint2 g [[threadgroup_position_in_grid]],
+    uint t [[thread_index_in_threadgroup]]) {
     // One SIMD group owns all 128 scores. Keep the top eight in descending
     // order, resolving ties to the lowest expert index.
+    device const float *row_logits = logits + g.y * MM_EXPERTS;
+    device uint *row_dst = dst + g.y * (2 * MM_TOP_K);
     float4 scores, values;
     for (uint j = 0; j < 4; j++) {
         uint i = t + j * MM_SIMD;
-        values[j] = 1 / (1 + exp(-logits[i]));
+        values[j] = 1 / (1 + exp(-row_logits[i]));
         scores[j] = values[j] + bias[i];
     }
     float sum = 0, selected = 0;
@@ -156,13 +208,13 @@ kernel void k_situ_moe_route(device uint *dst [[buffer(0)]],
         float top = simd_max(scores[best]);
         uint id = simd_min(scores[best] == top ? t + best * MM_SIMD : uint(MM_EXPERTS));
         float weight = simd_broadcast(values[best], id % MM_SIMD);
-        if (t == 0) { dst[k] = id; }
+        if (t == 0) { row_dst[k] = id; }
         if (t == k) { selected = weight; }
         if (t == id % MM_SIMD) { scores[best] = -INFINITY; }
         sum += weight;
     }
     if (t < MM_TOP_K) {
-        dst[MM_TOP_K + t] = as_type<uint>(8 * selected / max(sum, 1e-20f));
+        row_dst[MM_TOP_K + t] = as_type<uint>(8 * selected / max(sum, 1e-20f));
     }
 }
 
@@ -175,10 +227,12 @@ kernel void k_situ(device float *dst [[buffer(0)]], device const float *x [[buff
 
 kernel void k_trellis_moe_comb_dec(device float *dst [[buffer(0)]],
     device const float *y [[buffer(1)]], device const float *route [[buffer(2)]],
-    constant Args &a [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    constant Args &a [[buffer(3)]], uint2 g [[thread_position_in_grid]]) {
     float sum = 0;
-    for (uint k = 0; k < MM_TOP_K; k++) { sum += route[MM_TOP_K + k] * y[MM_EMBED_DIM * k + i]; }
-    dst[i] = sum;
+    uint rbase = g.y * 2 * MM_TOP_K + MM_TOP_K;
+    uint ybase = g.y * MM_TOP_K * MM_EMBED_DIM + g.x;
+    for (uint k = 0; k < MM_TOP_K; k++) { sum += route[rbase + k] * y[ybase + MM_EMBED_DIM * k]; }
+    dst[g.y * MM_EMBED_DIM + g.x] = sum;
 }
 
 kernel void k_softcap(device float *dst [[buffer(0)]], device const float *x [[buffer(1)]],

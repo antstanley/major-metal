@@ -30,7 +30,13 @@ kernel void k_trellis_head_gather(device float *dst [[buffer(0)]],
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
-typedef uint Accumulator;
+using MatmulV4 = matmul2d<
+    matmul2d_descriptor(
+        8, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply_accumulate),
+    execution_simdgroup>;
+using TileTensorX = tensor<threadgroup half, extents<int, 16, 8>, tensor_inline>;
+using TileTensorW = tensor<threadgroup half, extents<int, 16, 16>, tensor_inline>;
+using Accumulator = MatmulV4::cooperative_tensor_destination_t<TileTensorX, TileTensorW, float>;
 #else
 #include <metal_simdgroup_matrix>
 struct Accumulator { simdgroup_float8x8 lo, hi; };
@@ -43,7 +49,12 @@ struct Tile {
 };
 static inline void clear_tile(threadgroup Tile &tile, thread Accumulator &acc, uint lane) {
 #ifdef MAJOR_METAL_V4
-    for (uint i = lane; i < 128; i += 32) { tile.y[i] = 0; }
+    (void)tile;
+    (void)lane;
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) { acc[i] = 0.0f; }
+    }
 #else
     acc.lo = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     acc.hi = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -53,13 +64,10 @@ static inline void clear_tile(threadgroup Tile &tile, thread Accumulator &acc, u
 static inline void product(threadgroup Tile &tile, thread Accumulator &acc) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
 #ifdef MAJOR_METAL_V4
-    constexpr auto mode = matmul2d_descriptor::mode::multiply_accumulate;
-    constexpr auto desc = matmul2d_descriptor(8, 16, 16, false, false, false, mode);
-    matmul2d<desc, execution_simdgroup> op;
+    MatmulV4 op;
     auto x = tensor(&tile.x[0], extents<int, 16, 8>{});
     auto w = tensor(&tile.w[0], extents<int, 16, 16>{});
-    auto y = tensor(&tile.y[0], extents<int, 16, 8>{});
-    op.run(x, w, y);
+    op.run(x, w, acc);
 #else
     simdgroup_half8x8 lhs, rhs;
     for (uint offset = 0; offset < 16; offset += 8) {
@@ -74,7 +82,10 @@ static inline void product(threadgroup Tile &tile, thread Accumulator &acc) {
 }
 
 static inline void finish_tile(threadgroup Tile &tile, thread Accumulator &acc) {
-#ifndef MAJOR_METAL_V4
+#ifdef MAJOR_METAL_V4
+    auto y = tensor(&tile.y[0], extents<int, 16, 8>{});
+    acc.store(y);
+#else
     simdgroup_store(acc.lo, tile.y, 16);
     simdgroup_store(acc.hi, tile.y + 8, 16);
 #endif
@@ -87,9 +98,14 @@ kernel void k_trellis_wdec_fp16(device half *out [[buffer(0)]],
     device const half *lut [[buffer(5)]], device const float *rbs [[buffer(6)]],
     constant Args &a [[buffer(7)]], uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-    if (!valid_codes(d, a)) { return; }
-    Quad q = locate_quad(d[0], d[1], row, lane * 4);
     device half4 *dst = (device half4 *)(out + row * a.width);
+    if (!valid_codes(d, a)) {
+        for (uint k = lane * 4; k < a.width; k += MM_SIMD * 4) {
+            dst[k / 4] = half4(0);
+        }
+        return;
+    }
+    Quad q = locate_quad(d[0], d[1], row, lane * 4);
     for (uint k = lane * 4; k < a.width; k += MM_SIMD * 4) {
         float4 v = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, row, k, q);
         dst[k / 4] = half4(v * gain[0]);
@@ -105,10 +121,12 @@ kernel void k_trellis_gemm_f16(device float *out [[buffer(0)]],
     clear_tile(tile, acc, lane);
     for (uint k = 0; k < a.width; k += 16) {
         for (uint i = lane; i < 256; i += 32) {
+            uint row = i / 16;
+            uint col = i % 16;
             if (i < 128) {
-                tile.x[i] = half(x[(g.y * 8 + i / 16) * a.width + k + i % 16]);
+                tile.x[i] = half(x[(g.y * 8 + row) * a.width + k + col]);
             }
-            tile.w[i] = w[(g.x * 16 + i % 16) * a.width + k + i / 16];
+            tile.w[col * 16 + row] = w[(g.x * 16 + row) * a.width + k + col];
         }
         product(tile, acc);
     }
@@ -214,9 +232,19 @@ kernel void k_trellis_mm_moe_tiled(device float *out [[buffer(0)]],
     uint lane [[thread_index_in_simdgroup]]) {
     uint m, rows[8];
     uint n = route_rows(a, ids, g.y, rows, m, lane);
-    if (!n) { return; }
+    if (!n) {
+        if (m >= a.experts * a.parts && lane < 16) {
+            out[g.y * a.height + g.x * 16 + lane] = 0.0f;
+        }
+        return;
+    }
     device const uint *d = desc + 8 * m;
-    if (!valid_codes(d, a)) { return; }
+    if (!valid_codes(d, a)) {
+        for (uint i = lane; i < 16 * n; i += 32) {
+            out[rows[i / 16] * a.height + g.x * 16 + i % 16] = 0.0f;
+        }
+        return;
+    }
     device const half *gamma = scales + m * ((a.width + a.height) / 16);
     threadgroup Tile tile;
     device const ushort *base = codes + d[2];
@@ -229,29 +257,107 @@ kernel void k_trellis_mm_moe_tiled(device float *out [[buffer(0)]],
     }
 }
 
+template<uint tag>
+static inline void q4k_gemm_run(device float *out, device const float *x,
+    device const uchar *w, constant Args &a, thread const uint *rows,
+    uint m, uint n, uint column, uint lane, threadgroup Tile &tile) {
+    Accumulator acc;
+    clear_tile(tile, acc, lane);
+    uint col = lane & 15;
+    uint pair = lane >> 4;
+    uint leader = pair << 4;
+    ulong row_base = ulong(m) * a.height + column;
+    for (uint k = 0; k < a.width; k += 16) {
+        for (uint i = lane; i < 128; i += 32) {
+            uint r = i / 16;
+            tile.x[i] = r < n ? half(x[rows[r] * a.width + k + (i & 15)]) : half(0);
+        }
+        for (uint rr = 0; rr < 16; rr += 2) {
+            uint r_out = rr + pair;
+            device const uchar *row_ptr = w + (row_base + r_out) * a.length;
+            float val = 0.0f;
+            if (tag == 0) {
+                val = ((device const float *)row_ptr)[k + col];
+            } else if (tag == 1) {
+                val = float(((device const half *)row_ptr)[k + col]);
+            } else if (tag == 30) {
+                val = as_type<float>(uint(((device const ushort *)row_ptr)[k + col]) << 16);
+            } else if (tag == 8) {
+                device const uchar *b = row_ptr + 34 * (k / 32);
+                float d = simd_shuffle(col == 0 ? read_half(b) : 0.0f, leader);
+                val = d * float(as_type<char>(b[2 + (k % 32) + col]));
+            } else if (tag == 6) {
+                device const uchar *b = row_ptr + 22 * (k / 32);
+                float d = simd_shuffle(col == 0 ? read_half(b) : 0.0f, leader);
+                uint off = (k % 32) + col;
+                uint low = b[6 + col] >> (4 * (off >> 4));
+                uint high = b[2 + (off >> 3)] >> (off & 7);
+                val = d * float(int((low & 15) + 16 * (high & 1)) - 16);
+            } else if (tag == 12) {
+                device const uchar *b = row_ptr + 144 * (k / 256);
+                uint sub = k % 256;
+                uint grp = sub / 32;
+                float sc = 0.0f, mn = 0.0f;
+                if (col == 0) {
+                    device const uchar *meta = b + 4;
+                    uint s = grp < 4 ? (meta[grp] & 63) :
+                        ((meta[grp + 4] & 15) | ((meta[grp - 4] >> 6) << 4));
+                    uint mv = grp < 4 ? (meta[grp + 4] & 63) :
+                        ((meta[grp + 4] >> 4) | ((meta[grp] >> 6) << 4));
+                    sc = read_half(b) * float(s);
+                    mn = read_half(b + 2) * float(mv);
+                }
+                sc = simd_shuffle(sc, leader);
+                mn = simd_shuffle(mn, leader);
+                uint q = b[16 + (grp / 2) * 32 + (sub % 32) + col];
+                val = sc * float((q >> (4 * (grp & 1))) & 15) - mn;
+            } else if (tag == 14) {
+                device const uchar *b = row_ptr + 210 * (k / 256);
+                uint sub = k % 256;
+                uint h = sub / 128;
+                uint grp = (sub / 32) % 4;
+                uint off32 = (sub % 32) + col;
+                float sc = col == 0 ?
+                    (read_half(b + 208) * float(as_type<char>(b[192 + sub / 16]))) : 0.0f;
+                sc = simd_shuffle(sc, leader);
+                uint low = b[h * 64 + (grp & 1) * 32 + off32] >> (4 * (grp >> 1));
+                uint high = b[128 + h * 32 + off32] >> (2 * grp);
+                int q = int((low & 15) + ((high & 3) << 4)) - 32;
+                val = sc * float(q);
+            } else {
+                val = quant_at(row_ptr, a.tag, k + col);
+            }
+            tile.w[col * 16 + r_out] = half(val);
+        }
+        product(tile, acc);
+    }
+    finish_tile(tile, acc);
+    for (uint i = lane; i < 16 * n; i += 32) {
+        out[rows[i / 16] * a.height + column + i % 16] = tile.y[i];
+    }
+}
+
 kernel void k_q4k_gemm_prefill(device float *out [[buffer(0)]],
     device const float *x [[buffer(1)]], device const uchar *w [[buffer(2)]],
     device const uint *ids [[buffer(3)]], constant Args &a [[buffer(4)]],
     uint2 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint m, rows[8];
     uint n = route_rows(a, ids, g.y, rows, m, lane);
-    if (!n) { return; }
-    threadgroup Tile tile;
-    Accumulator acc;
-    clear_tile(tile, acc, lane);
-    for (uint k = 0; k < a.width; k += 16) {
-        for (uint i = lane; i < 256; i += 32) {
-            uint r = i / 16;
-            if (r < 8) {
-                tile.x[i] = r < n ? half(x[rows[r] * a.width + k + i % 16]) : half(0);
-            }
-            ulong row = ulong(m) * a.height + g.x * 16 + i % 16;
-            tile.w[i] = half(quant_at(w + row * a.length, a.tag, k + r));
+    if (!n) {
+        if (m >= a.experts * a.parts && lane < 16) {
+            out[g.y * a.height + g.x * 16 + lane] = 0.0f;
         }
-        product(tile, acc);
+        return;
     }
-    finish_tile(tile, acc);
-    for (uint i = lane; i < 16 * n; i += 32) {
-        out[rows[i / 16] * a.height + g.x * 16 + i % 16] = tile.y[i];
+    threadgroup Tile tile;
+    switch (a.tag) {
+        case 0: q4k_gemm_run<0>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
+        case 1: q4k_gemm_run<1>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
+        case 30: q4k_gemm_run<30>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
+        case 6: q4k_gemm_run<6>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
+        case 8: q4k_gemm_run<8>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
+        case 12: q4k_gemm_run<12>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
+        case 14: q4k_gemm_run<14>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
+        default: q4k_gemm_run<99>(out, x, w, a, rows, m, n, g.x * 16, lane, tile); break;
     }
 }

@@ -2,11 +2,178 @@ use crate::{Directory, Error, Gguf, Result};
 use major_metal_core::{abi::*, limits::*, ports::*, *};
 use std::sync::Arc;
 
+pub(crate) struct QuantWeight {
+    pub binding: BufferBinding,
+    pub width: u32,
+    pub height: u32,
+    pub experts: u32,
+    pub tag: u32,
+    pub length: u64,
+    pub is_output: bool,
+}
+
+pub(crate) struct TrellisWeight {
+    pub codes: BufferBinding,
+    pub desc: BufferBinding,
+    pub signs: BufferBinding,
+    pub scales: BufferBinding,
+    pub gamma: BufferBinding,
+    pub scale: BufferBinding,
+    pub lut: BufferBinding,
+    pub rbs: BufferBinding,
+    pub args: Args,
+    pub rot_out: u32,
+    pub moe: bool,
+    pub is_attn_output: bool,
+    pub is_grouped: bool,
+}
+
+pub(crate) enum ProjWeight {
+    Trellis(Box<TrellisWeight>),
+    Quant(QuantWeight),
+}
+
+#[derive(Default)]
+pub(crate) struct LayerWeights {
+    pub attn_res_query: Option<BufferBinding>,
+    pub attn_norm: Option<BufferBinding>,
+    pub attn_inp_norm: [Option<BufferBinding>; 3],
+    pub attn_q_clip: Option<BufferBinding>,
+    pub attn_rel_clip: Option<BufferBinding>,
+    pub attn_rel_bias: Option<BufferBinding>,
+    pub exp_probs_b: Option<BufferBinding>,
+    pub loop_msg_query: Option<BufferBinding>,
+    pub ffn_res_query: Option<BufferBinding>,
+    pub ffn_norm: Option<BufferBinding>,
+    pub attn_sink_proj: Option<QuantWeight>,
+    pub ffn_gate_inp: Option<QuantWeight>,
+    pub loop_ctrl: [[Option<QuantWeight>; 3]; 4],
+    pub attn_q: Option<ProjWeight>,
+    pub attn_k: Option<ProjWeight>,
+    pub attn_v: Option<ProjWeight>,
+    pub attn_gate: Option<ProjWeight>,
+    pub attn_rel: Option<ProjWeight>,
+    pub attn_output: Option<ProjWeight>,
+    pub attn_k_conv_proj: Option<ProjWeight>,
+    pub attn_v_conv_proj: Option<ProjWeight>,
+    pub ffn_gate_up_exps: Option<ProjWeight>,
+    pub ffn_down_exps: Option<ProjWeight>,
+}
+
+#[derive(Default)]
+pub(crate) struct ResolvedWeights {
+    pub layers: Vec<LayerWeights>,
+    pub token_embd_norm: Option<BufferBinding>,
+    pub output_res_query: Option<BufferBinding>,
+    pub output_norm: Option<BufferBinding>,
+    pub token_embd_quant: Option<QuantWeight>,
+    pub token_embd_trellis: Option<[BufferBinding; 6]>,
+    pub output_quant: Option<QuantWeight>,
+    pub output_trellis_groups: [Option<TrellisWeight>; 3],
+    pub output_trellis_head: Option<[BufferBinding; 3]>,
+}
+
+impl ResolvedWeights {
+    fn resolve(model: &Weights) -> Self {
+        let proj = |stem: &str| match model.manifest.weight_family {
+            WeightFamily::Trellis => model
+                .resolve_trellis(stem, None)
+                .ok()
+                .map(|w| ProjWeight::Trellis(Box::new(w))),
+            WeightFamily::BlockQuant => model
+                .resolve_quant(&format!("{stem}.weight"))
+                .ok()
+                .map(ProjWeight::Quant),
+        };
+        let mut layers = Vec::with_capacity(LAYERS as usize);
+        for i in 0..LAYERS {
+            let p = format!("blk.{i}");
+            let axes = ["q", "k", "v", "ffn"];
+            let slots = ["down", "forget", "gain"];
+            let loop_ctrl = std::array::from_fn(|a| {
+                std::array::from_fn(|s| {
+                    model
+                        .resolve_quant(&format!("{p}.loop_{}_ctrl_{}.weight", axes[a], slots[s]))
+                        .ok()
+                })
+            });
+            layers.push(LayerWeights {
+                attn_res_query: model.tensor(&format!("{p}.attn_res_query.weight")).ok(),
+                attn_norm: model.tensor(&format!("{p}.attn_norm.weight")).ok(),
+                attn_inp_norm: [
+                    model.tensor(&format!("{p}.attn_q_inp_norm.weight")).ok(),
+                    model.tensor(&format!("{p}.attn_k_inp_norm.weight")).ok(),
+                    model.tensor(&format!("{p}.attn_v_inp_norm.weight")).ok(),
+                ],
+                attn_q_clip: model.tensor(&format!("{p}.attn_q_clip.weight")).ok(),
+                attn_rel_clip: model.tensor(&format!("{p}.attn_rel_clip.weight")).ok(),
+                attn_rel_bias: model.tensor(&format!("{p}.attn_rel_bias.weight")).ok(),
+                exp_probs_b: model.tensor(&format!("{p}.exp_probs_b.bias")).ok(),
+                loop_msg_query: model.tensor(&format!("{p}.loop_msg_query.weight")).ok(),
+                ffn_res_query: model.tensor(&format!("{p}.ffn_res_query.weight")).ok(),
+                ffn_norm: model.tensor(&format!("{p}.ffn_norm.weight")).ok(),
+                attn_sink_proj: model
+                    .resolve_quant(&format!("{p}.attn_sink_proj.weight"))
+                    .ok(),
+                ffn_gate_inp: model
+                    .resolve_quant(&format!("{p}.ffn_gate_inp.weight"))
+                    .ok(),
+                loop_ctrl,
+                attn_q: proj(&format!("{p}.attn_q")),
+                attn_k: proj(&format!("{p}.attn_k")),
+                attn_v: proj(&format!("{p}.attn_v")),
+                attn_gate: proj(&format!("{p}.attn_gate")),
+                attn_rel: proj(&format!("{p}.attn_rel")),
+                attn_output: proj(&format!("{p}.attn_output")),
+                attn_k_conv_proj: proj(&format!("{p}.attn_k_conv_proj")),
+                attn_v_conv_proj: proj(&format!("{p}.attn_v_conv_proj")),
+                ffn_gate_up_exps: proj(&format!("{p}.ffn_gate_up_exps")),
+                ffn_down_exps: proj(&format!("{p}.ffn_down_exps")),
+            });
+        }
+        let token_embd_trellis = (|| -> Result<[BufferBinding; 6]> {
+            Ok([
+                model.tensor("token_embd.trellis_codes")?,
+                model.tensor("token_embd.trellis_rows")?,
+                model.tensor("token_embd.trellis_desc")?,
+                model.tensor("token_embd.trellis_scale")?,
+                model.tensor("token_embd.trellis_signs")?,
+                model.tensor("token_embd.trellis_lut")?,
+            ])
+        })()
+        .ok();
+        let output_trellis_head = (|| -> Result<[BufferBinding; 3]> {
+            Ok([
+                model.tensor("output.trellis_dense")?,
+                model.tensor("output.trellis_rs")?,
+                model.tensor("output.trellis_idx")?,
+            ])
+        })()
+        .ok();
+        Self {
+            layers,
+            token_embd_norm: model.tensor("token_embd_norm.weight").ok(),
+            output_res_query: model.tensor("output_res_query.weight").ok(),
+            output_norm: model.tensor("output_norm.weight").ok(),
+            token_embd_quant: model.resolve_quant("token_embd.weight").ok(),
+            token_embd_trellis,
+            output_quant: model.resolve_quant("output.weight").ok(),
+            output_trellis_groups: [
+                model.resolve_trellis("output", Some(0)).ok(),
+                model.resolve_trellis("output", Some(1)).ok(),
+                model.resolve_trellis("output", Some(2)).ok(),
+            ],
+            output_trellis_head,
+        }
+    }
+}
+
 /// Resident model. A mapped weight handle belongs to exactly one device.
 pub struct Weights {
     pub(crate) gpu: Arc<dyn ComputeBackend>,
     pub(crate) handle: BufferHandle,
     pub(crate) batcher: crate::batching::Batcher,
+    pub(crate) resolved: ResolvedWeights,
     file: Arc<dyn MappedFile>,
     source: std::sync::OnceLock<[u8; 32]>,
     submit_guard: std::sync::Mutex<()>,
@@ -36,16 +203,26 @@ impl Weights {
         let handle = gpu.wrap_mmap_tensors(file.clone(), &starts)?;
         assert!(!model.directory.is_empty());
         assert!(model.manifest.file_size_bytes.0 > 0);
-        Ok(Self {
+        let mut weights = Self {
             gpu,
             handle,
             file,
             batcher: Default::default(),
+            resolved: ResolvedWeights::default(),
             source: Default::default(),
             submit_guard: std::sync::Mutex::new(()),
             directory: model.directory,
             manifest: model.manifest,
-        })
+        };
+        weights.resolved = ResolvedWeights::resolve(&weights);
+        assert_eq!(weights.resolved.layers.len(), LAYERS as usize);
+        Ok(weights)
+    }
+    pub(crate) fn layer_weights(&self, physical: u8) -> Result<&LayerWeights> {
+        self.resolved
+            .layers
+            .get(usize::from(physical))
+            .ok_or(Error::Missing)
     }
     pub(crate) fn tensor(&self, name: &str) -> Result<BufferBinding> {
         let t = self.directory.get(name).ok_or(Error::Missing)?;
@@ -110,10 +287,44 @@ impl<'a> Commands<'a> {
         })
     }
     pub fn floats(&mut self, v: &[f32]) -> Result<BufferBinding> {
-        if v.len() as u64 > INPUT_BYTES / 4 {
+        let byte_len = v.len().checked_mul(4).ok_or(Error::Limit)?;
+        let start = self.data.len().next_multiple_of(16);
+        let end = start.checked_add(byte_len).ok_or(Error::Limit)?;
+        if end as u64 > INPUT_BYTES || v.is_empty() {
             return Err(Error::Limit);
         }
-        self.upload(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+        self.data.resize(start, 0);
+        self.data.reserve(byte_len);
+        for x in v {
+            self.data.extend_from_slice(&x.to_le_bytes());
+        }
+        assert_eq!(self.data.len(), end);
+        assert!(start.is_multiple_of(16));
+        Ok(BufferBinding {
+            handle: self.upload.clone(),
+            offset_bytes: Bytes(start as u64),
+            extent_bytes: Bytes(byte_len as u64),
+        })
+    }
+    pub(crate) fn upload_u32s(&mut self, v: &[u32]) -> Result<BufferBinding> {
+        let byte_len = v.len().checked_mul(4).ok_or(Error::Limit)?;
+        let start = self.data.len().next_multiple_of(16);
+        let end = start.checked_add(byte_len).ok_or(Error::Limit)?;
+        if end as u64 > INPUT_BYTES || v.is_empty() {
+            return Err(Error::Limit);
+        }
+        self.data.resize(start, 0);
+        self.data.reserve(byte_len);
+        for x in v {
+            self.data.extend_from_slice(&x.to_le_bytes());
+        }
+        assert_eq!(self.data.len(), end);
+        assert!(start.is_multiple_of(16));
+        Ok(BufferBinding {
+            handle: self.upload.clone(),
+            offset_bytes: Bytes(start as u64),
+            extent_bytes: Bytes(byte_len as u64),
+        })
     }
     pub(crate) fn scratch(&mut self, len: u64) -> Result<BufferBinding> {
         let start = self
@@ -186,7 +397,7 @@ impl<'a> Commands<'a> {
         }
         self.params.extend_from_slice(&args.bytes());
         let plan = KernelDispatchPlan {
-            id: DispatchId::generate(&SystemIds),
+            id: DispatchId::next_fast(),
             kernel_name: name.to_string(),
             grid_size: signature.grid,
             threadgroup_size: signature.threads,
@@ -200,9 +411,9 @@ impl<'a> Commands<'a> {
     }
     /// Allow several tiled layers in flight while leaving room for the next one.
     pub(crate) fn layer_fits(&self, rows: usize) -> bool {
-        // Per row, at most four control stacks plus attention, experts and
-        // seven history copies. Matrix dispatches are shared across rows.
-        const ROW_OPS: usize = 128;
+        // Per row, at most four control stacks plus causal convolutions, attention,
+        // sparse/slab planning and seven history copies. Elementwise & matrix ops are batched.
+        const ROW_OPS: usize = 80;
         const SHARED_OPS: usize = 64;
         assert!((1..=BATCH_LANES_MAX as usize).contains(&rows));
         assert!(self.ops.len() <= OPS_MAX);
@@ -252,7 +463,7 @@ impl<'a> Commands<'a> {
             return Err(Error::Limit);
         }
         let plan = KernelDispatchPlan {
-            id: DispatchId::generate(&SystemIds),
+            id: DispatchId::next_fast(),
             kernel_name: "k_argmax".into(),
             grid_size: [32, 1, 1],
             threadgroup_size: [32, 1, 1],
@@ -273,14 +484,22 @@ impl<'a> Commands<'a> {
         assert!(id < PADDED_VOCAB);
         Ok(id)
     }
+    /// Discard uncommitted commands, uploads, scratch cursor and cached sparse selections.
+    pub(crate) fn abort_recording(&mut self) {
+        self.ops.clear();
+        self.data.clear();
+        self.params.clear();
+        self.cursor = 0;
+        self.selections = Default::default();
+    }
     /// Storage faults need a completion point without recycling any live activations.
     pub(crate) fn checkpoint(&mut self) -> Result<()> {
-        self.submit(false)?;
+        let result = self.submit(false);
         self.ops.clear();
         self.params.clear();
         assert!(self.cursor <= self.size);
         assert!(self.data.len() as u64 <= INPUT_BYTES);
-        Ok(())
+        result.map(|_| ())
     }
     /// Drain before reading. Scratch bindings are invalidated by the next recording.
     pub fn flush(&mut self) -> Result<Milliseconds> {
@@ -292,6 +511,7 @@ impl<'a> Commands<'a> {
         self.data.clear();
         self.params.clear();
         self.cursor = 0;
+        self.selections = Default::default();
         result
     }
     /// Read a completed activation and reject any nonfinite value.
