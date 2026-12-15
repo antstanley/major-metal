@@ -24,7 +24,12 @@ Press Enter at the settings prompts to use `127.0.0.1:8080`, 4,096 context
 tokens, one lane and KV4. The installer writes `~/.config/major-metal/config.toml`.
 Run it again to upgrade the CLI. It asks before replacing an existing config.
 
-Add the following line to `~/.zshrc` and run it in your current terminal.
+The installer links `mm` to `major-metal` in `~/.local/bin` and adds that directory
+to your shell's PATH. It supports zsh, Bash, fish, sh and ksh. If you already
+have an `mm` command, the installer keeps it and you can use `major-metal`.
+
+Open a new terminal to pick up the change, or run the activation command
+printed by the installer. For zsh and Bash, use
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -32,8 +37,10 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### Start the server
 
+`mm serve` and `major-metal serve` start the same server.
+
 ```sh
-major-metal serve
+mm serve
 ```
 
 With the default port, check readiness from another terminal.
@@ -190,7 +197,7 @@ version tags. The workflow uploads a build artifact for each successful run.
 GPU and full-model tests use local fixtures and run separately.
 
 To publish a release, tag a tested commit with the CLI version prefixed by
-`v` (for example, `v0.1.0`) and push the tag. After verifying the version and
+`v` (for example, `v0.1.1`) and push the tag. After verifying the version and
 checksums, CI publishes the `aarch64-apple-darwin` CLI, its SHA-256 file and
 `install.sh` to [GitHub Releases](https://github.com/antstanley/major-metal/releases).
 To test the release locally, run `sh scripts/package.sh` then
