@@ -136,11 +136,14 @@ impl KvCache {
         }
         self.index_completed(c.model)?;
         let needed_tokens = (self.tokens.len() as u64 + 1).next_multiple_of(KV_GROW_STEP_TOKENS);
+        let prefix_tokens = self.prefix.as_ref().map_or(0, |p| p.count);
         let max_cap = self
             .config
             .max_context_tokens
             .0
+            .saturating_sub(prefix_tokens)
             .next_multiple_of(KV_GROW_STEP_TOKENS);
+        assert!(max_cap >= needed_tokens);
         let max_swa_tokens = max_cap.min(KV_SWA_WINDOW_TOKENS);
         let max_full_tokens = if self.config.kv_disk_spill {
             max_cap.min(SPARSE_PAGE_TOKENS)
@@ -553,5 +556,39 @@ mod tests {
             Lane::new(&w2, fresh, Tokens(64)),
             Err(Error::Provenance)
         ));
+    }
+
+    #[test]
+    fn geometric_growth_respects_attached_prefix_suffix_cap() {
+        let gpu = Arc::new(CountingGpu::default());
+        let w = bind_weights(gpu.clone(), ModelId::generate(&SystemIds));
+        let cfg = KvCacheConfig {
+            kv_mode: KvMode::WhtKv4,
+            max_context_tokens: Tokens(4096),
+            kv_disk_spill: false,
+        };
+        let mut kv = KvCache::new(&w, cfg).unwrap();
+        let dummy = allocate(&w, 16).unwrap();
+        let prefix = SharedPrefix {
+            full: dummy.clone(),
+            swa: dummy,
+            count: 3520, // Remaining suffix capacity is exactly 576 tokens (9 * 64).
+            tail: 1024,
+            history: vec![0u8; usize::try_from(3 * CONV_FRAME_BYTES).unwrap()].into(),
+            mode: KvMode::WhtKv4,
+            owner: w.manifest.id,
+        };
+        kv.attach(&w, &prefix).unwrap();
+
+        let mut c = Commands::new(&w).unwrap();
+        for step in [64, 128, 256, 512] {
+            kv.tokens.resize(step, 1);
+            kv.grow(&mut c).unwrap();
+        }
+        let row_full = 8 * 16 * KvMode::WhtKv4.row_bytes();
+        let row_swa = 40 * 16 * KvMode::WhtKv4.row_bytes();
+        // Crossing 512 must cap at the remaining suffix budget (576), never doubling to 1024.
+        assert_eq!(kv.full.extent_bytes.0, 576 * row_full);
+        assert_eq!(kv.swa.extent_bytes.0, 576 * row_swa);
     }
 }

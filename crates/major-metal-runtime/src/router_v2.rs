@@ -137,7 +137,7 @@ impl IndexBuilder {
             .ok_or(Error::InvalidConfig)?
             .filename
             .clone();
-        if !self.added.insert(note) {
+        if self.added.contains(&note) {
             return Err(Error::Limit);
         }
         self.region(note, &name, None)?;
@@ -172,6 +172,8 @@ impl IndexBuilder {
         if size > 0 {
             self.region(note, &passage, None)?
         }
+        let inserted = self.added.insert(note);
+        assert!(inserted);
         assert!(size <= ROUTER_PASSAGE_CHARS_MAX);
         assert!(self.added.len() <= self.tables.notes.len());
         Ok(())
@@ -199,25 +201,31 @@ impl IndexBuilder {
             return Ok(());
         }
         let table = &mut self.tables;
-        self.total += tf.len();
-        if self.total > TOTAL_POSTINGS_MAX || table.regions.len() >= ITEMS_MAX {
+        let next_total = self.total.checked_add(tf.len()).ok_or(Error::Limit)?;
+        if next_total > TOTAL_POSTINGS_MAX || table.regions.len() >= ITEMS_MAX {
+            return Err(Error::Limit);
+        }
+        let mut new_terms = 0usize;
+        let mut next_term_bytes = self.term_bytes;
+        for term in tf.keys() {
+            if !table.postings.contains_key(term) {
+                // Reject oversized dictionaries before mutating postings or counters.
+                let bytes = term.len() as u64;
+                next_term_bytes = next_term_bytes.checked_add(bytes).ok_or(Error::Limit)?;
+                if next_term_bytes > IRX_BYTES_MAX || bytes > STRING_BYTES_MAX as u64 {
+                    return Err(Error::Limit);
+                }
+                new_terms += 1;
+            }
+        }
+        if table.postings.len().saturating_add(new_terms) > ITEMS_MAX {
             return Err(Error::Limit);
         }
         let id = u32::try_from(table.regions.len())?;
+        self.total = next_total;
+        self.term_bytes = next_term_bytes;
         for (term, n) in tf {
-            let entry = table.postings.entry(term);
-            if let std::collections::btree_map::Entry::Vacant(v) = &entry {
-                // Reject oversized dictionaries while building, before encoding a full index.
-                let bytes = v.key().len() as u64;
-                self.term_bytes = self.term_bytes.checked_add(bytes).ok_or(Error::Limit)?;
-                if self.term_bytes > IRX_BYTES_MAX || bytes > STRING_BYTES_MAX as u64 {
-                    return Err(Error::Limit);
-                }
-            }
-            entry.or_default().push((id, n))
-        }
-        if table.postings.len() > ITEMS_MAX {
-            return Err(Error::Limit);
+            table.postings.entry(term).or_default().push((id, n));
         }
         table.regions.push(Region {
             note,

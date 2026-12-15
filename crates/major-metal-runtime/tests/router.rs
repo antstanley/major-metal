@@ -165,4 +165,12 @@ fn out_of_bounds_note_does_not_corrupt_builder() {
     b2.add(0, "valid zero").unwrap();
     b2.add(1, "valid one").unwrap();
     assert!(b2.finish("demo").is_ok());
+
+    // Failing mid-note inside region() (UTF-8 word > STRING_BYTES_MAX bytes within one passage)
+    // must NOT mark the note as added.
+    let mut b3 = make();
+    let oversized = "é".repeat(STRING_BYTES_MAX / 2 + 1);
+    assert_eq!(b3.add(0, &format!("prefix {oversized}")), Err(Error::Limit));
+    b3.add(1, "valid one").unwrap();
+    assert_eq!(b3.finish("demo"), Err(Error::Missing));
 }

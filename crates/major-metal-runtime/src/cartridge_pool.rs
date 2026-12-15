@@ -301,6 +301,8 @@ impl CardCache {
 struct Inner {
     files: HashMap<String, (Arc<Loaded>, u64)>,
     file_seq: u64,
+    shed_gen: u64,
+    cache_gen: u64,
     lru: LruCache,
     cards: CardCache,
     slabs: Vec<SlabBuffers>,
@@ -311,6 +313,7 @@ impl Inner {
         self.file_seq
     }
     fn forget(&mut self, id: CartridgeId) {
+        self.cache_gen = self.cache_gen.wrapping_add(1);
         self.lru.forget(id);
         self.cards.forget(id);
         self.files.retain(|_, (v, _)| v.layout.header().id != id);
@@ -378,6 +381,8 @@ impl CartridgePool {
     }
     pub fn shed(&self) -> Result<Bytes> {
         let mut inner = self.inner.lock().map_err(|_| Error::Busy)?;
+        inner.shed_gen = inner.shed_gen.wrapping_add(1);
+        inner.cache_gen = inner.cache_gen.wrapping_add(1);
         let before = inner.lru.clear();
         inner.cards.clear();
         inner.slabs.clear();
@@ -391,12 +396,14 @@ impl CartridgePool {
         id: CartridgeId,
         digest: [u8; 32],
         local_offset: u64,
-    ) -> Option<Arc<PageCardData>> {
-        self.inner
-            .lock()
-            .ok()?
-            .cards
-            .get(&(id, digest, local_offset))
+    ) -> (Option<Arc<PageCardData>>, u64) {
+        let Ok(inner) = self.inner.lock() else {
+            return (None, 0);
+        };
+        (
+            inner.cards.get(&(id, digest, local_offset)),
+            inner.cache_gen,
+        )
     }
     pub(crate) fn cache_card(
         &self,
@@ -404,18 +411,29 @@ impl CartridgePool {
         digest: [u8; 32],
         local_offset: u64,
         card: Arc<PageCardData>,
+        expected_gen: u64,
     ) {
-        if let Ok(mut inner) = self.inner.lock() {
+        if let Ok(mut inner) = self.inner.lock()
+            && inner.cache_gen == expected_gen
+        {
             inner.cards.insert((id, digest, local_offset), card);
         }
     }
-    pub(crate) fn take_slab(&self, owner: ModelId) -> Option<SlabBuffers> {
-        let mut inner = self.inner.lock().ok()?;
-        let idx = inner.slabs.iter().position(|b| b.owner == owner)?;
-        Some(inner.slabs.swap_remove(idx))
+    pub(crate) fn take_slab(&self, owner: ModelId) -> (Option<SlabBuffers>, u64) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return (None, 0);
+        };
+        let shed_gen = inner.shed_gen;
+        let bufs = inner
+            .slabs
+            .iter()
+            .position(|b| b.owner == owner)
+            .map(|idx| inner.slabs.swap_remove(idx));
+        (bufs, shed_gen)
     }
-    pub(crate) fn return_slab(&self, bufs: SlabBuffers) {
+    pub(crate) fn return_slab(&self, bufs: SlabBuffers, expected_shed_gen: u64) {
         if let Ok(mut inner) = self.inner.lock()
+            && inner.shed_gen == expected_shed_gen
             && inner.slabs.len() < BATCH_LANES_MAX as usize
         {
             inner.slabs.push(bufs);
@@ -475,21 +493,30 @@ impl CartridgePool {
         misses: &AtomicU64,
     ) -> Result<Arc<Vec<u8>>> {
         let id = f.layout.header().id;
-        {
+        let epoch = {
             let mut inner = self.inner.lock().map_err(|_| Error::Busy)?;
             if let Some(block) = inner.lru.get(id, pos) {
                 return Ok(block);
             }
-        }
+            inner.cache_gen
+        };
         let len = BLOCK_BYTES.min(f.reader.len_bytes().0 - pos);
         if len > budget {
             return Err(Error::Limit);
         }
         let mut bytes = vec![0; usize::try_from(len)?];
-        f.reader.read_slice_uncached(Bytes(pos), &mut bytes)?;
+        if let Err(e) = f.reader.read_slice_uncached(Bytes(pos), &mut bytes) {
+            if let Ok(mut inner) = self.inner.lock() {
+                inner.forget(id);
+            }
+            return Err(e.into());
+        }
         misses.fetch_add(1, Ordering::Relaxed);
         let block = Arc::new(bytes);
         let mut inner = self.inner.lock().map_err(|_| Error::Busy)?;
+        if inner.cache_gen != epoch {
+            return Ok(block);
+        }
         inner.lru.insert(id, pos, block, budget)
     }
     fn read(&self, f: &Loaded, offset: u64, mut dst: &mut [u8], misses: &AtomicU64) -> Result<()> {
@@ -958,28 +985,161 @@ mod tests {
         let id = CartridgeId::generate(&SystemIds);
         let page = vec![0u8; 128 * 128 * 68];
         let card = Arc::new(PageCardData::compute(&page, KvMode::WhtKv4, pool.sparse).unwrap());
-        pool.cache_card(id, [7; 32], 0, card);
-        assert!(pool.cached_card(id, [7; 32], 0).is_some());
+        let (_, epoch) = pool.cached_card(id, [7; 32], 0);
+        pool.cache_card(id, [7; 32], 0, card.clone(), epoch);
+        assert!(pool.cached_card(id, [7; 32], 0).0.is_some());
 
         let owner = ModelId::generate(&SystemIds);
-        pool.return_slab(SlabBuffers {
-            owner,
-            slots: Vec::new(),
-            staging: None,
-            scratch: vec![1; 16],
-            staged: vec![2; 16],
-        });
-        assert!(pool.take_slab(owner).is_some());
-        pool.return_slab(SlabBuffers {
-            owner,
-            slots: Vec::new(),
-            staging: None,
-            scratch: vec![1; 16],
-            staged: vec![2; 16],
-        });
+        let (_, shed_epoch) = pool.take_slab(owner);
+        pool.return_slab(
+            SlabBuffers {
+                owner,
+                slots: Vec::new(),
+                staging: None,
+                scratch: vec![1; 16],
+                staged: vec![2; 16],
+            },
+            shed_epoch,
+        );
+        assert!(pool.take_slab(owner).0.is_some());
+        pool.return_slab(
+            SlabBuffers {
+                owner,
+                slots: Vec::new(),
+                staging: None,
+                scratch: vec![1; 16],
+                staged: vec![2; 16],
+            },
+            shed_epoch,
+        );
 
         assert_eq!(pool.shed().unwrap(), Bytes(0));
-        assert!(pool.cached_card(id, [7; 32], 0).is_none());
-        assert!(pool.take_slab(owner).is_none());
+        assert!(pool.cached_card(id, [7; 32], 0).0.is_none());
+        assert!(pool.take_slab(owner).0.is_none());
+
+        // Pre-shed generations must not re-populate cards or slabs after shed().
+        pool.cache_card(id, [7; 32], 0, card, epoch);
+        assert!(pool.cached_card(id, [7; 32], 0).0.is_none());
+        pool.return_slab(
+            SlabBuffers {
+                owner,
+                slots: Vec::new(),
+                staging: None,
+                scratch: vec![1; 16],
+                staged: vec![2; 16],
+            },
+            shed_epoch,
+        );
+        assert!(pool.take_slab(owner).0.is_none());
+    }
+
+    #[test]
+    fn concurrent_shed_blocks_stale_block_reinsertion() {
+        use std::sync::Barrier;
+
+        struct BlockingReader {
+            data: Arc<[u8]>,
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            armed: Arc<AtomicBool>,
+        }
+        impl CartridgeReader for BlockingReader {
+            fn len_bytes(&self) -> Bytes {
+                Bytes(self.data.len() as u64)
+            }
+            fn read_slice_uncached(
+                &self,
+                at: Bytes,
+                out: &mut [u8],
+            ) -> std::result::Result<(), StoreError> {
+                if !out.is_empty() && self.armed.swap(false, Ordering::AcqRel) {
+                    self.entered.wait();
+                    self.release.wait();
+                }
+                let r = at
+                    .range(Bytes(out.len() as u64), self.len_bytes())
+                    .map_err(|_| StoreError::Bounds)?;
+                out.copy_from_slice(&self.data[r]);
+                Ok(())
+            }
+        }
+        struct BlockingStore {
+            data: Arc<[u8]>,
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            armed: Arc<AtomicBool>,
+        }
+        impl CartridgeStore for BlockingStore {
+            fn open(&self, _: &str) -> std::result::Result<Box<dyn CartridgeReader>, StoreError> {
+                Ok(Box::new(BlockingReader {
+                    data: self.data.clone(),
+                    entered: self.entered.clone(),
+                    release: self.release.clone(),
+                    armed: self.armed.clone(),
+                }))
+            }
+        }
+
+        let layout = Ikv::new(KvMode::WhtKv4, Tokens(1), Tokens(1), 0, "a", [3; 32]).unwrap();
+        let mut f = std::io::Cursor::new(Vec::new());
+        layout
+            .write(&mut f, |s, _, data| {
+                data.fill(if s == Section::Full { 9 } else { 0 });
+                Ok(())
+            })
+            .unwrap();
+        let data: Arc<[u8]> = Arc::from(f.into_inner());
+        let chunks = vec![Chunk {
+            file: "a.ikv".into(),
+            label: "a".into(),
+            digest: digest(&data),
+        }];
+        let notes = vec![irx::Note {
+            filename: "a.md".into(),
+            chunk: 0,
+        }];
+        let mut builder = IndexBuilder::new(chunks, notes).unwrap();
+        builder.add(0, "alpha").unwrap();
+        let router = Router::load(&builder.finish("shed").unwrap()).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let armed = Arc::new(AtomicBool::new(false));
+        let store = Arc::new(BlockingStore {
+            data,
+            entered: entered.clone(),
+            release: release.clone(),
+            armed: armed.clone(),
+        });
+        let cfg = ChunkPoolConfig {
+            ikv_dir: "dir".into(),
+            router_index_path: "idx".into(),
+            anchor_chunk_label: None,
+            top_chunks: 1,
+            max_active_tokens: Tokens(4),
+            ram_budget_bytes: Bytes(2 * MIB),
+            paged_slab_enabled: true,
+            slab_pages: Pages(64),
+            far_v_u3: true,
+            preload_chunks: false,
+        };
+        let sparse = SparseIndexConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let pool = CartridgePool::new(cfg, router, store, [3; 32], KvMode::WhtKv4, sparse).unwrap();
+        let set = pool.select("alpha", Tokens(1)).unwrap();
+        armed.store(true, Ordering::Release);
+
+        let reader_thread = std::thread::spawn(move || {
+            let mut row = vec![0u8; 8704];
+            set.rows(0, &mut row).unwrap();
+            row[0]
+        });
+        entered.wait();
+        assert_eq!(pool.shed().unwrap(), Bytes(0));
+        release.wait();
+        assert_eq!(reader_thread.join().unwrap(), 9);
+        // The block whose read started before shed() must not be re-inserted into LRU after shed().
+        assert_eq!(pool.inner.lock().unwrap().lru.used, 0);
     }
 }

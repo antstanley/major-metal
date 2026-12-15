@@ -150,6 +150,7 @@ enum Backing {
 pub(crate) struct Slab {
     backing: Backing,
     owner: ModelId,
+    pool_shed_gen: u64,
     layout: Layout,
     slots: Vec<(B, B)>,
     source: B,
@@ -174,13 +175,16 @@ impl Drop for Slab {
                     )
                 })
                 .unwrap_or_default();
-            active.pool.return_slab(SlabBuffers {
-                owner: self.owner,
-                slots,
-                staging,
-                scratch,
-                staged,
-            });
+            active.pool.return_slab(
+                SlabBuffers {
+                    owner: self.owner,
+                    slots,
+                    staging,
+                    scratch,
+                    staged,
+                },
+                self.pool_shed_gen,
+            );
         }
     }
 }
@@ -226,10 +230,21 @@ impl Slab {
         let tags = table_bytes(cfg.slab_pages.0 + SLAB_RESERVED_PAGES);
         let size = slot_bytes(row, cfg.slab_pages.0, cfg.far_v_u3);
         let zeros = vec![0u8; usize::try_from(tags)?];
-        let pooled = match &backing {
+        let (pooled, pool_shed_gen) = match &backing {
             Backing::Pool(active) => active.pool.take_slab(w.manifest.id),
-            Backing::Spill(_, _) => None,
+            Backing::Spill(_, _) => (None, 0),
         };
+        let pooled = pooled.filter(|bufs| {
+            bufs.slots.len() == GLOBAL_SLOTS as usize
+                && bufs
+                    .slots
+                    .iter()
+                    .all(|(s, t)| s.extent_bytes.0 == size && t.extent_bytes.0 == tags)
+                && bufs
+                    .staging
+                    .as_ref()
+                    .is_none_or(|s| s.extent_bytes.0 == POOL_STAGING_RING_BYTES)
+        });
         let (slots, source, staging_scratch) = if let Some(bufs) = pooled {
             for (_, t) in &bufs.slots {
                 w.gpu.write_shared(&t.handle, Bytes(0), &zeros)?;
@@ -269,6 +284,7 @@ impl Slab {
         Ok(Self {
             backing,
             owner: w.manifest.id,
+            pool_shed_gen,
             layout: cfg,
             slots,
             source,
@@ -542,15 +558,17 @@ impl ActiveSet {
                 if i + SPARSE_PAGE_TOKENS <= self.count {
                     if self.pool.sparse.enabled {
                         let single = self.single_chunk_page(i);
-                        let card = if let Some((id, digest, local)) = single
-                            && let Some(hit) = self.pool.cached_card(id, digest, local)
-                        {
+                        let lookup = single
+                            .map(|(id, digest, local)| self.pool.cached_card(id, digest, local));
+                        let card = if let Some((Some(hit), _)) = lookup {
                             hit
                         } else {
                             let computed =
                                 Arc::new(PageCardData::compute(&page, mode, self.pool.sparse)?);
-                            if let Some((id, digest, local)) = single {
-                                self.pool.cache_card(id, digest, local, computed.clone());
+                            if let (Some((id, digest, local)), Some((_, epoch))) = (single, lookup)
+                            {
+                                self.pool
+                                    .cache_card(id, digest, local, computed.clone(), epoch);
                             }
                             computed
                         };
@@ -567,9 +585,9 @@ impl ActiveSet {
                 for p in 0..npages {
                     let first = p * SPARSE_PAGE_TOKENS;
                     let single = self.single_chunk_page(first);
-                    if let Some((id, digest, local)) = single
-                        && let Some(hit) = self.pool.cached_card(id, digest, local)
-                    {
+                    let lookup =
+                        single.map(|(id, digest, local)| self.pool.cached_card(id, digest, local));
+                    if let Some((Some(hit), _)) = lookup {
                         page_cards.push(hit);
                         continue;
                     }
@@ -578,8 +596,9 @@ impl ActiveSet {
                     }
                     self.rows(first, &mut page)?;
                     let computed = Arc::new(PageCardData::compute(&page, mode, self.pool.sparse)?);
-                    if let Some((id, digest, local)) = single {
-                        self.pool.cache_card(id, digest, local, computed.clone());
+                    if let (Some((id, digest, local)), Some((_, epoch))) = (single, lookup) {
+                        self.pool
+                            .cache_card(id, digest, local, computed.clone(), epoch);
                     }
                     page_cards.push(computed);
                 }
