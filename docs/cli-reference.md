@@ -12,7 +12,7 @@ mm <COMMAND> [OPTIONS]
 | Option | What It Does |
 | --- | --- |
 | `-h`, `--help` | Prints help for the CLI or any subcommand (for example, `mm serve --help`). |
-| `-V`, `--version` | Prints the installed version (for example, `major-metal 0.1.3`). |
+| `-V`, `--version` | Prints the installed version (for example, `major-metal 0.1.4`). |
 
 ## Environment Variables
 
