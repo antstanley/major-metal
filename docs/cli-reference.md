@@ -213,7 +213,7 @@ mm serve -m "$MODEL" -c 4096 --kv4 --ikv .local/chunks/survey.ikv
 mm serve --bind 0.0.0.0:8080 --allow-remote
 ```
 
-See [Server Configuration & HTTP API](server-and-api.md) for all endpoints and TOML keys.
+See [Configuration File Reference](config-reference.md) for all TOML keys and [Server Configuration & HTTP API](server-and-api.md) for all HTTP endpoints.
 
 ---
 

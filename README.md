@@ -97,7 +97,8 @@ Full end-user guides and references live in [`docs/`](docs/README.md):
 
 - **[Getting Started](docs/getting-started.md)** — Installation, `mm init`, first chat/run, and first server call.
 - **[CLI Command Reference](docs/cli-reference.md)** — Complete reference for `init`, `run`, `chat`, `serve`, `serve-pool`, `bench`, `pack`, and `check`, including every flag, default, range, conflict rule, and environment variable.
-- **[Server Configuration & HTTP API](docs/server-and-api.md)** — `server.toml` / `config.toml` format, precedence rules, OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), `/generate`, `/health`, `/info`, SSE streaming, tool calling, limits, and error codes.
+- **[Configuration File Reference](docs/config-reference.md)** — Complete reference for `server.toml` / `~/.config/major-metal/config.toml` keys, types, path resolution, CLI override rules, and annotated `serve` / `serve-pool` examples.
+- **[Server Configuration & HTTP API](docs/server-and-api.md)** — OpenAI-compatible endpoints (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), `/generate`, `/health`, `/info`, SSE streaming, tool calling, limits, and error codes.
 - **[Memory, Sparse Attention & Cartridges](docs/memory-and-cartridges.md)** — Fitting models in unified memory, KV4/KV8/FP16/disk-spill modes, sparse attention, packing `.ikv` prefixes, running routed `serve-pool` macro-RAG, and troubleshooting.
 - **[Validation & Parity Testing](docs/validation.md)** — Portable tests, Apple Silicon GPU tests, and CPU oracle parity checks.
 

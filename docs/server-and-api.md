@@ -27,6 +27,8 @@ bind = "127.0.0.1:8080"
 - **Discovery (`serve` only):** When neither `--config` nor `--model` is supplied, `serve` checks `./server.toml` first and then `~/.config/major-metal/config.toml`. Passing `-m`/`--model` without `--config` skips automatic discovery. `serve-pool` requires `--config FILE` explicitly if you want TOML configuration.
 - **Forbidden keys:** `allow_remote`, `config`, `help`, and `version` are rejected in TOML files. Remote access can only be enabled on the command line via `--allow-remote`.
 
+See the **[Configuration File Reference](config-reference.md)** for every supported TOML key, type, valid range, conflict matrix, and annotated `serve` / `serve-pool` examples.
+
 ---
 
 ## Diagnostics & Discovery Endpoints
