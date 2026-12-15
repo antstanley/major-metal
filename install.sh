@@ -73,6 +73,64 @@ install_cli() {
     stage=
 }
 
+# A relative symlink follows binary upgrades and also works in scripts.
+install_shortcut() {
+    shortcut=$HOME/.local/bin/mm
+    if [ -L "$shortcut" ]; then
+        case "$(readlink "$shortcut")" in
+            major-metal|"$bin") return ;;
+        esac
+    fi
+    if [ -e "$shortcut" ] || [ -L "$shortcut" ] || command -v mm >/dev/null 2>&1; then
+        printf 'Keeping the existing mm command. Use major-metal instead.\n' >&2
+        return
+    fi
+    ln -s major-metal "$shortcut"
+    printf 'Installed mm as a shortcut for major-metal.\n'
+}
+
+# Keep existing startup files intact, including ones without a trailing newline.
+add_path() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        if [ ! -f "$1" ] || [ ! -r "$1" ] || [ ! -w "$1" ]; then
+            printf 'Cannot update %s. Add %s to PATH manually.\n' "$1" "$HOME/.local/bin" >&2
+            return
+        fi
+        if grep -Fqx -e "$path_line" -e "$activate" "$1"; then return; fi
+    fi
+    mkdir -p "${1%/*}"
+    printf '\n# major-metal\n%s\n' "$path_line" >> "$1"
+    printf 'Configured PATH in %s\n' "$1"
+}
+
+# A piped installer runs under sh. SHELL identifies the user's login shell.
+# shellcheck disable=SC2016
+configure_path() {
+    activate='export PATH="$HOME/.local/bin:$PATH"'
+    path_line='case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) '"$activate"' ;; esac'
+    set_model='MODEL='
+    case "${SHELL:-/bin/zsh}" in
+        */zsh) add_path "${ZDOTDIR:-$HOME}/.zshrc" ;;
+        */bash)
+            # Bash reads only the first available login file. Do not mask an existing one.
+            login=$HOME/.bash_profile
+            for file in "$login" "$HOME/.bash_login" "$HOME/.profile"; do
+                if [ -f "$file" ]; then login=$file; break; fi
+            done
+            add_path "$login"
+            add_path "$HOME/.bashrc"
+            ;;
+        */fish)
+            activate='fish_add_path "$HOME/.local/bin"'
+            path_line=$activate
+            set_model='set MODEL '
+            add_path "${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+            ;;
+        */sh|*/ksh) add_path "$HOME/.profile" ;;
+        *) printf 'Add %s to PATH in your shell settings.\n' "$HOME/.local/bin" >&2 ;;
+    esac
+}
+
 choose_model() {
     models=$HOME/.local/share/major-metal/models
     model=$models/Majorana-1-1.5bpw.gguf
@@ -139,8 +197,8 @@ configure() {
 # The examples must expand variables in the caller's shell.
 # shellcheck disable=SC2016
 instructions() {
-    printf '\nRun these commands in your terminal. Add the export to your shell profile to keep it.\n'
-    printf '%s\n' '  export PATH="$HOME/.local/bin:$PATH"'
+    printf '\nOpen a new terminal or run this in the current one.\n'
+    printf '  %s\n' "$activate"
     printf '\nStart the server with your settings\n'
     printf '%s\n' '  major-metal serve --config "$HOME/.config/major-metal/config.toml"'
     if [ -n "$port" ]; then printf '  # http://127.0.0.1:%s\n' "$port"; fi
@@ -149,11 +207,11 @@ instructions() {
         options="-c $context"
         if [ "$cache" != fp16 ]; then options="$options --$cache"; fi
         quoted=$(printf '%s\n' "$model" | sed "s/'/'\\\\''/g")
-        printf "  MODEL='%s'\n" "$quoted"
     else
         options=--kv4
-        printf '%s\n' '  MODEL="/path/to/your/model.gguf"'
+        quoted=/path/to/your/model.gguf
     fi
+    printf "  %s'%s'\n" "$set_model" "$quoted"
     printf '  major-metal run -m "$MODEL" %s --greedy -p "Hello" -n 16\n' "$options"
     printf '  major-metal chat -m "$MODEL" %s --effort none\n' "$options"
     printf '  major-metal --help\n'
@@ -173,6 +231,8 @@ main() {
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     install_cli
+    install_shortcut
+    configure_path
     configure
     instructions
 }

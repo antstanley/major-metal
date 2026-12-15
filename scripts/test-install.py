@@ -30,9 +30,11 @@ esac
 """
 
 
-def install(home, answers, corrupt=False, expect=0):
+def install(home, answers, corrupt=False, expect=0, shell="/bin/zsh", **settings):
     env = dict(os.environ, HOME=str(home), DIST=str(DIST), ASSET=ASSET,
                CORRUPT="1" if corrupt else "", PATH=f"{home}:/usr/bin:/bin")
+    env.update(SHELL=shell, ZDOTDIR=str(home), XDG_CONFIG_HOME=str(home / ".config"))
+    env.update(settings)
     pid, master = pty.fork()
     if pid == 0:
         os.execve("/bin/sh", ["sh", "-c", 'cat "$DIST/install.sh" | /bin/sh'], env)
@@ -85,6 +87,76 @@ class InstallTest(unittest.TestCase):
         self.assertIn("Keeping", install(self.home, "\n"))
         self.assertEqual(self.config.read_text(), "preserve me\n")
 
+    def check_commands(self, shell, **settings):
+        env = dict(HOME=str(self.home), SHELL=shell, PATH="/usr/bin:/bin", **settings)
+        result = subprocess.run(
+            [shell, "-ic", 'command -v mm && mm --version && major-metal --version'],
+            cwd=self.home, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+            text=True, check=True, timeout=10)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[0], str(self.binary.with_name("mm")))
+        self.assertEqual(lines[1], lines[2])
+        self.assertTrue(lines[1].startswith("major-metal "))
+
+    def test_zsh_shortcut_and_path_survive_upgrade(self):
+        dotdir = self.home / "shell settings"
+        dotdir.mkdir()
+        profile = dotdir / ".zshrc"
+        profile.write_text("# keep this")
+        install(self.home, "\n" * 6, ZDOTDIR=str(dotdir))
+        shortcut = self.binary.with_name("mm")
+        self.assertEqual(os.readlink(shortcut), "major-metal")
+        original = profile.read_text()
+        self.assertTrue(original.startswith("# keep this\n"))
+        install(self.home, "\n", ZDOTDIR=str(dotdir))
+        self.assertEqual(profile.read_text(), original)
+        self.check_commands("/bin/zsh", ZDOTDIR=str(dotdir))
+
+    def test_bash_preserves_existing_login_profile(self):
+        profile = self.home / ".profile"
+        profile.write_text("# keep this\n")
+        install(self.home, "\n" * 6, shell="/bin/bash")
+        self.assertFalse((self.home / ".bash_profile").exists())
+        self.assertIn(".local/bin", profile.read_text())
+        self.check_commands("/bin/bash")
+        path = subprocess.check_output(
+            ["/bin/bash", "-c", '. "$HOME/.profile"; . "$HOME/.bashrc"; echo "$PATH"'],
+            env=dict(HOME=str(self.home), PATH="/bin:/usr/bin"), text=True)
+        self.assertEqual(path.strip().split(":").count(str(self.binary.parent)), 1)
+
+    def test_existing_shortcut_is_preserved(self):
+        shortcut = self.binary.with_name("mm")
+        shortcut.parent.mkdir(parents=True)
+        shortcut.symlink_to("other-command")
+        output = install(self.home, "\n" * 6)
+        self.assertIn("Keeping the existing mm", output)
+        self.assertEqual(os.readlink(shortcut), "other-command")
+        self.assertTrue(self.binary.is_file())
+
+    def test_existing_mm_elsewhere_on_path_is_not_shadowed(self):
+        other = self.home / "mm"
+        other.write_text("#!/bin/sh\nexit 1\n")
+        other.chmod(0o755)
+        output = install(self.home, "\n" * 6)
+        self.assertIn("Keeping the existing mm", output)
+        self.assertFalse(self.binary.with_name("mm").exists())
+
+    def test_fish_uses_its_own_startup_file(self):
+        output = install(self.home, "\n" * 6, shell="/opt/homebrew/bin/fish")
+        self.assertIn("set MODEL '", output)
+        install(self.home, "\n", shell="/opt/homebrew/bin/fish")
+        profile = self.home / ".config/fish/config.fish"
+        self.assertEqual(profile.read_text().count('fish_add_path "$HOME/.local/bin"'), 1)
+        self.assertFalse((self.home / ".zshrc").exists())
+
+    def test_existing_path_export_is_preserved(self):
+        profile = self.home / ".zshrc"
+        original = 'export PATH="$HOME/.local/bin:$PATH"\n'
+        profile.write_text(original)
+        install(self.home, "\n" * 6)
+        self.assertEqual(profile.read_text(), original)
+        self.check_commands("/bin/zsh")
+
     def test_custom_path_and_invalid_answers(self):
         path = r"""~/my "weights"\file's.gguf"""
         answers = f"n\n{path}\n0\n9090\nbad\n2048\n17\n2\nbad\nkv8\n"
@@ -121,6 +193,7 @@ class InstallTest(unittest.TestCase):
         self.assertIn("SHA-256 mismatch", install(self.home, "", corrupt=True, expect=1))
         self.assertEqual(list(self.binary.parent.iterdir()), [self.binary])
         self.assertEqual(self.binary.read_bytes(), b"original")
+        self.assertFalse((self.home / ".zshrc").exists())
 
     def test_corrupt_model_is_never_installed(self):
         self.assertIn("SHA-256 mismatch", install(self.home, "y\n", expect=1))
