@@ -88,9 +88,11 @@ kernel void k_trellis_wdec_fp16(device half *out [[buffer(0)]],
     constant Args &a [[buffer(7)]], uint row [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     if (!valid_codes(d, a)) { return; }
-    for (uint k = lane; k < a.width; k += 32) {
-        float v = trellis_weight(codes + d[2], d, gamma, lut, rbs, a, row, k);
-        out[row * a.width + k] = half(v * gain[0]);
+    Quad q = locate_quad(d[0], d[1], row, lane * 4);
+    device half4 *dst = (device half4 *)(out + row * a.width);
+    for (uint k = lane * 4; k < a.width; k += MM_SIMD * 4) {
+        float4 v = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, row, k, q);
+        dst[k / 4] = half4(v * gain[0]);
     }
 }
 
@@ -152,17 +154,23 @@ kernel void k_trellis_mm_moe_tiled(device float *out [[buffer(0)]],
     device const uint *d = desc + 8 * m;
     if (!valid_codes(d, a)) { return; }
     device const half *gamma = scales + m * ((a.width + a.height) / 16);
+    // Each lane fills two groups of four weights in a transposed 16x16 tile.
+    uint row = g.x * 16 + lane % 16;
+    uint col = (lane / 16) * 4;
+    Quad lo = locate_quad(d[0], d[1], row, col);
+    Quad hi = locate_quad(d[0], d[1], row, col + 8);
     threadgroup Tile tile;
     Accumulator acc;
     clear_tile(tile, acc, lane);
     for (uint k = 0; k < a.width; k += 16) {
-        for (uint i = lane; i < 256; i += 32) {
-            uint r = i / 16;
-            if (r < 8) {
-                tile.x[i] = r < n ? half(x[rows[r] * a.width + k + i % 16]) : half(0);
-            }
-            tile.w[i] = half(trellis_weight(codes + d[2], d, gamma, lut, rbs, a, g.x * 16 + i % 16,
-                k + r));
+        float4 first = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, row, k + col, lo);
+        float4 last = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, row, k + col + 8, hi);
+        for (uint j = 0; j < 4; j++) {
+            uint r = col + j;
+            uint i = r * 16 + lane % 16;
+            tile.x[i] = r < n ? half(x[rows[r] * a.width + k + lane % 16]) : half(0);
+            tile.w[i] = half(first[j]);
+            tile.w[i + 128] = half(last[j]);
         }
         product(tile, acc);
     }

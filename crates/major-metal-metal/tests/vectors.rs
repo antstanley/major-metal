@@ -3,6 +3,9 @@
 use major_metal_core::{abi::Args, limits::*, ports::*, *};
 use major_metal_metal::Metal;
 
+#[path = "vectors/trellis.rs"]
+mod trellis;
+
 fn buf(g: &Metal, bytes: &[u8]) -> BufferBinding {
     let len = Bytes(bytes.len() as u64);
     let handle = g.alloc_shared(len).unwrap();
