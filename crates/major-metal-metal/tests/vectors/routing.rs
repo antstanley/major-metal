@@ -32,7 +32,7 @@ fn expert_ties_and_unbiased_weights() {
         logits[id] = i as f32 - 3.;
     }
     let result = run(floats(&g, logits), floats(&g, bias));
-    assert_eq!(result[..8], winners.map(|i| i as u32));
+    assert_eq!(result[..8], winners.map(|i| u32::try_from(i).unwrap()));
     let weights = winners.map(|i| 1. / (1. + (-logits[i]).exp()));
     let sum = weights.iter().sum::<f32>();
     for (p, &got) in weights.iter().zip(&result[8..]) {
@@ -85,7 +85,7 @@ fn expert_tiles_cover_cross_lane_matches_and_singletons() {
     let output = words(&g, launch(&g, "k_trellis_mm_moe_tiled", a, &inputs));
     assert_eq!(output.len(), 140 * 16);
     for (i, row) in output.as_chunks::<16>().0.iter().enumerate() {
-        let gain = 2 * ids[i / 2] + (i % 2) as u32 + 1;
+        let gain = 2 * ids[i / 2] + u32::try_from(i % 2).unwrap() + 1;
         let expected = 16. * (i + 1) as f32 * gain as f32;
         assert_eq!(*row, [expected.to_bits(); 16], "row {i}");
     }

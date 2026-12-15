@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used)]
 use major_metal_core::{limits::*, ports::*, *};
 use major_metal_metal::{MemoryProbe, Metal, open_mmap};
 fn binding(handle: &BufferHandle, n: u64) -> BufferBinding {

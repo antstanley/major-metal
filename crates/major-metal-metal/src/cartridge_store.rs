@@ -76,6 +76,9 @@ impl CartridgeReader for Reader {
         let range = offset
             .range(Bytes(out.len() as u64), self.len_bytes())
             .map_err(|_| StoreError::Bounds)?;
+        if out.is_empty() {
+            return self.verify();
+        }
         self.verify()?;
         assert_eq!(out.len(), range.len());
         assert!(range.end as u64 <= self.original.len());
@@ -144,17 +147,44 @@ impl SpillFile for Spill {
         Ok(())
     }
 }
-#[test]
-fn uncached_append_only() {
-    let mut file = spill_file().unwrap();
-    let page = vec![7; 16384];
-    file.append(Bytes(0), &page).unwrap();
-    assert_eq!(file.append(Bytes(0), &page), Err(StoreError::Bounds));
-    let mut buf = [0; 32];
-    assert!(
-        file.read_slice_uncached(file.len_bytes(), &mut buf)
-            .is_err()
-    );
-    file.read_slice_uncached(Bytes(8), &mut buf).unwrap();
-    assert_eq!(buf, [7; 32]);
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn uncached_append_only() {
+        let mut file = spill_file().unwrap();
+        let page = vec![7; 16384];
+        file.append(Bytes(0), &page).unwrap();
+        assert_eq!(file.append(Bytes(0), &page), Err(StoreError::Bounds));
+        let mut buf = [0; 32];
+        assert!(
+            file.read_slice_uncached(file.len_bytes(), &mut buf)
+                .is_err()
+        );
+        file.read_slice_uncached(Bytes(8), &mut buf).unwrap();
+        assert_eq!(buf, [7; 32]);
+    }
+
+    #[test]
+    fn empty_slice_read_verifies_and_detects_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk");
+        std::fs::write(&path, b"abcd").unwrap();
+        let store = ApfsStore(dir.path().into());
+        let reader = store.open("chunk").unwrap();
+        assert_eq!(reader.read_slice_uncached(Bytes(0), &mut []), Ok(()));
+        assert_eq!(reader.read_slice_uncached(Bytes(4), &mut []), Ok(()));
+        assert_eq!(
+            reader.read_slice_uncached(Bytes(5), &mut []),
+            Err(StoreError::Bounds)
+        );
+        // Replacing the underlying file must still invalidate zero-length reads.
+        std::fs::write(&path, b"wxyz!").unwrap();
+        assert_eq!(
+            reader.read_slice_uncached(Bytes(0), &mut []),
+            Err(StoreError::Changed)
+        );
+    }
 }

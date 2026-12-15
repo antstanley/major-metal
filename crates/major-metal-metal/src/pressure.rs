@@ -8,6 +8,7 @@ use major_metal_core::{
     ports::{MemoryPressureObserver, MemoryPressureState as State},
 };
 use std::{
+    io::Write,
     sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
@@ -77,8 +78,9 @@ impl MemoryPressureObserver for Pressure {
         let registration = RcBlock::new(move || {
             first(current());
             // A closed receiver means subscription timed out and the source was cancelled.
+            // Ignore stderr write errors because panicking across a GCD FFI block aborts.
             if tx.send(()).is_err() {
-                eprintln!("pressure registration timed out")
+                let _ = writeln!(std::io::stderr(), "pressure registration timed out");
             }
         });
         let event = RcBlock::new(move || {
@@ -100,6 +102,13 @@ impl MemoryPressureObserver for Pressure {
             .is_err()
         {
             source.cancel();
+            // Clear the timed-out source if still installed so subsequent subscribe() calls
+            // can retry instead of remaining permanently locked out.
+            if let Ok(mut guard) = self.source.lock()
+                && guard.as_ref().is_some_and(|s| Arc::ptr_eq(s, &source))
+            {
+                *guard = None;
+            }
             return Err(CoreError::Pressure);
         }
         Ok(())
@@ -107,6 +116,7 @@ impl MemoryPressureObserver for Pressure {
 }
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     fn strongest_notification_wins() {

@@ -1,18 +1,36 @@
-use crate::{Metal, Object, Result};
-use major_metal_core::{Milliseconds, limits::*, ports::*};
+use crate::{Metal, Object, Result, buffer::Allocation, compiler::PipelineInfo};
+use major_metal_core::{
+    Milliseconds,
+    abi::{ARG_BYTES, Args, Signature},
+    limits::*,
+    ports::*,
+};
+use objc2::rc::autoreleasepool;
 use objc2_metal::*;
-use std::{sync::Arc, time::Instant};
+use std::{
+    io::Write,
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
+
 const DISPATCHES_MAX: usize = 65536;
+const SLOTS_MAX: usize = METAL_BUFFER_BINDINGS_MAX as usize;
+const OUTPUT: u64 = 1;
+const UNIFORM: u64 = 2;
+
+type ResolvedSlots<'a> = [Option<(&'a Object<dyn MTLBuffer>, usize)>; SLOTS_MAX];
 
 pub(crate) struct Batch {
     command: Object<dyn MTLCommandBuffer>,
     encoder: Option<Object<dyn MTLComputeCommandEncoder>>,
     handles: Vec<BufferHandle>,
     started: Option<Instant>,
+    draining: bool,
     dispatches: usize,
 }
-// SAFETY: No encoder or command escapes Batch. The device mutex serializes every
-// encoder call, submission and wait. Metal command buffers have no thread affinity.
+// SAFETY: No encoder or command escapes Batch except `command` cloned for unlocked
+// waitUntilCompleted while `draining` prevents concurrent drains. Metal command buffers
+// have no thread affinity.
 unsafe impl Send for Batch {}
 impl Batch {
     pub fn new(command: Object<dyn MTLCommandBuffer>) -> Result<Self> {
@@ -24,6 +42,7 @@ impl Batch {
             encoder: Some(encoder),
             handles: Vec::new(),
             started: None,
+            draining: false,
             dispatches: 0,
         })
     }
@@ -49,28 +68,46 @@ impl Batch {
         self.command.commit();
         Ok(())
     }
-    pub fn drain(&mut self) -> Result<Milliseconds> {
-        let start = self.started.take().ok_or(BackendError::Command)?;
-        self.command.waitUntilCompleted();
+    pub fn begin_drain(&mut self) -> Result<(Object<dyn MTLCommandBuffer>, Instant)> {
+        if self.draining {
+            return Err(BackendError::Command);
+        }
+        let started = self.started.ok_or(BackendError::Command)?;
+        assert!(self.encoder.is_none());
+        assert!(!self.draining);
+        self.draining = true;
+        Ok((self.command.clone(), started))
+    }
+    pub fn finish_drain(&mut self, started: Instant) -> Result<Milliseconds> {
+        assert!(self.draining);
+        assert!(self.encoder.is_none());
+        self.started = None;
         if self.command.status() != MTLCommandBufferStatus::Completed
             || self.command.error().is_some()
         {
-            eprintln!("Metal command failure {:?}", self.command.error());
+            // Ignore stderr write errors because a closed pipe must never panic
+            // after GPU completion or poison the device batch registry.
+            let _ = writeln!(
+                std::io::stderr(),
+                "Metal command failure {:?}",
+                self.command.error()
+            );
             return Err(BackendError::Command);
         }
-        assert!(self.encoder.is_none());
         assert!(self.started.is_none());
-        Ok(Milliseconds(start.elapsed().as_secs_f64() * 1000.))
+        Ok(Milliseconds(started.elapsed().as_secs_f64() * 1000.))
     }
 }
 impl Drop for Batch {
     fn drop(&mut self) {
-        if let Some(enc) = self.encoder.take() {
-            enc.endEncoding();
-        }
-        if self.started.is_some() {
-            self.command.waitUntilCompleted();
-        }
+        autoreleasepool(|_| {
+            if let Some(enc) = self.encoder.take() {
+                enc.endEncoding();
+            }
+            if self.started.is_some() && !self.draining {
+                self.command.waitUntilCompleted();
+            }
+        });
     }
 }
 
@@ -81,19 +118,22 @@ fn size(d: [u32; 3]) -> MTLSize {
         depth: d[2] as usize,
     }
 }
-use major_metal_core::abi::{ARG_BYTES, Args, Signature};
-use std::sync::atomic::Ordering;
 
-const OUTPUT: u64 = 1;
-const UNIFORM: u64 = 2;
 impl Metal {
-    fn signature(&self, p: &KernelDispatchPlan, b: &[BufferBinding]) -> Result<Signature> {
+    fn signature<'a>(
+        &self,
+        p: &KernelDispatchPlan,
+        b: &'a [BufferBinding],
+    ) -> Result<(Signature, Option<&'a Allocation>)> {
         if p.kernel_name == "k_argmax" {
-            return Ok(Signature {
-                grid: [32, 1, 1],
-                threads: [32, 1, 1],
-                bytes: vec![4, 4 * VOCAB as u64],
-            });
+            return Ok((
+                Signature {
+                    grid: [32, 1, 1],
+                    threads: [32, 1, 1],
+                    bytes: vec![4, 4 * VOCAB as u64],
+                },
+                None,
+            ));
         }
         let last = b.last().ok_or(BackendError::Binding)?;
         let a = self.allocation(&last.handle)?;
@@ -105,7 +145,6 @@ impl Metal {
         {
             return Err(BackendError::Binding);
         }
-        a.access.store(UNIFORM, Ordering::Relaxed);
         let range = last
             .offset_bytes
             .range(last.extent_bytes, a.logical)
@@ -123,15 +162,20 @@ impl Metal {
                 .cast::<[u8; 64]>()
                 .read_unaligned()
         };
-        Args::read(&bytes).signature(&p.kernel_name)
+        let sig = Args::read(&bytes).signature(&p.kernel_name)?;
+        Ok((sig, Some(a)))
     }
-    fn validate(&self, p: &KernelDispatchPlan, b: &[BufferBinding]) -> Result<()> {
+    fn validate<'a>(
+        &self,
+        p: &KernelDispatchPlan,
+        b: &'a [BufferBinding],
+    ) -> Result<Option<&'a Allocation>> {
         if p.buffer_binding_count > METAL_BUFFER_BINDINGS_MAX
             || p.buffer_binding_count as usize != b.len()
         {
             return Err(BackendError::Binding);
         }
-        let shape = self.signature(p, b)?;
+        let (shape, uniform) = self.signature(p, b)?;
         if b.len() != shape.bytes.len() {
             return Err(BackendError::Binding);
         }
@@ -148,27 +192,78 @@ impl Metal {
         }
         assert!(!b.is_empty());
         assert!(!p.threadgroup_size.contains(&0));
-        Ok(())
+        Ok(uniform)
     }
-    fn check_slots(&self, b: &[BufferBinding]) -> Result<()> {
+    fn check_grid_limits(
+        &self,
+        pipeline: &PipelineInfo,
+        p: &KernelDispatchPlan,
+    ) -> Result<MTLSize> {
+        let threads = size(p.threadgroup_size);
+        let limits = self.max_threads_per_tg;
+        let total_threads = threads
+            .width
+            .checked_mul(threads.height)
+            .and_then(|v| v.checked_mul(threads.depth))
+            .ok_or(BackendError::Grid)?;
+        let max_mem = self
+            .device
+            .max_threadgroup_memory_bytes
+            .0
+            .min(METAL_THREADGROUP_BYTES_MAX);
+        if threads.width > limits.width
+            || threads.height > limits.height
+            || threads.depth > limits.depth
+            || total_threads > pipeline.max_total_threads
+            || pipeline
+                .static_tg_mem_bytes
+                .checked_add(p.threadgroup_memory_bytes.0)
+                .is_none_or(|n| n > max_mem)
+        {
+            return Err(BackendError::Grid);
+        }
+        assert!(!p.grid_size.contains(&0));
+        assert!(pipeline.static_tg_mem_bytes <= max_mem);
+        Ok(threads)
+    }
+    fn resolve_slots<'a>(
+        &self,
+        b: &'a [BufferBinding],
+        has_uniform: bool,
+    ) -> Result<(ResolvedSlots<'a>, &'a Allocation)> {
+        assert!(!b.is_empty());
+        assert!(b.len() <= SLOTS_MAX);
+        if has_uniform && Arc::ptr_eq(&b[0].handle.0, &b[b.len() - 1].handle.0) {
+            return Err(BackendError::Binding);
+        }
+        let mut resolved: ResolvedSlots<'a> = [None; SLOTS_MAX];
+        let output = &b[0];
+        let output_alloc = self.allocation(&output.handle)?;
+        let output_range = output
+            .offset_bytes
+            .range(output.extent_bytes, output_alloc.logical)
+            .map_err(|_| BackendError::Bounds)?;
         for (i, slot) in b.iter().enumerate() {
             let a = self.allocation(&slot.handle)?;
-            slot.offset_bytes
+            let range = slot
+                .offset_bytes
                 .range(slot.extent_bytes, a.logical)
                 .map_err(|_| BackendError::Bounds)?;
             if i == 0 && (a.mapping.is_some() || a.access.load(Ordering::Relaxed) == UNIFORM) {
                 return Err(BackendError::Binding);
             }
-            if i > 0 && Arc::ptr_eq(&b[0].handle.0, &slot.handle.0) {
-                let output = &b[0];
-                if output.offset_bytes.0 < slot.offset_bytes.0 + slot.extent_bytes.0
-                    && slot.offset_bytes.0 < output.offset_bytes.0 + output.extent_bytes.0
-                {
-                    return Err(BackendError::Binding);
-                }
+            if i > 0
+                && Arc::ptr_eq(&output.handle.0, &slot.handle.0)
+                && output_range.start < range.end
+                && range.start < output_range.end
+            {
+                return Err(BackendError::Binding);
             }
+            let (view, start) = a.resolve(slot)?;
+            assert!(start < view.length());
+            resolved[i] = Some((view, start));
         }
-        Ok(())
+        Ok((resolved, output_alloc))
     }
     pub(crate) fn encode(
         &self,
@@ -176,7 +271,7 @@ impl Metal {
         p: &KernelDispatchPlan,
         b: &[BufferBinding],
     ) -> Result<()> {
-        self.validate(p, b)?;
+        let uniform = self.validate(p, b)?;
         if batch.dispatches >= DISPATCHES_MAX {
             return Err(BackendError::Busy);
         }
@@ -185,38 +280,20 @@ impl Metal {
             .get(p.kernel_name.as_str())
             .ok_or(BackendError::Binding)?;
         let enc = batch.encoder.as_ref().ok_or(BackendError::Command)?;
-        let threads = size(p.threadgroup_size);
-        let limits = self.gpu.maxThreadsPerThreadgroup();
-        let memory = pipeline.staticThreadgroupMemoryLength() as u64;
-        let max = self
-            .device
-            .max_threadgroup_memory_bytes
-            .0
-            .min(METAL_THREADGROUP_BYTES_MAX);
-        if threads.width > limits.width
-            || threads.height > limits.height
-            || threads.depth > limits.depth
-            || threads.width * threads.height * threads.depth
-                > pipeline.maxTotalThreadsPerThreadgroup()
-            || memory
-                .checked_add(p.threadgroup_memory_bytes.0)
-                .is_none_or(|n| n > max)
-        {
-            return Err(BackendError::Grid);
+        let threads = self.check_grid_limits(pipeline, p)?;
+        let (resolved, output_alloc) = self.resolve_slots(b, uniform.is_some())?;
+        // All validation and resolution succeeded; commit access tags and Metal state infallibly.
+        output_alloc.access.store(OUTPUT, Ordering::Relaxed);
+        if let Some(uniform_alloc) = uniform {
+            uniform_alloc.access.store(UNIFORM, Ordering::Relaxed);
         }
-        self.check_slots(b)?;
-        assert!(!p.grid_size.contains(&0));
-        assert!(memory <= max);
-        self.allocation(&b[0].handle)?
-            .access
-            .store(OUTPUT, Ordering::Relaxed);
-        enc.setComputePipelineState(pipeline);
-        for (i, slot) in b.iter().enumerate() {
-            let a = self.allocation(&slot.handle)?;
-            let (view, start) = a.resolve(slot)?;
+        enc.setComputePipelineState(&pipeline.state);
+        for (i, slot) in resolved.iter().take(b.len()).enumerate() {
+            let Some((view, start)) = *slot else {
+                unreachable!("all validated bindings are resolved before encoding");
+            };
             assert!(start < view.length());
-            assert!(i < METAL_BUFFER_BINDINGS_MAX as usize);
-            batch.handles.push(slot.handle.clone());
+            assert!(i < SLOTS_MAX);
             // SAFETY: All slots have validated signature, ownership, range, rights and alignment.
             // The registry retains every resource until discard or command completion.
             unsafe {
@@ -224,6 +301,11 @@ impl Metal {
             }
         }
         enc.dispatchThreads_threadsPerThreadgroup(size(p.grid_size), threads);
+        for slot in b {
+            if !batch.contains(&slot.handle) {
+                batch.handles.push(slot.handle.clone());
+            }
+        }
         batch.dispatches += 1;
         Ok(())
     }

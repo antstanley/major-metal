@@ -1,7 +1,10 @@
 use crate::{Object, Result, device::Metal, mmap::Mapping};
+use block2::RcBlock;
 use major_metal_core::{Bytes, ports::*};
+use objc2::rc::autoreleasepool;
 use objc2_metal::*;
 use std::{
+    ffi::c_void,
     ptr::NonNull,
     sync::{
         Arc,
@@ -55,78 +58,90 @@ impl Metal {
         Bytes(self.live.load(Ordering::Acquire))
     }
     pub(crate) fn shared(&self, logical: Bytes) -> Result<BufferHandle> {
-        if logical.0 > self.gpu.maxBufferLength() as u64 {
-            return Err(BackendError::Allocation);
-        }
-        let charge = self.reserve(logical)?;
-        let len = usize::try_from(charge.bytes).map_err(|_| BackendError::Bounds)?;
-        let raw = self
-            .gpu
-            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
-            .ok_or(BackendError::Allocation)?;
-        assert_eq!(raw.length(), len);
-        assert!(logical.0 <= charge.bytes);
-        Ok(BufferHandle(Arc::new(Allocation {
-            raw,
-            mapping: None,
-            windows: Vec::new(),
-            logical,
-            owner: self.owner,
-            access: AtomicU64::new(0),
-            charge,
-        })))
+        autoreleasepool(|_| {
+            if logical.0 > self.gpu.maxBufferLength() as u64 {
+                return Err(BackendError::Allocation);
+            }
+            let charge = self.reserve(logical)?;
+            let len = usize::try_from(charge.bytes).map_err(|_| BackendError::Bounds)?;
+            let raw = self
+                .gpu
+                .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+                .ok_or(BackendError::Allocation)?;
+            assert_eq!(raw.length(), len);
+            assert!(logical.0 <= charge.bytes);
+            Ok(BufferHandle(Arc::new(Allocation {
+                raw,
+                mapping: None,
+                windows: Vec::new(),
+                logical,
+                owner: self.owner,
+                access: AtomicU64::new(0),
+                charge,
+            })))
+        })
     }
     pub(crate) fn wrap(&self, file: Arc<dyn MappedFile>, starts: &[u64]) -> Result<BufferHandle> {
-        let backing = (&*file as &dyn std::any::Any)
-            .downcast_ref::<Mapping>()
-            .ok_or(BackendError::Mapping)?;
-        let logical = backing.len_bytes();
-        let charge = self.reserve(logical)?;
-        let page = self.device.page_size_bytes;
-        let len = usize::try_from(charge.bytes).map_err(|_| BackendError::Bounds)?;
-        let ptr = NonNull::new(backing.data.as_ptr().cast_mut()).ok_or(BackendError::Mapping)?;
-        if page != backing.page_size_bytes()
-            || !ptr.addr().get().is_multiple_of(page as usize)
-            || !len.is_multiple_of(page as usize)
-        {
-            return Err(BackendError::Mapping);
-        }
-        assert!(len >= backing.data.len());
-        assert!(len - backing.data.len() < page as usize);
-        let max = self.gpu.maxBufferLength();
-        let page = page as usize;
-        let ranges = segments(starts, max, len, page)?;
-        let view = |start: usize, size: usize| -> Result<Object<dyn MTLBuffer>> {
-            assert!(start.is_multiple_of(page));
-            assert!(size <= len - start);
-            // SAFETY: Darwin backs each page of this private, unlinked APFS clone.
-            // The last view may include page padding. Logical bounds exclude it
-            // from every access. All read-only views drop before their mapping.
-            unsafe {
-                self.gpu
-                    .newBufferWithBytesNoCopy_length_options_deallocator(
-                        ptr.add(start).cast(),
-                        size,
-                        MTLResourceOptions::StorageModeShared,
-                        None,
-                    )
+        autoreleasepool(|_| {
+            let backing = (&*file as &dyn std::any::Any)
+                .downcast_ref::<Mapping>()
+                .ok_or(BackendError::Mapping)?;
+            let logical = backing.len_bytes();
+            let charge = self.reserve(logical)?;
+            let page = self.device.page_size_bytes;
+            let len = usize::try_from(charge.bytes).map_err(|_| BackendError::Bounds)?;
+            let ptr =
+                NonNull::new(backing.data.as_ptr().cast_mut()).ok_or(BackendError::Mapping)?;
+            if page != backing.page_size_bytes()
+                || !ptr.addr().get().is_multiple_of(page as usize)
+                || !len.is_multiple_of(page as usize)
+            {
+                return Err(BackendError::Mapping);
             }
-            .ok_or(BackendError::Mapping)
-        };
-        let raw = view(0, ranges[0].1)?;
-        let mut windows = Vec::new();
-        for &(start, n) in &ranges[1..] {
-            windows.push((start, view(start, n)?));
-        }
-        Ok(BufferHandle(Arc::new(Allocation {
-            raw,
-            mapping: Some(file),
-            windows,
-            logical,
-            owner: self.owner,
-            access: AtomicU64::new(0),
-            charge,
-        })))
+            assert!(len >= backing.data.len());
+            assert!(len - backing.data.len() < page as usize);
+            let max = self.gpu.maxBufferLength();
+            let page = page as usize;
+            let ranges = segments(starts, max, len, page)?;
+            // Capture a cloned Arc<dyn MappedFile> inside the Metal deallocator block so
+            // the backing mmap stays alive until Metal releases every no-copy MTLBuffer.
+            let hold = file.clone();
+            let dealloc = RcBlock::new(move |_ptr: NonNull<c_void>, _len: usize| {
+                let _keep = &hold;
+            });
+            let view = |start: usize, size: usize| -> Result<Object<dyn MTLBuffer>> {
+                assert!(start.is_multiple_of(page));
+                assert!(size <= len - start);
+                // SAFETY: Darwin backs each page of this private, unlinked APFS clone.
+                // The last view may include page padding excluded by logical bounds.
+                // Metal copies and retains `dealloc`, which owns a Send + Sync Arc to
+                // the mapping until every no-copy buffer has been deallocated.
+                unsafe {
+                    self.gpu
+                        .newBufferWithBytesNoCopy_length_options_deallocator(
+                            ptr.add(start).cast(),
+                            size,
+                            MTLResourceOptions::StorageModeShared,
+                            Some(&dealloc),
+                        )
+                }
+                .ok_or(BackendError::Mapping)
+            };
+            let raw = view(0, ranges[0].1)?;
+            let mut windows = Vec::new();
+            for &(start, n) in &ranges[1..] {
+                windows.push((start, view(start, n)?));
+            }
+            Ok(BufferHandle(Arc::new(Allocation {
+                raw,
+                mapping: Some(file),
+                windows,
+                logical,
+                owner: self.owner,
+                access: AtomicU64::new(0),
+                charge,
+            })))
+        })
     }
     pub(crate) fn allocation<'a>(&self, h: &'a BufferHandle) -> Result<&'a Allocation> {
         let a =
@@ -162,6 +177,11 @@ impl Metal {
         }
         if let Some(file) = &a.mapping {
             if let Transfer::Read(dst) = transfer {
+                // Mapped files are immutable and unlinked, so concurrent GPU reads are
+                // safe once the conflict check passes; release the lock before copying.
+                drop(batches);
+                assert_eq!(range.len(), dst.len());
+                assert!(range.end <= file.as_slice().len());
                 dst.copy_from_slice(&file.as_slice()[range]);
                 return Ok(());
             }

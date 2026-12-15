@@ -8,6 +8,11 @@ license.workspace = true
 [lints.rust]
 unsafe_code = "deny"
 
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+cast_possible_truncation = "deny"
+
 [dependencies]
 objc2 = "0.6"
 objc2-metal = "0.3"
