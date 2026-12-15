@@ -169,6 +169,45 @@ fn quoted(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
+fn fish_quoted(path: &Path) -> String {
+    let escaped = path
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'");
+    format!("'{escaped}'")
+}
+
+fn shell_quoted(path: &Path, is_fish: bool) -> String {
+    if is_fish {
+        fish_quoted(path)
+    } else {
+        quoted(path)
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+fn same_path(a: &Path, b: &Path) -> Result<bool> {
+    let a_abs = normalize_path(&std::path::absolute(a)?);
+    let b_abs = normalize_path(&std::path::absolute(b)?);
+    Ok(a_abs == b_abs)
+}
+
 fn instructions(config: &Path, model: &Path, settings: &Settings) {
     let mode = match settings.cache.kv_mode {
         KvMode::WhtKv4 => " --kv4",
@@ -177,15 +216,15 @@ fn instructions(config: &Path, model: &Path, settings: &Settings) {
     };
     let context = settings.cache.max_context_tokens.0;
     let options = format!("-c {context}{mode}");
+    let is_fish = env::var("SHELL").is_ok_and(|s| s.ends_with("/fish"));
     println!("\nStart the server at http://127.0.0.1:{}", settings.port);
-    println!("  major-metal serve --config {}", quoted(config));
+    println!(
+        "  major-metal serve --config {}",
+        shell_quoted(config, is_fish)
+    );
     println!("\nOr use the CLI directly");
-    let set = if env::var("SHELL").is_ok_and(|s| s.ends_with("/fish")) {
-        "set MODEL "
-    } else {
-        "MODEL="
-    };
-    println!("  {set}{}", quoted(model));
+    let set = if is_fish { "set MODEL " } else { "MODEL=" };
+    println!("  {set}{}", shell_quoted(model, is_fish));
     println!("  major-metal run -m \"$MODEL\" {options} --greedy -p \"Hello\" -n 16");
     println!("  major-metal chat -m \"$MODEL\" {options} --effort none");
 }
@@ -198,15 +237,19 @@ pub fn run(config: Option<PathBuf>) -> Result<()> {
     let path = config.unwrap_or_else(|| server_config::user_config(&home));
     let replace = regular_file(&path)?;
     if replace && !confirm(&format!("Replace {} and choose a model?", path.display()))? {
+        let is_fish = env::var("SHELL").is_ok_and(|s| s.ends_with("/fish"));
         println!("Keeping {}", path.display());
-        println!("  major-metal serve --config {}", quoted(&path));
+        println!(
+            "  major-metal serve --config {}",
+            shell_quoted(&path, is_fish)
+        );
         return Ok(());
     }
     println!("Choose server settings to estimate memory for each model.");
     println!("Press Enter to accept each default. No model is downloaded by default.\n");
     let mut settings = Settings::prompt()?;
     let model = choose_model(&home, &mut settings)?;
-    if std::path::absolute(&path)? == model {
+    if same_path(&path, &model)? {
         return Err("Choose separate paths for the config and GGUF.".into());
     }
     let doc = settings.document(&model)?;
@@ -266,5 +309,22 @@ mod tests {
             assert_eq!(network.lanes, 2);
             assert_eq!(network.bind.to_string(), "127.0.0.1:9090");
         }
+    }
+
+    #[test]
+    fn path_normalization_catches_parent_and_current_dir_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("model.gguf");
+        let aliased = dir.path().join("sub/.././model.gguf");
+        assert!(same_path(&target, &aliased).unwrap());
+        let other = dir.path().join("sub/../other.gguf");
+        assert!(!same_path(&target, &other).unwrap());
+    }
+
+    #[test]
+    fn fish_quoting_escapes_backslashes_and_single_quotes() {
+        let path = Path::new(r#"/tmp/my "weights"\file's.gguf"#);
+        assert_eq!(quoted(path), r#"'/tmp/my "weights"\file'\''s.gguf'"#);
+        assert_eq!(fish_quoted(path), r#"'/tmp/my "weights"\\file\'s.gguf'"#);
     }
 }

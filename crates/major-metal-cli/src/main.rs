@@ -16,7 +16,7 @@ use cli::{Cli, CliSubcommand::*};
 use load::App;
 use major_metal_core::{limits::*, *};
 use major_metal_runtime::{Request, SamplingParams};
-use major_metal_text::{Effort, Reply};
+use major_metal_text::{Effort, Reply, Utf8Stream};
 use std::io::{self, BufRead, Read, Write};
 type Result<T> = std::result::Result<T, error::CliError>;
 fn main() -> std::process::ExitCode {
@@ -135,20 +135,37 @@ fn run(
     };
     let mut out = io::stdout().lock();
     let mut tokens = Vec::new();
-    app.lane()?.generate(request, |event| {
+    let mut stream = Utf8Stream::new();
+    let g = app.lane()?.generate(request, |event| {
         if let Some(id) = event {
             if effort.is_none() {
                 let Ok(bytes) = tok.piece(id) else {
                     return false;
                 };
-                return out.write_all(bytes).and_then(|()| out.flush()).is_ok();
+                let chunk = stream.push(bytes);
+                if chunk.is_empty() {
+                    return true;
+                }
+                return out
+                    .write_all(chunk.as_bytes())
+                    .and_then(|()| out.flush())
+                    .is_ok();
             }
             tokens.push(id)
         }
         true
     })?;
     if effort.is_some() {
-        write!(out, "{}", Reply::parse(tok, &tokens)?.text)?
+        write!(
+            out,
+            "{}",
+            Reply::parse_lossy(tok, &tokens, "run", !g.stopped)?.text
+        )?;
+    } else {
+        let tail = stream.finish();
+        if !tail.is_empty() {
+            out.write_all(tail.as_bytes())?;
+        }
     }
     writeln!(out)?;
     Ok(())
@@ -171,7 +188,7 @@ fn chat(
         })
         .collect();
     let mut stdin = io::stdin().lock();
-    for _ in 0..app.config.max_context_tokens.0 {
+    for turn in 0..app.config.max_context_tokens.0 {
         eprint!("> ");
         let mut line = String::new();
         let n = stdin
@@ -202,11 +219,11 @@ fn chat(
             stops: &app.stops(),
         };
         let mut result = Vec::new();
-        lane.generate(request, |id| {
+        let g = lane.generate(request, |id| {
             result.extend(id);
             true
         })?;
-        let reply = Reply::parse(tok, &result)?;
+        let reply = Reply::parse_lossy(tok, &result, &format!("t{turn}"), !g.stopped)?;
         if !hide && !reply.thinking.is_empty() {
             println!("{}", reply.thinking)
         }

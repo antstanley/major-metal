@@ -121,3 +121,53 @@ fn size_limit_is_inclusive() {
     let err = configured("serve", &text, &[]).err().unwrap();
     assert!(err.to_string().contains("64 KiB"));
 }
+
+#[test]
+fn kv_disk_spill_and_cache_modes_override_full_conflict_set() {
+    let Serve { model, .. } = configured(
+        "serve",
+        "model='file.gguf'\nkv4=true\nikv='prefix.ikv'",
+        &["--sparse", "--kv-disk-spill"],
+    )
+    .unwrap()
+    .command
+    else {
+        panic!("expected serve")
+    };
+    assert!(model.kv_disk_spill);
+    assert!(model.sparse.sparse);
+    assert!(!model.kv4);
+    assert!(model.ikv.is_none());
+
+    for (extra, expect_kv4, expect_kv8, expect_ikv) in [
+        (&["--kv4"][..], true, false, false),
+        (&["--kv8"][..], false, true, false),
+        (&["--ikv", "notes.ikv"][..], false, false, true),
+    ] {
+        let Serve { model, .. } = configured(
+            "serve",
+            "model='file.gguf'\nsparse=true\nkv_disk_spill=true",
+            extra,
+        )
+        .unwrap()
+        .command
+        else {
+            panic!("expected serve")
+        };
+        assert!(!model.kv_disk_spill);
+        assert_eq!(model.kv4, expect_kv4);
+        assert_eq!(model.kv8, expect_kv8);
+        assert_eq!(model.ikv.is_some(), expect_ikv);
+    }
+}
+
+#[test]
+fn help_forwards_to_unmutated_cli() {
+    for sub in ["serve", "serve-pool"] {
+        let args: Vec<OsString> = vec!["mm".into(), sub.into(), "--help".into()];
+        let via_config = parse(args.clone()).err().unwrap();
+        let direct = Cli::try_parse_from(args).err().unwrap();
+        assert_eq!(via_config.kind(), ErrorKind::DisplayHelp);
+        assert_eq!(via_config.to_string(), direct.to_string());
+    }
+}

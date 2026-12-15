@@ -79,7 +79,7 @@ fn verify(
     let mut buf = vec![0; usize::try_from(MIB)?];
     tmp.read_exact(&mut buf[..HEADER_SIZE])?;
     let len = tmp.as_file().metadata()?.len();
-    let mut verifier = IkvVerifier::start(
+    let mut verifier = IkvVerifier::start_without_digest(
         &buf[..HEADER_SIZE],
         major_metal_core::Bytes(len),
         fingerprint,

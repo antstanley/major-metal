@@ -69,7 +69,7 @@ add_path() {
             printf 'Cannot update %s. Add %s to PATH manually.\n' "$1" "$HOME/.local/bin" >&2
             return
         fi
-        if grep -Fqx -e "$path_line" -e "$activate" "$1"; then return; fi
+        if grep -Fqx -e "$path_line" -e "$activate" -- "$1"; then return; fi
     fi
     mkdir -p "${1%/*}"
     printf '\n# major-metal\n%s\n' "$path_line" >> "$1"
@@ -107,7 +107,6 @@ main() {
     case "${HOME:-}" in /*) ;; *) fail "An absolute HOME directory is required." ;; esac
     # Keep the CLI prompts on the terminal when stdin contains this script.
     ( : </dev/tty ) 2>/dev/null || fail "Run the installer in an interactive terminal."
-    exec 3</dev/tty
     bin=$HOME/.local/bin/major-metal
     stage=
     trap cleanup EXIT
@@ -117,7 +116,7 @@ main() {
     configure_path
     printf '\nOpen a new terminal or run this in the current one.\n'
     printf '  %s\n\n' "$activate"
-    "$bin" init <&3
+    "$bin" init </dev/tty
 }
 
 main

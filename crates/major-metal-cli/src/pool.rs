@@ -21,6 +21,7 @@ pub struct Setup {
     config: ChunkPoolConfig,
     options: Pool,
     index: Option<(File, u64)>,
+    source: Option<[u8; 32]>,
 }
 impl Setup {
     pub fn new(options: Pool, model: &Model) -> Result<Self> {
@@ -49,6 +50,7 @@ impl Setup {
             config,
             options,
             index: None,
+            source: None,
         })
     }
     pub fn prepare(
@@ -60,7 +62,9 @@ impl Setup {
         if let Some(dir) = &self.options.build_index {
             // The builder is gone before the GPU, cache and HTTP listener are created.
             MemoryBudget::plan(device, manifest, &build_reservations())?;
-            build(&self.options, dir, ikv::digest(model))?;
+            let source = ikv::digest(model);
+            self.source = Some(source);
+            build(&self.options, dir, source)?;
         }
         let file = File::open(&self.options.router_index)?;
         let meta = file.metadata()?;
@@ -112,7 +116,7 @@ impl Setup {
         Ok(())
     }
     pub fn open(self, app: &App) -> Result<Arc<CartridgePool>> {
-        let source = app.weights.fingerprint();
+        let source = self.source.unwrap_or_else(|| app.weights.fingerprint());
         let (mut file, len) = self.index.ok_or("router index not prepared")?;
         let mut bytes = vec![0; usize::try_from(len)?];
         file.read_exact(&mut bytes)?;
@@ -164,11 +168,11 @@ fn build(opts: &Pool, dir: &std::path::Path, source: [u8; 32]) -> Result<()> {
             .and_then(|p| p.to_str())
             .ok_or("invalid filename")?;
         let view = open_mmap(path).map_err(rt::Error::from)?;
-        let layout = ikv::Ikv::verify(view.as_slice(), &source)?;
+        let (layout, digest) = ikv::Ikv::verify_with_digest(view.as_slice(), &source)?;
         chunks.push(Chunk {
             label: layout.header().label.clone(),
             file: file.into(),
-            digest: ikv::digest(view.as_slice()),
+            digest,
         });
         let p = dir.join(file).with_extension("md");
         let filename = p

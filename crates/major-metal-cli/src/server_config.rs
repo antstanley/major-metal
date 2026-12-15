@@ -30,7 +30,13 @@ pub fn parse(mut args: Vec<OsString>) -> Result<Cli, Error> {
         .cloned()
         .ok_or_else(|| Error::raw(ErrorKind::InvalidSubcommand, "unknown server"))?
         .mut_args(|a| a.required(false).requires(Resettable::Reset));
-    let flags = server.try_get_matches_from_mut(&args[1..])?;
+    let flags = match server.try_get_matches_from_mut(&args[1..]) {
+        Ok(flags) => flags,
+        Err(e) if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) => {
+            return Cli::try_parse_from(args);
+        }
+        Err(e) => return Err(e),
+    };
     let file = match flags.get_one::<PathBuf>("config") {
         Some(path) => path.clone(),
         None if name == "serve" && !flags.contains_id("model") => default_config(),
@@ -116,13 +122,23 @@ fn options(
         let Some(value) = option(file, arg, item)? else {
             continue;
         };
-        if explicit(key) || (matches!(key, "kv4" | "kv8") && (explicit("kv4") || explicit("kv8"))) {
+        if explicit(key) || conflicts_with_cli(key, explicit) {
             continue;
         }
         args.push(value);
     }
     assert!(args.len() <= server.get_arguments().count());
     Ok(args)
+}
+
+fn conflicts_with_cli(key: &str, explicit: impl Fn(&str) -> bool) -> bool {
+    match key {
+        "kv4" => explicit("kv8") || explicit("kv_disk_spill"),
+        "kv8" => explicit("kv4") || explicit("kv_disk_spill"),
+        "kv_disk_spill" => explicit("kv4") || explicit("kv8") || explicit("ikv"),
+        "ikv" => explicit("kv_disk_spill"),
+        _ => false,
+    }
 }
 
 fn option(file: &Path, arg: &Arg, item: &Item) -> Result<Option<OsString>, Error> {

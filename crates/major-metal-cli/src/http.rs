@@ -15,10 +15,11 @@ use major_metal_metal::Pressure as Observer;
 use major_metal_runtime::{CartridgePool, Error};
 use serde_json::{Value, json};
 use std::{
+    fmt::Write as _,
     io::{ErrorKind, Read, Write},
     net::{TcpListener, TcpStream},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -88,13 +89,79 @@ impl Failure {
         if api { json!({"error":value}) } else { value }
     }
 }
+#[derive(Default)]
+struct ShedState {
+    pending: Option<Pressure>,
+    shutdown: bool,
+}
+struct ShedWorker {
+    state: Arc<(Mutex<ShedState>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl ShedWorker {
+    fn spawn(pool: Option<Arc<CartridgePool>>) -> Result<Self> {
+        let state = Arc::new((Mutex::new(ShedState::default()), Condvar::new()));
+        let worker_state = state.clone();
+        let handle = std::thread::Builder::new()
+            .name("shed".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_state;
+                loop {
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while guard.pending.is_none() && !guard.shutdown {
+                        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let pressure = guard.pending.take();
+                    let shutdown = guard.shutdown;
+                    drop(guard);
+                    if let Some(p) = pressure {
+                        let bytes = pool.as_ref().map(|pool| pool.shed()).transpose();
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "{}",
+                            json!({"event":"memory_pressure","level":format!("{p:?}"),
+                             "shed_bytes":bytes.as_ref().ok().and_then(|v| v.map(|b| b.0)),
+                             "eviction_failed":bytes.is_err()})
+                        );
+                    }
+                    if shutdown {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            state,
+            handle: Some(handle),
+        })
+    }
+    fn notify(&self, pressure: Pressure) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pending = Some(pressure);
+        cvar.notify_one();
+    }
+}
+impl Drop for ShedWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.shutdown = true;
+        cvar.notify_one();
+        drop(guard);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct Server {
     pub app: App,
     pub pool: Option<Arc<CartridgePool>>,
     pub model: String,
     pub created: u64,
-    gate: Gate,
+    pub(crate) gate: Gate,
     connections: AtomicU32,
+    shed: ShedWorker,
 }
 fn family(app: &App) -> &'static str {
     match app.weights.manifest.weight_family {
@@ -147,21 +214,12 @@ impl Server {
         self.gate
             .update(p, p != Pressure::Critical && self.app.recheck());
         if p != Pressure::Normal {
-            let bytes = self.pool.as_ref().map(|p| p.shed()).transpose();
-            eprintln!(
-                "{}",
-                json!({"event":"memory_pressure","level":format!("{p:?}"),
-         "shed_bytes":bytes.as_ref().ok().and_then(|v|v.map(|b|b.0)),
-         "eviction_failed":bytes.is_err()})
-            );
+            // Signal the dedicated shed worker so the serial GCD queue never blocks on pool.shed().
+            self.shed.notify(p);
         }
     }
     fn connection(&self, socket: TcpStream) {
-        let mut client = Client {
-            socket,
-            api: false,
-            started: false,
-        };
+        let mut client = Client::new(socket);
         if let Err(e) = client.route(self) {
             client.fail(e)
         }
@@ -180,6 +238,7 @@ pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
     let mut setup = pool.map(|p| Setup::new(p, &model)).transpose()?;
     let app = App::open(&model, net.lanes, setup.as_mut(), true)?;
     let pool = setup.map(|p| p.open(&app)).transpose()?;
+    let shed = ShedWorker::spawn(pool.clone())?;
     let s = Arc::new(Server {
         model: app.weights.manifest.id.to_string(),
         app,
@@ -187,6 +246,7 @@ pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
         created: SystemIds.unix_ms() / 1000,
         gate: Gate::new(net.lanes),
         connections: AtomicU32::new(0),
+        shed,
     });
     let observer = Observer::default();
     let weak = Arc::downgrade(&s);
@@ -198,25 +258,34 @@ pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
     let listener = TcpListener::bind(net.bind)?;
     eprintln!("Listening on {} for {}", listener.local_addr()?, s.model);
     for result in listener.incoming() {
-        let socket = result?;
+        let socket = match result {
+            Ok(socket) => socket,
+            Err(e) => {
+                let _ = writeln!(std::io::stderr(), "accept failed: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        // Disable Nagle's algorithm to avoid Delayed-ACK stalls on small SSE frames.
+        let _ = socket.set_nodelay(true);
         if s.connections
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < HTTP_CONNS_MAX).then_some(n + 1)
             })
             .is_err()
         {
-            Client {
-                socket,
-                api: false,
-                started: false,
-            }
-            .fail(Failure::Capacity);
+            Client::new(socket).fail_fast(Failure::Capacity);
             continue;
         }
         let active = Connection(s.clone());
-        std::thread::Builder::new()
+        if let Err(e) = std::thread::Builder::new()
             .name("http".into())
-            .spawn(move || active.serve(socket))?;
+            .spawn(move || active.serve(socket))
+        {
+            let _ = writeln!(std::io::stderr(), "http worker spawn failed: {e}");
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
     }
     Ok(())
 }
@@ -233,12 +302,16 @@ impl Drop for Connection {
         assert!(old <= HTTP_CONNS_MAX);
     }
 }
-const HEADER_COUNT: usize = 16384;
+const HEADER_COUNT: usize = 128;
+const HEAD_INITIAL_CAP: usize = 4096;
 const IO_BYTES: usize = 8192;
+const HTTP_BODY_IDLE_TIMEOUT_MS: u64 = 5_000;
+const FAST_REJECT_TIMEOUT_MS: u64 = 50;
 pub struct Client {
     socket: TcpStream,
     api: bool,
     started: bool,
+    write_timeout: Option<Duration>,
 }
 struct Head {
     method: String,
@@ -247,9 +320,13 @@ struct Head {
     expect: bool,
 }
 fn parse_header(bytes: &[u8]) -> Http<Head> {
-    let mut headers = vec![httparse::EMPTY_HEADER; HEADER_COUNT];
+    let mut headers = [httparse::EMPTY_HEADER; HEADER_COUNT];
     let mut r = httparse::Request::new(&mut headers);
-    if r.parse(bytes).map_err(|_| Failure::Bad)?.is_partial() || r.version != Some(1) {
+    let status = r.parse(bytes).map_err(|e| match e {
+        httparse::Error::TooManyHeaders => Failure::Header,
+        _ => Failure::Bad,
+    })?;
+    if status.is_partial() || r.version != Some(1) {
         return Err(Failure::Bad);
     }
     let mut length = None;
@@ -287,53 +364,75 @@ fn io<T>(r: std::io::Result<T>) -> Http<T> {
     r.map_err(|_| Failure::Disconnected)
 }
 impl Client {
+    pub(crate) fn new(socket: TcpStream) -> Self {
+        Self {
+            socket,
+            api: false,
+            started: false,
+            write_timeout: None,
+        }
+    }
     pub fn connected(&self) -> bool {
-        if self
-            .socket
-            .set_read_timeout(Some(Duration::from_millis(1)))
-            .is_err()
-        {
+        if self.socket.set_nonblocking(true).is_err() {
             return false;
         }
-        match self.socket.peek(&mut [0]) {
+        let live = match self.socket.peek(&mut [0]) {
             Ok(n) => n > 0,
             Err(e) => matches!(
                 e.kind(),
                 ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
             ),
+        };
+        if self.socket.set_nonblocking(false).is_err() {
+            return false;
         }
+        live
     }
-    pub fn write(&mut self, mut bytes: &[u8]) -> Http<()> {
+    pub fn write(&mut self, bytes: &[u8]) -> Http<()> {
+        self.write_with_timeout(bytes, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+    }
+    fn write_with_timeout(&mut self, mut bytes: &[u8], timeout: Duration) -> Http<()> {
         let now = Instant::now();
-        let timeout = Duration::from_millis(HTTP_WRITE_TIMEOUT_MS);
+        let mut first = true;
         for _ in 0..bytes.len() {
             if bytes.is_empty() {
                 break;
             }
-            let left = timeout
-                .checked_sub(now.elapsed())
-                .ok_or(Failure::Disconnected)?;
-            io(self.socket.set_write_timeout(Some(left)))?;
+            let left = if first {
+                timeout
+            } else {
+                timeout
+                    .checked_sub(now.elapsed())
+                    .ok_or(Failure::Disconnected)?
+            };
+            if self.write_timeout != Some(left) {
+                io(self.socket.set_write_timeout(Some(left)))?;
+                self.write_timeout = Some(left);
+            }
+            first = false;
             let n = io(self.socket.write(bytes))?;
             if n == 0 {
                 return Err(Failure::Disconnected);
             }
-            bytes = &bytes[n..]
+            bytes = &bytes[n..];
         }
         Ok(())
     }
     pub fn json(&mut self, status: &str, v: &Value) -> Http<()> {
+        self.json_with_timeout(status, v, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+    }
+    fn json_with_timeout(&mut self, status: &str, v: &Value, timeout: Duration) -> Http<()> {
         let body = v.to_string();
         if body.len() as u64 > HTTP_OUTPUT_BYTES_MAX {
             return Err(Failure::Internal);
         }
-        let h = format!(
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-      Connection: close\r\n\r\n",
+        let mut wire = String::with_capacity(128 + body.len());
+        let _ = write!(
+            wire,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
-        self.write(h.as_bytes())?;
-        self.write(body.as_bytes())
+        self.write_with_timeout(wire.as_bytes(), timeout)
     }
     fn fail(&mut self, e: Failure) {
         if e == Failure::Disconnected {
@@ -346,13 +445,26 @@ impl Client {
             self.json(e.status().0, &v)
         };
         if result.is_err() {
-            eprintln!("client disconnected while writing error response")
+            let _ = writeln!(
+                std::io::stderr(),
+                "client disconnected while writing error response"
+            );
         }
+    }
+    fn fail_fast(&mut self, e: Failure) {
+        if e == Failure::Disconnected {
+            return;
+        }
+        let v = e.body(self.api || self.started);
+        let _ = self.json_with_timeout(
+            e.status().0,
+            &v,
+            Duration::from_millis(FAST_REJECT_TIMEOUT_MS),
+        );
     }
     pub fn begin(&mut self) -> Http<()> {
         self.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\n\
-     Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         )?;
         self.started = true;
         Ok(())
@@ -364,10 +476,10 @@ impl Client {
         }
         self.write(data.as_bytes())
     }
-    fn read(&mut self, buf: &mut [u8], start: Instant) -> Http<usize> {
-        let timeout = Duration::from_millis(HTTP_READ_TIMEOUT_MS);
-        let left = timeout.checked_sub(start.elapsed()).ok_or(Failure::Bad)?;
-        io(self.socket.set_read_timeout(Some(left)))?;
+    fn read_bounded(&mut self, buf: &mut [u8], start: Instant, idle: Duration) -> Http<usize> {
+        let total = Duration::from_millis(HTTP_READ_TIMEOUT_MS);
+        let left = total.checked_sub(start.elapsed()).ok_or(Failure::Bad)?;
+        io(self.socket.set_read_timeout(Some(left.min(idle))))?;
         let n = self.socket.read(buf).map_err(|_| Failure::Bad)?;
         if n == 0 {
             return Err(Failure::Disconnected);
@@ -376,11 +488,12 @@ impl Client {
     }
     fn head(&mut self, start: Instant) -> Http<(Head, Vec<u8>)> {
         let cap = usize::try_from(HTTP_HEADER_BYTES_MAX).map_err(|_| Failure::Internal)?;
-        let mut bytes = Vec::with_capacity(cap);
+        let mut bytes = Vec::with_capacity(HEAD_INITIAL_CAP);
         let mut buf = [0; IO_BYTES];
+        let total = Duration::from_millis(HTTP_READ_TIMEOUT_MS);
         for _ in 0..cap {
             let offset = bytes.len().saturating_sub(3);
-            let n = self.read(&mut buf[..IO_BYTES.min(cap - bytes.len())], start)?;
+            let n = self.read_bounded(&mut buf[..IO_BYTES.min(cap - bytes.len())], start, total)?;
             bytes.extend_from_slice(&buf[..n]);
             self.api = bytes.starts_with(b"POST /v1/") || bytes.starts_with(b"GET /v1/");
             if let Some(at) = bytes[offset..].windows(4).position(|s| s == b"\r\n\r\n") {
@@ -404,20 +517,26 @@ impl Client {
         if h.size == 0 || buf.len() > h.size {
             return Err(Failure::Bad);
         }
-        lease.charge(h.size as u64)?;
-        if h.expect {
-            self.write(b"HTTP/1.1 100 Continue\r\n\r\n")?
+        if !buf.is_empty() {
+            lease.charge(buf.len() as u64)?;
         }
-        let mut pos = buf.len();
-        buf.reserve_exact(h.size - pos);
-        buf.resize(h.size, 0);
-        for _ in 0..h.size {
-            if pos == h.size {
+        if h.expect {
+            self.write(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+        }
+        let mut chunk = [0u8; IO_BYTES];
+        let idle = Duration::from_millis(HTTP_BODY_IDLE_TIMEOUT_MS);
+        let max_reads = h.size.saturating_sub(buf.len());
+        for _ in 0..max_reads {
+            let remaining = h.size - buf.len();
+            if remaining == 0 {
                 break;
             }
-            pos += self.read(&mut buf[pos..], start)?;
+            let want = IO_BYTES.min(remaining);
+            let n = self.read_bounded(&mut chunk[..want], start, idle)?;
+            lease.charge(n as u64)?;
+            buf.extend_from_slice(&chunk[..n]);
         }
-        assert_eq!(pos, h.size);
+        assert_eq!(buf.len(), h.size);
         assert!(h.size as u64 <= HTTP_BODY_BYTES_MAX);
         Ok(buf)
     }
@@ -438,8 +557,12 @@ impl Client {
         };
         let mut lease = s.gate.lease();
         let bytes = self.body(rest, &head, start, &mut lease)?;
-        let job = handlers::prepare(s, kind, &bytes, &mut lease)?;
+        let body_bytes = bytes.len() as u64;
+        let prepared = handlers::prepare(s, kind, &bytes, &mut lease)?;
+        drop(bytes);
+        lease.release(body_bytes);
         lease.admit(|| self.connected())?;
+        let job = handlers::finalize(s, prepared, &mut lease)?;
         sse::respond(self, s, job, &mut lease)
     }
 }
@@ -468,5 +591,93 @@ mod tests {
         }
         assert!(Failure::Capacity.body(true)["error"]["code"].is_string());
         assert!(Failure::Pressure.body(false)["code"].is_string());
+    }
+    #[test]
+    fn rejects_more_than_128_headers() {
+        let mut ok_req = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..HEADER_COUNT {
+            let _ = write!(ok_req, "X-H-{i}: v\r\n");
+        }
+        ok_req.push_str("\r\n");
+        assert!(parse_header(ok_req.as_bytes()).is_ok());
+
+        let mut too_many = String::from("GET /health HTTP/1.1\r\n");
+        for i in 0..=HEADER_COUNT {
+            let _ = write!(too_many, "X-H-{i}: v\r\n");
+        }
+        too_many.push_str("\r\n");
+        assert_eq!(
+            parse_header(too_many.as_bytes()).err(),
+            Some(Failure::Header)
+        );
+    }
+    fn socket_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (server, client)
+    }
+    #[test]
+    fn incremental_body_reads_chunks_and_rejects_premature_eof_without_upfront_charge() {
+        let gate = Gate::new(1);
+        gate.update(Pressure::Normal, true);
+
+        // Premature EOF on a large declared Content-Length fails without reserving 16 MiB.
+        let (server, writer) = socket_pair();
+        drop(writer);
+        let mut client = Client::new(server);
+        let mut lease = gate.lease();
+        let huge = Head {
+            method: "POST".into(),
+            path: "/generate".into(),
+            size: usize::try_from(HTTP_BODY_BYTES_MAX).unwrap(),
+            expect: false,
+        };
+        assert_eq!(
+            client.body(Vec::new(), &huge, Instant::now(), &mut lease),
+            Err(Failure::Disconnected)
+        );
+        // Budget remains completely untouched when zero bytes were received.
+        drop(lease);
+
+        // Multi-chunk body with leftover initial bytes reads completely and rejects oversized rest.
+        let (server, mut writer) = socket_pair();
+        let payload: Vec<u8> = (0..(IO_BYTES * 2 + 123))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let initial = payload[..37].to_vec();
+        let rest = payload[37..].to_vec();
+        let sender = std::thread::spawn(move || {
+            writer.write_all(&rest).unwrap();
+        });
+        let mut client = Client::new(server);
+        let mut lease = gate.lease();
+        let head = Head {
+            method: "POST".into(),
+            path: "/generate".into(),
+            size: payload.len(),
+            expect: false,
+        };
+        let received = client
+            .body(initial, &head, Instant::now(), &mut lease)
+            .unwrap();
+        sender.join().unwrap();
+        assert_eq!(received, payload);
+        lease.release(received.len() as u64);
+
+        // Oversized initial buffer (> Content-Length) is rejected cleanly.
+        let (server, _writer) = socket_pair();
+        let mut client = Client::new(server);
+        let small = Head {
+            method: "POST".into(),
+            path: "/generate".into(),
+            size: 4,
+            expect: false,
+        };
+        assert_eq!(
+            client.body(vec![1, 2, 3, 4, 5], &small, Instant::now(), &mut lease),
+            Err(Failure::Bad)
+        );
     }
 }

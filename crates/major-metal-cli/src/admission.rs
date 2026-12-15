@@ -9,7 +9,8 @@ use std::{
 pub const HOST_HTTP_BYTES: u64 = 320 * MIB;
 const REQUEST_BYTES: u64 = HOST_HTTP_BYTES - 64 * MIB;
 pub const POLL: Duration = Duration::from_millis(100);
-const QUEUE_INTERVALS: u64 = HTTP_QUEUE_TIMEOUT_MS / 100 + 1;
+/// Upper bound on condvar wakeups per admit call so pathological wake storms cannot spin forever.
+const MAX_ADMIT_WAKEUPS: u64 = 1_000_000;
 struct Inner {
     state: Pressure,
     closed: bool,
@@ -35,7 +36,9 @@ impl Drop for Lease<'_> {
         assert!(s.active >= u8::from(self.active));
         s.used -= self.charge;
         s.active -= u8::from(self.active);
-        self.gate.changed.notify_all();
+        if self.active {
+            self.gate.changed.notify_all();
+        }
     }
 }
 impl Gate {
@@ -76,6 +79,16 @@ impl Gate {
         }
         self.changed.notify_all();
     }
+    pub fn check_ready(&self) -> Http<()> {
+        let g = self.inner.lock().map_err(|_| Failure::Internal)?;
+        if g.closed {
+            return Err(Failure::Pressure);
+        }
+        if g.queue.len() >= HTTP_QUEUE_DEPTH_MAX as usize {
+            return Err(Failure::Queue);
+        }
+        Ok(())
+    }
     pub fn snapshot(&self) -> (u8, usize, Pressure, bool) {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         assert!(g.active <= self.limit);
@@ -106,6 +119,18 @@ impl Lease<'_> {
         assert!(g.used >= self.charge);
         Ok(())
     }
+    /// Release temporary body or parse reservations once their backing buffers are dropped.
+    pub fn release(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        let mut g = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(self.charge >= n);
+        assert!(g.used >= n);
+        self.charge -= n;
+        g.used -= n;
+        assert!(g.used >= self.charge);
+    }
     pub fn admit(&mut self, mut connected: impl FnMut() -> bool) -> Http<()> {
         let mut g = self.gate.inner.lock().map_err(|_| Failure::Internal)?;
         if g.closed {
@@ -119,12 +144,15 @@ impl Lease<'_> {
         g.queue.push_back(id);
         let timeout = Duration::from_millis(HTTP_QUEUE_TIMEOUT_MS);
         let start = Instant::now();
-        for _ in 0..QUEUE_INTERVALS * 2 {
+        let mut last_check = start;
+        let mut disconnected = false;
+        for _ in 0..MAX_ADMIT_WAKEUPS {
             if g.closed || !g.queue.contains(&id) {
                 g.queue.retain(|x| *x != id);
                 return Err(Failure::Pressure);
             }
-            if start.elapsed() >= timeout {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
                 break;
             }
             if g.active < self.gate.limit && g.queue.front() == Some(&id) {
@@ -135,27 +163,43 @@ impl Lease<'_> {
                 assert!(g.active > 0);
                 return Ok(());
             }
-            let duration = POLL.min(timeout.saturating_sub(start.elapsed()));
-            let (guard, _) = self
+            let wait_for = POLL
+                .saturating_sub(last_check.elapsed())
+                .min(timeout.saturating_sub(elapsed));
+            let (guard, wait_res) = self
                 .gate
                 .changed
-                .wait_timeout(g, duration)
+                .wait_timeout(g, wait_for)
                 .map_err(|_| Failure::Internal)?;
-            drop(guard);
-            let live = connected();
-            g = self.gate.inner.lock().map_err(|_| Failure::Internal)?;
-            if !live {
-                break;
+            if wait_res.timed_out() || last_check.elapsed() >= POLL {
+                drop(guard);
+                let live = connected();
+                last_check = Instant::now();
+                g = self.gate.inner.lock().map_err(|_| Failure::Internal)?;
+                if !live {
+                    disconnected = true;
+                    break;
+                }
+            } else {
+                g = guard;
             }
         }
         g.queue.retain(|x| *x != id);
         self.gate.changed.notify_all();
-        Err(Failure::Queue)
+        if disconnected {
+            Err(Failure::Disconnected)
+        } else {
+            Err(Failure::Queue)
+        }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     #[test]
     fn latch_and_reservations() {
         let g = Gate::new(1);
@@ -174,5 +218,70 @@ mod tests {
         assert!(g.snapshot().3);
         g.update(Pressure::Normal, true);
         assert!(g.lease().charge(REQUEST_BYTES).is_ok());
+    }
+    #[test]
+    fn release_refunds_temporary_charges() {
+        let g = Gate::new(1);
+        g.update(Pressure::Normal, true);
+        let mut a = g.lease();
+        a.charge(REQUEST_BYTES).unwrap();
+        assert_eq!(g.lease().charge(1), Err(Failure::Capacity));
+        a.release(REQUEST_BYTES / 2);
+        let mut b = g.lease();
+        b.charge(REQUEST_BYTES / 2).unwrap();
+        assert_eq!(g.lease().charge(1), Err(Failure::Capacity));
+        a.release(REQUEST_BYTES / 2);
+        b.release(REQUEST_BYTES / 2);
+        assert!(g.lease().charge(REQUEST_BYTES).is_ok());
+    }
+    #[test]
+    fn rejected_lease_drops_and_spurious_wakeups_do_not_evict_waiter() {
+        let g = Arc::new(Gate::new(1));
+        g.update(Pressure::Normal, true);
+        let mut holder = g.lease();
+        holder.admit(|| true).unwrap();
+        let checks = Arc::new(AtomicUsize::new(0));
+        let g_wait = g.clone();
+        let checks_wait = checks.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut lease = g_wait.lease();
+            lease.admit(|| {
+                checks_wait.fetch_add(1, Ordering::Relaxed);
+                true
+            })
+        });
+        for _ in 0..50 {
+            if g.snapshot().1 == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(g.snapshot().1, 1);
+        // 700 rejected lease drops + 700 unrelated condvar wakeups must not evict the waiter.
+        for _ in 0..700 {
+            let mut rejected = g.lease();
+            let _ = rejected.charge(1);
+            drop(rejected);
+            g.changed.notify_all();
+        }
+        assert_eq!(g.snapshot().1, 1);
+        drop(holder);
+        assert_eq!(waiter.join().unwrap(), Ok(()));
+        assert!(checks.load(Ordering::Relaxed) <= 10);
+    }
+    #[test]
+    fn disconnected_client_returns_disconnected_and_leaves_queue() {
+        let g = Arc::new(Gate::new(1));
+        g.update(Pressure::Normal, true);
+        let mut holder = g.lease();
+        holder.admit(|| true).unwrap();
+        let g_wait = g.clone();
+        let waiter = std::thread::spawn(move || {
+            let mut lease = g_wait.lease();
+            lease.admit(|| false)
+        });
+        assert_eq!(waiter.join().unwrap(), Err(Failure::Disconnected));
+        assert_eq!(g.snapshot().1, 0);
+        drop(holder);
     }
 }
