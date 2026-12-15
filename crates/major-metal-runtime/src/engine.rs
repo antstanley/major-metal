@@ -39,11 +39,12 @@ impl History {
 }
 
 impl Commands<'_> {
-    pub(crate) fn depth(&mut self, key: &str, inputs: &[B], heads: u32) -> Result<B> {
+    pub(crate) fn depth_binding(&mut self, weight: &B, inputs: &[B], heads: u32) -> Result<B> {
         if inputs.is_empty() || inputs.len() > 5 {
             return Err(Error::InvalidConfig);
         }
-        let mut bindings = vec![self.model.tensor(key)?];
+        let mut bindings = Vec::with_capacity(6);
+        bindings.push(weight.clone());
         bindings.extend_from_slice(inputs);
         bindings.resize(6, inputs[0].clone());
         self.op(
@@ -56,20 +57,20 @@ impl Commands<'_> {
             &bindings,
         )
     }
-    pub(crate) fn norm(&mut self, input: &B, key: &str) -> Result<B> {
+    pub(crate) fn norm_binding(&mut self, input: &B, weight: &B) -> Result<B> {
         self.op(
             "k_rms",
             Args {
                 width: EMBEDDING,
                 ..args()
             },
-            &[input.clone(), self.model.tensor(key)?],
+            &[input.clone(), weight.clone()],
         )
     }
-    pub(crate) fn control(
+    pub(crate) fn control_resolved(
         &mut self,
-        prefix: &str,
-        axis: &str,
+        physical: u8,
+        axis: usize,
         index: u64,
         x: &B,
         message: Option<&B>,
@@ -77,6 +78,11 @@ impl Commands<'_> {
         let Some(bank) = message else {
             return Ok(x.clone());
         };
+        let lw = self.model.layer_weights(physical)?;
+        let ctrl = &lw.loop_ctrl[axis];
+        let down = ctrl[0].as_ref().ok_or(Error::Missing)?;
+        let forget_w = ctrl[1].as_ref().ok_or(Error::Missing)?;
+        let gain_w = ctrl[2].as_ref().ok_or(Error::Missing)?;
         let m = region(bank, index * E_BYTES, E_BYTES)?;
         let joined = self.op("k_concat", args(), &[x.clone(), m.clone()])?;
         let norm = self.op(
@@ -89,50 +95,62 @@ impl Commands<'_> {
             },
             &[joined, x.clone()],
         )?;
-        let key = |slot: &str| format!("{prefix}.loop_{axis}_ctrl_{slot}.weight");
-        let low = self.quant(&key("down"), &norm, x, 1)?;
-        let forget = self.quant(&key("forget"), &low, x, 1)?;
-        let gain = self.quant(&key("gain"), &low, x, 1)?;
+        let low = self.quant_resolved(down, &norm, x, 1)?;
+        let forget = self.quant_resolved(forget_w, &low, x, 1)?;
+        let gain = self.quant_resolved(gain_w, &low, x, 1)?;
         self.op("k_loop_ctrl", args(), &[x.clone(), m, forget, gain])
     }
     pub(crate) fn sources(&mut self, l: Layer, h: &History, msg: Option<&B>) -> Result<[B; 3]> {
-        let key = format!("blk.{}", l.physical);
+        let lw = self.model.layer_weights(l.physical)?;
         let x = if l.physical == 0 {
             h.current.clone()
         } else {
-            self.depth(
-                &format!("{key}.attn_res_query.weight"),
-                &h.inputs(),
-                if l.global { 3 } else { 1 },
-            )?
+            let query = lw.attn_res_query.as_ref().ok_or(Error::Missing)?;
+            self.depth_binding(query, &h.inputs(), if l.global { 3 } else { 1 })?
         };
-        let mut source = |axis: &str, i: u64| -> Result<B> {
-            let row = region(&x, if l.global { i * E_BYTES } else { 0 }, E_BYTES)?;
-            let input = self.control(&key, axis, i, &row, msg)?;
+        let mut source = |axis: usize| -> Result<B> {
+            let row = region(
+                &x,
+                if l.global { axis as u64 * E_BYTES } else { 0 },
+                E_BYTES,
+            )?;
+            let input = self.control_resolved(l.physical, axis, axis as u64, &row, msg)?;
             let norm = if l.global {
-                format!("{key}.attn_{axis}_inp_norm.weight")
+                lw.attn_inp_norm[axis].as_ref().ok_or(Error::Missing)?
             } else {
-                format!("{key}.attn_norm.weight")
+                lw.attn_norm.as_ref().ok_or(Error::Missing)?
             };
-            self.norm(&input, &norm)
+            self.norm_binding(&input, norm)
         };
-        let q = source("q", 0)?;
+        let q = source(0)?;
         if !l.global && msg.is_none() {
             // On the first pass, sliding-window Q, K and V share a single norm.
             return Ok([q.clone(), q.clone(), q]);
         }
-        Ok([q, source("k", 1)?, source("v", 2)?])
+        Ok([q, source(1)?, source(2)?])
     }
-    fn key_value(&mut self, layer: Layer, cache: &KvCache, axis: &str, x: &B) -> Result<B> {
-        let name = format!("blk.{}.attn_{axis}", layer.physical);
-        let raw = self.project(&name, x, x, 1)?;
+    fn key_value(&mut self, layer: Layer, cache: &KvCache, is_v: bool, x: &B) -> Result<B> {
+        let lw = self.model.layer_weights(layer.physical)?;
+        let proj = if is_v {
+            lw.attn_v.as_ref()
+        } else {
+            lw.attn_k.as_ref()
+        }
+        .ok_or(Error::Missing)?;
+        let raw = self.project_resolved(proj, x, x, 1)?;
         let extra = if layer.global {
-            Some(self.project(&format!("{name}_conv_proj"), x, x, 1)?)
+            let conv_proj = if is_v {
+                lw.attn_v_conv_proj.as_ref()
+            } else {
+                lw.attn_k_conv_proj.as_ref()
+            }
+            .ok_or(Error::Missing)?;
+            Some(self.project_resolved(conv_proj, x, x, 1)?)
         } else {
             None
         };
-        let conv = cache.convolve(self, layer, u32::from(axis == "v"), &raw, extra.as_ref())?;
-        let tag = if axis == "k" { 3 } else { 1 };
+        let conv = cache.convolve(self, layer, u32::from(is_v), &raw, extra.as_ref())?;
+        let tag = if is_v { 1 } else { 3 };
         self.op(
             "k_rms",
             Args {
@@ -146,13 +164,11 @@ impl Commands<'_> {
     }
     fn attend(&mut self, l: Layer, cache: &KvCache, input: [B; 3], prefill: bool) -> Result<B> {
         let [x, k_in, v_in] = input;
-        let prefix = format!("blk.{}", l.physical);
-        let k = self.key_value(l, cache, "k", &k_in)?;
-        let v = self.key_value(l, cache, "v", &v_in)?;
-        let mut project = |axis: &str, width: u32| {
-            let stem = format!("{prefix}.attn_{axis}");
-            let y = self.project(&stem, &x, &x, 1)?;
-            let gain = self.model.tensor(&format!("{stem}_clip.weight"))?;
+        let lw = self.model.layer_weights(l.physical)?;
+        let k = self.key_value(l, cache, false, &k_in)?;
+        let v = self.key_value(l, cache, true, &v_in)?;
+        let mut project = |proj: &ProjWeight, gain: &B, width: u32| {
+            let y = self.project_resolved(proj, &x, &x, 1)?;
             self.op(
                 "k_rms",
                 Args {
@@ -163,17 +179,25 @@ impl Commands<'_> {
                     offset: cache.len(),
                     ..args()
                 },
-                &[y, gain],
+                &[y, gain.clone()],
             )
         };
-        let q = project("q", 128)?;
-        let r = project("rel", 16)?;
-        let sink = self.quant(&format!("{prefix}.attn_sink_proj.weight"), &x, &x, 1)?;
-        let bias = self
-            .model
-            .tensor(&format!("{prefix}.attn_rel_bias.weight"))?;
+        let q = project(
+            lw.attn_q.as_ref().ok_or(Error::Missing)?,
+            lw.attn_q_clip.as_ref().ok_or(Error::Missing)?,
+            128,
+        )?;
+        let r = project(
+            lw.attn_rel.as_ref().ok_or(Error::Missing)?,
+            lw.attn_rel_clip.as_ref().ok_or(Error::Missing)?,
+            16,
+        )?;
+        let sink =
+            self.quant_resolved(lw.attn_sink_proj.as_ref().ok_or(Error::Missing)?, &x, &x, 1)?;
+        let bias = lw.attn_rel_bias.as_ref().ok_or(Error::Missing)?.clone();
         let result = cache.attention(self, l, [q, r, bias, sink, x.clone()], [k, v], prefill)?;
-        let gate = self.project(&format!("{prefix}.attn_gate"), &x, &x, 1)?;
+        let gate =
+            self.project_resolved(lw.attn_gate.as_ref().ok_or(Error::Missing)?, &x, &x, 1)?;
         let out = self.op(
             "k_gate",
             Args {
@@ -182,13 +206,15 @@ impl Commands<'_> {
             },
             &[result, gate],
         )?;
-        let wo = self.project(&format!("{prefix}.attn_output"), &out, &x, 1)?;
+        let wo =
+            self.project_resolved(lw.attn_output.as_ref().ok_or(Error::Missing)?, &out, &x, 1)?;
         cache.convolve(self, l, 2, &wo, None)
     }
     fn experts(&mut self, l: Layer, cache: &KvCache, x: &B) -> Result<B> {
-        let p = format!("blk.{}", l.physical);
-        let logits = self.quant(&format!("{p}.ffn_gate_inp.weight"), x, x, 1)?;
-        let bias = self.model.tensor(&format!("{p}.exp_probs_b.bias"))?;
+        let lw = self.model.layer_weights(l.physical)?;
+        let logits =
+            self.quant_resolved(lw.ffn_gate_inp.as_ref().ok_or(Error::Missing)?, x, x, 1)?;
+        let bias = lw.exp_probs_b.as_ref().ok_or(Error::Missing)?.clone();
         let ids = self.op("k_situ_moe_route", args(), &[logits, bias])?;
         let height = if self.model.manifest.weight_family == WeightFamily::Trellis {
             16
@@ -200,17 +226,28 @@ impl Commands<'_> {
             Args { height, ..args() },
             std::slice::from_ref(x),
         )?;
-        let gate = self.project(&format!("{p}.ffn_gate_up_exps"), &copies, &ids, 8)?;
+        let gate = self.project_resolved(
+            lw.ffn_gate_up_exps.as_ref().ok_or(Error::Missing)?,
+            &copies,
+            &ids,
+            8,
+        )?;
         let activated = self.op("k_situ", args(), &[gate])?;
-        let down = self.project(&format!("{p}.ffn_down_exps"), &activated, &ids, 8)?;
+        let down = self.project_resolved(
+            lw.ffn_down_exps.as_ref().ok_or(Error::Missing)?,
+            &activated,
+            &ids,
+            8,
+        )?;
         let mixed = self.op("k_trellis_moe_comb_dec", args(), &[down, ids])?;
         cache.convolve(self, l, 3, &mixed, None)
     }
     fn layer(&mut self, l: Layer, h: &mut History, cache: &KvCache, prefill: bool) -> Result<()> {
         h.advance(l)?;
-        let p = format!("blk.{}", l.physical);
+        let lw = self.model.layer_weights(l.physical)?;
         let msg = if l.pass > 1 {
-            Some(self.depth(&format!("{p}.loop_msg_query.weight"), &h.previous, 4)?)
+            let query = lw.loop_msg_query.as_ref().ok_or(Error::Missing)?;
+            Some(self.depth_binding(query, &h.previous, 4)?)
         } else {
             None
         };
@@ -226,9 +263,13 @@ impl Commands<'_> {
         } else {
             h.current = self.op("k_sum", add, &[h.current.clone(), attn])?;
         }
-        let x = self.depth(&format!("{p}.ffn_res_query.weight"), &h.inputs(), 1)?;
-        let x = self.control(&p, "ffn", 3, &x, msg.as_ref())?;
-        let x = self.norm(&x, &format!("{p}.ffn_norm.weight"))?;
+        let x = self.depth_binding(
+            lw.ffn_res_query.as_ref().ok_or(Error::Missing)?,
+            &h.inputs(),
+            1,
+        )?;
+        let x = self.control_resolved(l.physical, 3, 3, &x, msg.as_ref())?;
+        let x = self.norm_binding(&x, lw.ffn_norm.as_ref().ok_or(Error::Missing)?)?;
         let y = self.experts(l, cache, &x)?;
         h.current = self.op("k_sum", add, &[h.current.clone(), y])?;
         assert!(h.completed.len() <= 4);
@@ -236,22 +277,33 @@ impl Commands<'_> {
         Ok(())
     }
     pub(crate) fn head(&mut self, h: &History) -> Result<B> {
-        let x = self.depth("output_res_query.weight", &h.inputs(), 1)?;
-        let x = self.norm(&x, "output_norm.weight")?;
+        let res = &self.model.resolved;
+        let x = self.depth_binding(
+            res.output_res_query.as_ref().ok_or(Error::Missing)?,
+            &h.inputs(),
+            1,
+        )?;
+        let x = self.norm_binding(&x, res.output_norm.as_ref().ok_or(Error::Missing)?)?;
         match self.model.manifest.weight_family {
             WeightFamily::BlockQuant => {
-                let y = self.quant("output.weight", &x, &x, 1)?;
+                let y = self.quant_resolved(
+                    res.output_quant.as_ref().ok_or(Error::Missing)?,
+                    &x,
+                    &x,
+                    1,
+                )?;
                 self.op("k_softcap", args(), &[y])
             }
             WeightFamily::Trellis => {
-                let mut parts = Vec::new();
-                for i in 0..3 {
-                    parts.push(self.trellis("output", &x, &x, 1, Some(i))?);
+                let mut parts = Vec::with_capacity(6);
+                for g in &res.output_trellis_groups {
+                    let w = g.as_ref().ok_or(Error::Missing)?;
+                    parts.push(self.trellis_resolved(w, &x, &x, 1)?);
                 }
-                let dense = self.model.tensor("output.trellis_dense")?;
-                parts.push(self.op("k_trellis_head_dense", args(), &[x, dense])?);
-                parts.push(self.model.tensor("output.trellis_rs")?);
-                parts.push(self.model.tensor("output.trellis_idx")?);
+                let head = res.output_trellis_head.as_ref().ok_or(Error::Missing)?;
+                parts.push(self.op("k_trellis_head_dense", args(), &[x, head[0].clone()])?);
+                parts.push(head[1].clone());
+                parts.push(head[2].clone());
                 self.op("k_trellis_head_gather", args(), &parts)
             }
         }
@@ -274,7 +326,13 @@ impl Commands<'_> {
                 self.embed(&token)?
             }
         };
-        let current = self.norm(&embedding, "token_embd_norm.weight")?;
+        let emb_norm = self
+            .model
+            .resolved
+            .token_embd_norm
+            .as_ref()
+            .ok_or(Error::Missing)?;
+        let current = self.norm_binding(&embedding, emb_norm)?;
         let mut history = History {
             completed: vec![],
             current,
@@ -291,8 +349,15 @@ impl Commands<'_> {
     }
     /// A prompt interior row needs its KV and convolution state only.
     pub fn prefill_token(&mut self, cache: &mut KvCache, id: u32) -> Result<()> {
-        self.record(cache, id, true, 0.)?;
-        self.flush()?;
+        let step = (|| -> Result<()> {
+            self.record(cache, id, true, 0.)?;
+            self.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = step {
+            self.abort_recording();
+            return Err(err);
+        }
         cache.tokens.push(id);
         assert_eq!(cache.tokens.last(), Some(&id));
         assert!(cache.len() <= cache.config.max_context_tokens.0);
@@ -309,11 +374,20 @@ impl Commands<'_> {
         if params.temperature > 0. || params.loopcd_omega > 0. {
             return sampler.sample(&self.forward(cache, id, prefill, params.loopcd_omega)?);
         }
-        let (history, second) = self.record(cache, id, prefill, 0.)?;
-        let logits = self.head(&history)?;
-        let token = self.greedy(logits)?;
+        let step = (|| -> Result<u32> {
+            let (history, second) = self.record(cache, id, prefill, 0.)?;
+            assert!(second.is_none());
+            let logits = self.head(&history)?;
+            self.greedy(logits)
+        })();
+        let token = match step {
+            Ok(token) => token,
+            Err(err) => {
+                self.abort_recording();
+                return Err(err);
+            }
+        };
         cache.tokens.push(id);
-        assert!(second.is_none());
         assert!(token < VOCAB);
         Ok(token)
     }
@@ -325,9 +399,19 @@ impl Commands<'_> {
         prefill: bool,
         omega: f32,
     ) -> Result<Vec<f32>> {
-        let (history, second) = self.record(cache, id, prefill, omega)?;
-        let out = self.head(&history)?;
-        self.flush()?;
+        let step = (|| -> Result<(B, Option<B>)> {
+            let (history, second) = self.record(cache, id, prefill, omega)?;
+            let out = self.head(&history)?;
+            self.flush()?;
+            Ok((out, second))
+        })();
+        let (out, second) = match step {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.abort_recording();
+                return Err(err);
+            }
+        };
         let mut values = self.read(&out)?;
         if let Some(b) = second {
             contrast(&mut values, &self.read(&b)?, omega)?;
