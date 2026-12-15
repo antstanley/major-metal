@@ -44,6 +44,7 @@ fn automatic_config_is_local_to_serve_and_cannot_enable_remote_access() {
     let failure = |args: &[&str]| {
         let result = Command::new(env!("CARGO_BIN_EXE_major-metal"))
             .current_dir(dir.path())
+            .env("HOME", dir.path())
             .arg("serve")
             .args(args)
             .output()
@@ -52,7 +53,13 @@ fn automatic_config_is_local_to_serve_and_cannot_enable_remote_access() {
         String::from_utf8(result.stderr).unwrap()
     };
     assert!(failure(&[]).contains("cannot read server config"));
-    std::fs::write(&file, "model='x.gguf'\nbind='0.0.0.0:8080'").unwrap();
+    let user = dir.path().join(".config/major-metal");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(
+        user.join("config.toml"),
+        "model='x.gguf'\nbind='0.0.0.0:8080'",
+    )
+    .unwrap();
     assert!(failure(&[]).contains("requires --allow-remote"));
     std::fs::write(&file, "typo=true").unwrap();
     assert!(failure(&[]).contains("unknown server setting"));

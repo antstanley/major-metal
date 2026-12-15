@@ -5,12 +5,63 @@ runs the 48-step loop on Metal, and exposes a command line and an HTTP/1.1 serve
 You can precompute a prefix once, share it between lanes, or route a query to a
 small set of cartridges.
 
-## Quick start
+## Install on Apple Silicon
 
-Use an Apple Silicon Mac, Rust 1.100.1 and a writable APFS directory for the
-model and any mapped cartridges. The loader takes a private copy-on-write
-snapshot next to each file and unlinks it before binding its pages. Metal
-compiles the embedded shaders at runtime.
+Run this in a native macOS terminal. You need a writable APFS directory for
+the model and any cartridges. Metal compiles the embedded shaders at runtime.
+
+```sh
+curl -fsSL https://github.com/antstanley/major-metal/releases/latest/download/install.sh | sh
+```
+
+The [installer](install.sh) verifies the CLI against the release SHA-256 checksum
+and installs it in `~/.local/bin` without sudo. It asks before downloading
+[Majorana-1S](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/tree/1.5bpw)
+(5.01 GB) and verifies the model against a pinned SHA-256 digest. You can
+decline and enter a local GGUF path, or put the file in place later.
+
+Press Enter at the settings prompts to use `127.0.0.1:8080`, 4,096 context
+tokens, one lane and KV4. The installer writes `~/.config/major-metal/config.toml`.
+Run it again to upgrade the CLI. It asks before replacing an existing config.
+
+Add the following line to `~/.zshrc` and run it in your current terminal.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Start the server
+
+```sh
+major-metal serve
+```
+
+With the default port, check readiness from another terminal.
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+```
+
+Press Ctrl-C to stop. If your working directory contains `server.toml`, that
+file takes precedence. To always use the installed config, run
+`major-metal serve --config "$HOME/.config/major-metal/config.toml"`.
+
+### Use the CLI directly
+
+These commands run locally without starting the HTTP server. Change `MODEL`
+if you supplied your own file.
+
+```sh
+MODEL="$HOME/.local/share/major-metal/models/Majorana-1-1.5bpw.gguf"
+major-metal run -m "$MODEL" --kv4 --greedy -p "Hello" -n 16
+major-metal chat -m "$MODEL" --kv4 --effort none
+major-metal --help
+```
+
+## Build from source
+
+Use Rust 1.100.1 on Apple Silicon. The loader takes a private copy-on-write
+snapshot next to each file and unlinks it before binding its pages.
 
 The short smoke test uses the [Majorana-1S GGUF](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/tree/1.5bpw).
 Save the model as `.local/1s.gguf` to use the included server settings.
@@ -58,8 +109,9 @@ It uses `.local/1s.gguf`, a 4,096-token context, KV4, and one lane on
 ./target/release/major-metal serve
 ```
 
-`serve` reads `./server.toml` when you omit both `--model` and `--config`.
-Use `--config FILE` to select a different file. Explicit options override file
+When you omit both `--model` and `--config`, `serve` looks for `./server.toml`
+first and then `~/.config/major-metal/config.toml`. Use `--config FILE` to
+select a different file. Explicit options override file
 values. Passing `-m` or `--model` alone skips automatic discovery, so existing
 commands keep their defaults.
 
@@ -128,6 +180,21 @@ rebuild the index after replacing a cartridge. The local
 [IRX1](.specs/engine/specs/05-macro-rag-and-router.md) profiles require matching
 provenance. Compatibility with other writers and cross-quantization reuse
 remain unverified.
+
+## CI and releases
+
+[GitHub Actions](.github/workflows/ci.yml) checks formatting, Clippy, portable
+tests, and the piped installer on Apple Silicon for PRs, pushes to `main` and
+version tags. The workflow uploads a build artifact for each successful run.
+GPU and full-model tests use local fixtures and run separately.
+
+To publish a release, tag a tested commit with the CLI version prefixed by
+`v` (for example, `v0.1.0`) and push the tag. After verifying the version and
+checksums, CI publishes the `aarch64-apple-darwin` CLI, its SHA-256 file and
+`install.sh` to [GitHub Releases](https://github.com/antstanley/major-metal/releases).
+To test the release locally, run `sh scripts/package.sh` then
+`python3 scripts/test-install.py`. The tests use a temporary home and simulated
+downloads.
 
 ## Verification
 

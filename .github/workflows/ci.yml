@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test and build Apple Silicon CLI
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and nextest
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          cd "$RUNNER_TEMP"
+          url=https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.126
+          curl -fsSL --retry 3 "$url/cargo-nextest-0.9.126-universal-apple-darwin.tar.gz" -o nextest.tgz
+          echo 'c33e20b118dced1a5bef9c5a6244fce2e8bbc12cf1ad7edb9afed44701817a2b  nextest.tgz' | shasum -a 256 -c -
+          tar -xzf nextest.tgz -C "$HOME/.cargo/bin" cargo-nextest
+
+      - name: Check the workspace
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo nextest run --locked --workspace --all-features
+          cargo test --locked --workspace --all-features --doc
+
+      - name: Package the CLI and test the piped installer
+        run: |
+          sh scripts/package.sh
+          python3 scripts/test-install.py
+
+      - name: Check the release version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(target/dist/major-metal-aarch64-apple-darwin --version)
+          test "$GITHUB_REF_NAME" = "v${version#major-metal }"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: major-metal-aarch64-apple-darwin
+          path: target/dist/
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: test
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: major-metal-aarch64-apple-darwin
+      - name: Publish the tested files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          asset=major-metal-aarch64-apple-darwin
+          sha256sum -c "$asset.sha256"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "major-metal $GITHUB_REF_NAME" --generate-notes \
+            "$asset" "$asset.sha256" install.sh

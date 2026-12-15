@@ -32,13 +32,26 @@ pub fn parse(mut args: Vec<OsString>) -> Result<Cli, Error> {
         .mut_args(|a| a.required(false).requires(Resettable::Reset));
     let flags = server.try_get_matches_from_mut(&args[1..])?;
     let file = match flags.get_one::<PathBuf>("config") {
-        Some(path) => path.as_path(),
-        None if name == "serve" && !flags.contains_id("model") => Path::new("server.toml"),
+        Some(path) => path.clone(),
+        None if name == "serve" && !flags.contains_id("model") => default_config(),
         None => return Cli::try_parse_from(args),
     };
-    let settings = read(file)?;
-    args.extend(options(file, &settings, &server, &flags)?);
+    let settings = read(&file)?;
+    args.extend(options(&file, &settings, &server, &flags)?);
     Cli::try_parse_from(args)
+}
+
+fn default_config() -> PathBuf {
+    let local = PathBuf::from("server.toml");
+    // A broken project config must surface its error instead of silently switching models.
+    match std::fs::symlink_metadata(&local) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return local,
+    }
+    let Some(home) = std::env::var_os("HOME").filter(|p| Path::new(p).is_absolute()) else {
+        return local;
+    };
+    PathBuf::from(home).join(".config/major-metal/config.toml")
 }
 
 fn read(path: &Path) -> Result<Document<String>, Error> {
