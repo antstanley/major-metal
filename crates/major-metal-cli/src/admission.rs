@@ -132,6 +132,7 @@ impl Lease<'_> {
         assert!(g.used >= self.charge);
     }
     pub fn admit(&mut self, mut connected: impl FnMut() -> bool) -> Http<()> {
+        assert!(!self.active);
         let mut g = self.gate.inner.lock().map_err(|_| Failure::Internal)?;
         if g.closed {
             return Err(Failure::Pressure);

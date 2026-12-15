@@ -191,9 +191,15 @@ fn normalize_path(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    out.push(comp.as_os_str());
+                }
+            },
             Component::Prefix(p) => out.push(p.as_os_str()),
             Component::RootDir => out.push(comp.as_os_str()),
             Component::Normal(s) => out.push(s),
@@ -319,6 +325,10 @@ mod tests {
         assert!(same_path(&target, &aliased).unwrap());
         let other = dir.path().join("sub/../other.gguf");
         assert!(!same_path(&target, &other).unwrap());
+        assert_eq!(normalize_path(Path::new("/")), Path::new("/"));
+        assert_eq!(normalize_path(Path::new("/../../foo")), Path::new("/foo"));
+        assert_eq!(normalize_path(Path::new("../foo")), Path::new("../foo"));
+        assert_eq!(normalize_path(Path::new("a/../../b")), Path::new("../b"));
     }
 
     #[test]

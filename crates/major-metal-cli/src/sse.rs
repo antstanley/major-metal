@@ -5,7 +5,7 @@ use crate::{
 };
 use major_metal_core::{limits::*, *};
 use major_metal_runtime::{ActiveSet, Generation, Request};
-use major_metal_text::{FrameDecoder, FrameDelta, Reply, Tokenizer, Utf8Stream};
+use major_metal_text::{FrameDecoder, FrameDelta, Reply, Tokenizer, Tool, Utf8Stream};
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -163,7 +163,13 @@ impl Output {
             pending_charge: 0,
         })
     }
-    fn push(&mut self, tok: &Tokenizer, id: u32, lease: &mut Lease<'_>) -> Http<Option<String>> {
+    fn push(
+        &mut self,
+        tok: &Tokenizer,
+        tools: &[Tool],
+        id: u32,
+        lease: &mut Lease<'_>,
+    ) -> Http<Option<String>> {
         let piece = tok.piece(id).map_err(|_| Failure::Internal)?;
         let piece_len = piece.len() as u64;
         self.bytes = self.bytes.checked_add(piece_len).ok_or(Failure::Internal)?;
@@ -182,7 +188,13 @@ impl Output {
         match &mut self.decoder {
             Decoder::ChatStream(dec) => match dec.push(tok, id).map_err(|_| Failure::Internal)? {
                 FrameDelta::Text(text) => Ok(Some(text)),
-                FrameDelta::None | FrameDelta::Thinking(_) | FrameDelta::ToolCall(_) => Ok(None),
+                FrameDelta::ToolCall(call) => {
+                    if !tools.iter().any(|t| t.name == call.name) {
+                        return Err(Failure::Internal);
+                    }
+                    Ok(None)
+                }
+                FrameDelta::None | FrameDelta::Thinking(_) => Ok(None),
             },
             Decoder::CompletionStream(utf8) => {
                 let text = utf8.push(piece);
@@ -285,7 +297,7 @@ fn consume(
         let mut wrote = false;
         match rx.recv_timeout(POLL) {
             Ok(Event::Token(id)) => {
-                if let Some(text) = out.push(tok, id, lease)? {
+                if let Some(text) = out.push(tok, &j.tools, id, lease)? {
                     let data = if j.kind == Kind::Chat {
                         json!({"content": text})
                     } else {
@@ -496,8 +508,13 @@ mod tests {
         ids.extend(tok.encode("{\"name\":\"add\",\"args\":{").unwrap());
 
         let mut streamed = String::new();
+        let tools = vec![Tool {
+            name: "add".into(),
+            description: String::new(),
+            parameters: json!({}),
+        }];
         for id in ids {
-            if let Some(chunk) = out.push(&tok, id, &mut lease).unwrap() {
+            if let Some(chunk) = out.push(&tok, &tools, id, &mut lease).unwrap() {
                 streamed.push_str(&chunk);
             }
         }
@@ -511,11 +528,7 @@ mod tests {
             prompt: vec![1],
             sampling: SamplingParams::default(),
             max: Tokens(32),
-            tools: vec![Tool {
-                name: "add".into(),
-                description: String::new(),
-                parameters: json!({}),
-            }],
+            tools,
             prefix: Tokens(0),
         };
         out.finish(&response, &mut client, &tok, &job, dummy_generation(false))
@@ -526,5 +539,164 @@ mod tests {
         assert!(raw.contains("\"finish_reason\":\"length\""), "{raw}");
         assert!(raw.ends_with("data: [DONE]\n\n"), "{raw}");
         assert!(!raw.contains("secret"), "{raw}");
+    }
+
+    #[test]
+    fn streaming_chat_rejects_undeclared_tool_call_immediately() {
+        let tok = test_tokenizer();
+        let gate = Gate::new(1);
+        gate.update(Pressure::Normal, true);
+        let mut lease = gate.lease();
+        lease.admit(|| true).unwrap();
+
+        let mut out = Output::new(Kind::Chat, true, &tok, "chat_bad_tool").unwrap();
+        let model = tok.control("<|message_model|>").unwrap();
+        let call = tok.control("<|content_invoke_tool_json|>").unwrap();
+        let end = tok.control("<|end_message|>").unwrap();
+        let text = tok.control("<|content_text|>").unwrap();
+
+        let mut ids = vec![model];
+        ids.extend(tok.encode("undeclared").unwrap());
+        ids.push(call);
+        ids.extend(tok.encode(r#"{"name":"undeclared","args":{}}"#).unwrap());
+        ids.push(end);
+        let end_idx = ids.len() - 1;
+        ids.extend([model, text]);
+        ids.extend(tok.encode("should never stream").unwrap());
+
+        let declared = vec![Tool {
+            name: "allowed".into(),
+            description: String::new(),
+            parameters: json!({}),
+        }];
+        for (i, id) in ids.into_iter().enumerate() {
+            let res = out.push(&tok, &declared, id, &mut lease);
+            if i == end_idx {
+                assert_eq!(res, Err(Failure::Internal));
+                return;
+            }
+            assert_eq!(res, Ok(None));
+        }
+        panic!("expected immediate rejection on undeclared tool call completion");
+    }
+
+    #[test]
+    fn streaming_and_buffered_chat_emit_matching_text_and_tool_calls() {
+        let tok = test_tokenizer();
+        let gate = Gate::new(2);
+        gate.update(Pressure::Normal, true);
+        let model = tok.control("<|message_model|>").unwrap();
+        let think = tok.control("<|content_thinking|>").unwrap();
+        let text = tok.control("<|content_text|>").unwrap();
+        let call = tok.control("<|content_invoke_tool_json|>").unwrap();
+        let end = tok.control("<|end_message|>").unwrap();
+
+        let mut ids = vec![model, think];
+        ids.extend(tok.encode("plan").unwrap());
+        ids.push(end);
+        ids.extend([model, text]);
+        ids.extend(tok.encode("hello 🦀").unwrap());
+        ids.push(end);
+        ids.push(model);
+        ids.extend(tok.encode("add").unwrap());
+        ids.push(call);
+        ids.extend(tok.encode(r#"{"name":"add","args":{"a":1}}"#).unwrap());
+        ids.push(end);
+
+        let make_job = |stream: bool| Job {
+            kind: Kind::Chat,
+            stream,
+            mounted: false,
+            active: None,
+            prompt: vec![1],
+            sampling: SamplingParams::default(),
+            max: Tokens(64),
+            tools: vec![Tool {
+                name: "add".into(),
+                description: String::new(),
+                parameters: json!({}),
+            }],
+            prefix: Tokens(0),
+        };
+
+        let response = Response {
+            kind: Kind::Chat,
+            id: "chat_eq".into(),
+            model: "m".into(),
+            created: 1,
+        };
+
+        // Streaming path.
+        let mut s_lease = gate.lease();
+        s_lease.admit(|| true).unwrap();
+        let s_job = make_job(true);
+        let mut s_out = Output::new(Kind::Chat, true, &tok, &response.id).unwrap();
+        let mut streamed_text = String::new();
+        for &id in &ids {
+            if let Some(chunk) = s_out.push(&tok, &s_job.tools, id, &mut s_lease).unwrap() {
+                streamed_text.push_str(&chunk);
+            }
+        }
+        s_out.flush_charge(&mut s_lease).unwrap();
+        let (writer, mut reader) = socket_pair();
+        let mut client = Client::new(writer);
+        s_out
+            .finish(&response, &mut client, &tok, &s_job, dummy_generation(true))
+            .unwrap();
+        drop(client);
+        let mut s_raw = String::new();
+        reader.read_to_string(&mut s_raw).unwrap();
+        let events: Vec<Value> = s_raw
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: {"))
+            .map(|body| serde_json::from_str(&format!("{{{body}")).unwrap())
+            .collect();
+        assert_eq!(streamed_text, "hello 🦀");
+        assert_eq!(events.len(), 3);
+        let s_call_name = events[0]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"]
+            .as_str()
+            .unwrap();
+        let s_call_id = events[0]["choices"][0]["delta"]["tool_calls"][0]["id"]
+            .as_str()
+            .unwrap();
+        let s_call_args =
+            events[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"]
+                .as_str()
+                .unwrap();
+        assert_eq!(events[2]["choices"][0]["finish_reason"], "tool_calls");
+
+        // Non-streaming path.
+        let mut b_lease = gate.lease();
+        b_lease.admit(|| true).unwrap();
+        let b_job = make_job(false);
+        let mut b_out = Output::new(Kind::Chat, false, &tok, &response.id).unwrap();
+        for &id in &ids {
+            assert_eq!(b_out.push(&tok, &b_job.tools, id, &mut b_lease), Ok(None));
+        }
+        b_out.flush_charge(&mut b_lease).unwrap();
+        let (writer, mut reader) = socket_pair();
+        let mut client = Client::new(writer);
+        b_out
+            .finish(&response, &mut client, &tok, &b_job, dummy_generation(true))
+            .unwrap();
+        drop(client);
+        let mut b_raw = String::new();
+        reader.read_to_string(&mut b_raw).unwrap();
+        let body = b_raw.split_once("\r\n\r\n").unwrap().1;
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["choices"][0]["message"]["content"], streamed_text);
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["id"],
+            s_call_id
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            s_call_name
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            s_call_args
+        );
     }
 }

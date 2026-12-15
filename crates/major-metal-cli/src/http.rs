@@ -94,6 +94,14 @@ struct ShedState {
     pending: Option<Pressure>,
     shutdown: bool,
 }
+impl ShedState {
+    fn enqueue(&mut self, pressure: Pressure) {
+        // Preserve Critical if already queued so a subsequent Warning cannot mask it before shed runs.
+        if self.pending != Some(Pressure::Critical) {
+            self.pending = Some(pressure);
+        }
+    }
+}
 struct ShedWorker {
     state: Arc<(Mutex<ShedState>, Condvar)>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -137,7 +145,7 @@ impl ShedWorker {
     fn notify(&self, pressure: Pressure) {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        guard.pending = Some(pressure);
+        guard.enqueue(pressure);
         cvar.notify_one();
     }
 }
@@ -307,6 +315,7 @@ const HEAD_INITIAL_CAP: usize = 4096;
 const IO_BYTES: usize = 8192;
 const HTTP_BODY_IDLE_TIMEOUT_MS: u64 = 5_000;
 const FAST_REJECT_TIMEOUT_MS: u64 = 50;
+const MAX_EINTR_RETRIES: usize = 64;
 pub struct Client {
     socket: TcpStream,
     api: bool,
@@ -398,24 +407,39 @@ impl Client {
             if bytes.is_empty() {
                 break;
             }
-            let left = if first {
-                timeout
-            } else {
-                timeout
-                    .checked_sub(now.elapsed())
-                    .ok_or(Failure::Disconnected)?
-            };
-            if self.write_timeout != Some(left) {
-                io(self.socket.set_write_timeout(Some(left)))?;
-                self.write_timeout = Some(left);
+            let mut written = None;
+            for _ in 0..MAX_EINTR_RETRIES {
+                let left = if first {
+                    timeout
+                } else {
+                    timeout
+                        .checked_sub(now.elapsed())
+                        .ok_or(Failure::Disconnected)?
+                };
+                if left.is_zero() {
+                    return Err(Failure::Disconnected);
+                }
+                if self.write_timeout != Some(left) {
+                    io(self.socket.set_write_timeout(Some(left)))?;
+                    self.write_timeout = Some(left);
+                }
+                first = false;
+                match self.socket.write(bytes) {
+                    Ok(n) => {
+                        written = Some(n);
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(Failure::Disconnected),
+                }
             }
-            first = false;
-            let n = io(self.socket.write(bytes))?;
+            let n = written.ok_or(Failure::Disconnected)?;
             if n == 0 {
                 return Err(Failure::Disconnected);
             }
             bytes = &bytes[n..];
         }
+        assert!(bytes.is_empty());
         Ok(())
     }
     pub fn json(&mut self, status: &str, v: &Value) -> Http<()> {
@@ -478,13 +502,23 @@ impl Client {
     }
     fn read_bounded(&mut self, buf: &mut [u8], start: Instant, idle: Duration) -> Http<usize> {
         let total = Duration::from_millis(HTTP_READ_TIMEOUT_MS);
-        let left = total.checked_sub(start.elapsed()).ok_or(Failure::Bad)?;
-        io(self.socket.set_read_timeout(Some(left.min(idle))))?;
-        let n = self.socket.read(buf).map_err(|_| Failure::Bad)?;
-        if n == 0 {
-            return Err(Failure::Disconnected);
+        let idle_start = Instant::now();
+        for _ in 0..MAX_EINTR_RETRIES {
+            let left = total.checked_sub(start.elapsed()).ok_or(Failure::Bad)?;
+            let idle_left = idle.checked_sub(idle_start.elapsed()).ok_or(Failure::Bad)?;
+            let timeout = left.min(idle_left);
+            if timeout.is_zero() {
+                return Err(Failure::Bad);
+            }
+            io(self.socket.set_read_timeout(Some(timeout)))?;
+            match self.socket.read(buf) {
+                Ok(0) => return Err(Failure::Disconnected),
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return Err(Failure::Bad),
+            }
         }
-        Ok(n)
+        Err(Failure::Bad)
     }
     fn head(&mut self, start: Instant) -> Http<(Head, Vec<u8>)> {
         let cap = usize::try_from(HTTP_HEADER_BYTES_MAX).map_err(|_| Failure::Internal)?;
@@ -520,7 +554,7 @@ impl Client {
         if !buf.is_empty() {
             lease.charge(buf.len() as u64)?;
         }
-        if h.expect {
+        if h.expect && buf.len() < h.size {
             self.write(b"HTTP/1.1 100 Continue\r\n\r\n")?;
         }
         let mut chunk = [0u8; IO_BYTES];
@@ -555,6 +589,7 @@ impl Client {
             "/generate" => Kind::Native,
             _ => return Err(Failure::Bad),
         };
+        s.gate.check_ready()?;
         let mut lease = s.gate.lease();
         let bytes = self.body(rest, &head, start, &mut lease)?;
         let body_bytes = bytes.len() as u64;
@@ -679,5 +714,92 @@ mod tests {
             client.body(vec![1, 2, 3, 4, 5], &small, Instant::now(), &mut lease),
             Err(Failure::Bad)
         );
+    }
+    #[test]
+    fn expect_continue_only_sent_when_body_incomplete() {
+        let gate = Gate::new(1);
+        gate.update(Pressure::Normal, true);
+
+        // When body is already completely buffered, 100 Continue is omitted.
+        let (server, mut peer) = socket_pair();
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut client = Client::new(server);
+        let mut lease = gate.lease();
+        let head = Head {
+            method: "POST".into(),
+            path: "/generate".into(),
+            size: 2,
+            expect: true,
+        };
+        let body = client
+            .body(b"{}".to_vec(), &head, Instant::now(), &mut lease)
+            .unwrap();
+        assert_eq!(body, b"{}");
+        drop(client);
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).unwrap();
+        assert!(wire.is_empty(), "unexpected bytes: {wire:?}");
+        lease.release(body.len() as u64);
+
+        // When body is incomplete, 100 Continue is sent before reading remaining bytes.
+        let (server, mut peer) = socket_pair();
+        let sender = std::thread::spawn(move || {
+            let mut reply = [0u8; 25];
+            peer.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"HTTP/1.1 100 Continue\r\n\r\n");
+            peer.write_all(b"{}").unwrap();
+        });
+        let mut client = Client::new(server);
+        let body = client
+            .body(Vec::new(), &head, Instant::now(), &mut lease)
+            .unwrap();
+        sender.join().unwrap();
+        assert_eq!(body, b"{}");
+        lease.release(body.len() as u64);
+    }
+    #[test]
+    fn connected_detects_eof_and_restores_blocking_mode() {
+        let (server, mut peer) = socket_pair();
+        let mut client = Client::new(server);
+        assert!(client.connected());
+        // After connected(), socket must remain blocking so read_bounded waits for bytes.
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            peer.write_all(b"ok").unwrap();
+            peer
+        });
+        let mut buf = [0u8; 2];
+        let n = client
+            .read_bounded(&mut buf, Instant::now(), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(&buf[..n], b"ok");
+        let peer = sender.join().unwrap();
+        drop(peer);
+        // Peer closed: connected() must detect EOF.
+        let mut live = true;
+        for _ in 0..50 {
+            live = client.connected();
+            if !live {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!live);
+    }
+    #[test]
+    fn shed_worker_coalesces_without_downgrading_critical_and_drops_cleanly() {
+        let mut state = ShedState::default();
+        state.enqueue(Pressure::Warning);
+        assert_eq!(state.pending, Some(Pressure::Warning));
+        state.enqueue(Pressure::Critical);
+        assert_eq!(state.pending, Some(Pressure::Critical));
+        state.enqueue(Pressure::Warning);
+        assert_eq!(state.pending, Some(Pressure::Critical));
+
+        let worker = ShedWorker::spawn(None).unwrap();
+        worker.notify(Pressure::Warning);
+        worker.notify(Pressure::Critical);
+        drop(worker);
     }
 }
