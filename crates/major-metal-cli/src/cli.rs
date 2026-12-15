@@ -20,7 +20,8 @@ pub enum CliSubcommand {
     /// Serve the versioned completion APIs and diagnostics.
     #[command(
         override_usage = "major-metal serve [OPTIONS]",
-        after_help = "With no --model or --config, serve reads ./server.toml."
+        after_help = "With no --model or --config, serve reads ./server.toml or\n\
+                      ~/.config/major-metal/config.toml."
     )]
     Serve {
         #[command(flatten)]
