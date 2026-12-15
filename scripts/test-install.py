@@ -24,7 +24,9 @@ case "$1" in
     "$base/$ASSET.sha256") cat "$DIST/$ASSET.sha256" ;;
     "$base/$ASSET") cp "$DIST/$ASSET" "$out"
         if [ -n "$CORRUPT" ]; then printf oops >> "$out"; fi ;;
-    https://huggingface.co/*/Majorana-1-1.5bpw.gguf) printf truncated > "$out" ;;
+    https://huggingface.co/*/*.gguf)
+        printf '%s' "$1" > "$HOME/model-url"
+        printf truncated > "$out" ;;
     *) exit 2 ;;
 esac
 """
@@ -75,6 +77,10 @@ class InstallTest(unittest.TestCase):
     def test_defaults_and_upgrade(self):
         output = install(self.home, "\n" * 6)
         self.assertIn("major-metal serve", output)
+        for name in ["Majorana-1S", "Majorana-1 (1.716", "Inkling 2 Mini", "Est. VRAM",
+                     "5.01 GB", "5.71 GB", "17.48 GB", "4.89 GiB", "5.54 GiB", "16.50 GiB"]:
+            self.assertIn(name, output)
+        self.assertFalse((self.home / "model-url").exists())
         self.assertIn('major-metal chat -m "$MODEL" -c 4096 --kv4', output)
         self.assertTrue((self.home / ".local/share/major-metal/models").is_dir())
         settings = self.config.read_text()
@@ -159,12 +165,12 @@ class InstallTest(unittest.TestCase):
 
     def test_custom_path_and_invalid_answers(self):
         path = r"""~/my "weights"\file's.gguf"""
-        answers = f"n\n{path}\n0\n9090\nbad\n2048\n17\n2\nbad\nkv8\n"
+        answers = f"0\n9090\nbad\n2048\n17\n2\nbad\nkv8\n4\n{path}\n"
         output = install(self.home, answers)
         self.assertIn("127.0.0.1:9090", output)
         self.assertIn('major-metal run -m "$MODEL" -c 2048 --kv8', output)
         settings = self.config.read_text()
-        self.assertIn(r'my \"weights\"\\', settings)
+        self.assertIn("file's.gguf", settings)
         self.assertIn("context = 2048\nlanes = 2\nkv8 = true", settings)
         # Reject a remote override before loading a model. This exercises real config discovery.
         result = subprocess.run([self.binary, "serve", "--bind", "0.0.0.0:8080"],
@@ -173,7 +179,7 @@ class InstallTest(unittest.TestCase):
         self.assertIn("requires --allow-remote", result.stderr)
 
     def test_fp16_and_limits(self):
-        output = install(self.home, "n\n\n65536\n65535\n1048577\n1048576\n16\nfp16\n")
+        output = install(self.home, "65536\n65535\n1048577\n1048576\n16\nfp16\n4\n\n")
         self.assertIn('major-metal chat -m "$MODEL" -c 1048576 --effort none', output)
         settings = self.config.read_text()
         self.assertIn('bind = "127.0.0.1:65535"', settings)
@@ -195,11 +201,44 @@ class InstallTest(unittest.TestCase):
         self.assertEqual(self.binary.read_bytes(), b"original")
         self.assertFalse((self.home / ".zshrc").exists())
 
-    def test_corrupt_model_is_never_installed(self):
-        self.assertIn("SHA-256 mismatch", install(self.home, "y\n", expect=1))
-        self.assertFalse(self.config.exists())
-        self.assertFalse(list(self.home.rglob("*.gguf*")))
+    def test_corrupt_models_never_replace_config(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("preserve me")
+        names = ["Majorana-1-1.5bpw.gguf", "Majorana-1.gguf", "Inkling-2-Mini-Q4_K_M.gguf"]
+        for choice, name in enumerate(names, 1):
+            with self.subTest(name=name):
+                answers = "y\n" + "\n" * 4 + f"{choice}\ny\n"
+                output = install(self.home, answers, expect=1)
+                self.assertIn("SHA-256 mismatch", output)
+                url = (self.home / "model-url").read_text()
+                self.assertRegex(url, r"/resolve/[a-f0-9]{40}/")
+                self.assertTrue(url.endswith("/" + name))
+                self.assertEqual(self.config.read_text(), "preserve me")
+                self.assertFalse(list((self.home / ".local/share/major-metal/models").iterdir()))
 
+    def test_cancelled_init_preserves_config(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text("original")
+        result = subprocess.run(
+            [DIST / ASSET, "init"], cwd=self.home, env=dict(os.environ, HOME=str(self.home)),
+            input="y\n9090\n", text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.config.read_text(), "original")
+
+    def test_standalone_init_recalculates_and_writes_separate_config(self):
+        install(self.home, "\n" * 6)
+        original = self.config.read_bytes()
+        shortcut = self.binary.with_name("mm")
+        result = subprocess.run(
+            [shortcut, "init", "--config", "work.toml"], cwd=self.home,
+            env=dict(os.environ, HOME=str(self.home), PATH=f"{self.home}:/usr/bin:/bin"),
+            input="\n\n\n\n5\n9090\n8192\n2\nkv8\n4\nother.gguf\n", text=True,
+            capture_output=True, check=True, timeout=15)
+        self.assertEqual(result.stdout.count("Est. VRAM"), 2)
+        updated = (self.home / "work.toml").read_text()
+        self.assertIn(str(self.home / "other.gguf"), updated)
+        self.assertIn("context = 8192\nlanes = 2\nkv8 = true", updated)
+        self.assertEqual(self.config.read_bytes(), original)
 
 if __name__ == "__main__":
     unittest.main()

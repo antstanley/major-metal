@@ -18,7 +18,8 @@ major-metal-runtime.workspace = true
 major-metal-text.workspace = true
 major-metal-metal.workspace = true
 serde_json.workspace = true
-toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
+sha2 = "0.11"
 httparse = "1.10"
 tempfile = "3"
 clap = { version = "4.6", features = ["derive"] }

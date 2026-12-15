@@ -5,6 +5,7 @@ mod cli;
 mod error;
 mod handlers;
 mod http;
+mod init;
 mod load;
 mod pack;
 mod pool;
@@ -30,6 +31,7 @@ fn main() -> std::process::ExitCode {
 }
 fn execute(cli: Cli) -> Result<()> {
     match cli.command {
+        Init { config } => init::run(config),
         Serve { model, network } => http::serve(model, network, None),
         ServePool {
             model,

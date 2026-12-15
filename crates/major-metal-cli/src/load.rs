@@ -156,6 +156,28 @@ impl App {
     }
 }
 
+/// Keep installer projections and server admission on the same per-lane budget.
+pub(crate) fn lane_reservations(kv: Bytes, lanes: u8, serve: bool) -> Result<Reservations> {
+    if !(1..=BATCH_LANES_MAX).contains(&lanes) {
+        return Err("invalid lane count".into());
+    }
+    let size = u64::from(lanes);
+    let http = if serve {
+        crate::admission::HOST_HTTP_BYTES
+    } else {
+        0
+    };
+    let cfg = Reservations {
+        host_bytes: Bytes(HOST_BASE + size * HOST_LANE + http),
+        params_bytes: Bytes(size * (INPUT_BYTES + UNIFORM_BYTES)),
+        kv_and_index_bytes: Bytes(kv.0.checked_mul(size).ok_or(rt::Error::Limit)?),
+        prefill_scratch_bytes: Bytes(size * ARENA_BYTES),
+    };
+    assert!(cfg.host_bytes.0 >= HOST_BASE);
+    assert!(cfg.kv_and_index_bytes >= kv);
+    Ok(cfg)
+}
+
 pub(crate) fn reservations(
     args: &Model,
     lanes: u8,
@@ -176,32 +198,27 @@ pub(crate) fn reservations(
     if serve {
         suffix = args.config()
     }
-    let kv = device.rounded(suffix.reservation()?)?.0 * size;
-    let charge = kv
-        .checked_add(device.rounded(mapped)?.0)
-        .ok_or(rt::Error::Limit)?;
+    let kv = device.rounded(suffix.reservation()?)?;
+    let mut cfg = lane_reservations(kv, lanes, serve)?;
     let (index, host) = sparse.reservations(device, Tokens(args.context), Tokens(count), lanes)?;
-    let cfg = Reservations {
-        host_bytes: Bytes(HOST_BASE + size * HOST_LANE + host.0),
-        params_bytes: Bytes(size * (INPUT_BYTES + UNIFORM_BYTES)),
-        kv_and_index_bytes: Bytes(charge.checked_add(index.0).ok_or(rt::Error::Limit)?),
-        prefill_scratch_bytes: Bytes(size * ARENA_BYTES),
-    };
-    let mut cfg = cfg;
+    cfg.host_bytes.0 += host.0;
+    cfg.kv_and_index_bytes.0 = cfg
+        .kv_and_index_bytes
+        .0
+        .checked_add(device.rounded(mapped)?.0)
+        .and_then(|n| n.checked_add(index.0))
+        .ok_or(rt::Error::Limit)?;
     if suffix.kv_disk_spill {
         cfg.kv_and_index_bytes.0 += size * spill_reservation(device, sparse)?.0;
         cfg.host_bytes.0 += size * (POOL_STAGING_RING_BYTES + 4 * MIB);
     }
-    if serve {
-        cfg.host_bytes.0 += crate::admission::HOST_HTTP_BYTES;
-        if count > 0 && sparse.enabled {
-            cfg.kv_and_index_bytes.0 += sparse
-                .reservations(device, Tokens(count), Tokens(0), lanes)?
-                .0
-                .0;
-        }
+    if serve && count > 0 && sparse.enabled {
+        cfg.kv_and_index_bytes.0 += sparse
+            .reservations(device, Tokens(count), Tokens(0), lanes)?
+            .0
+            .0;
     }
-    assert!(charge >= mapped.0);
+    assert!(cfg.kv_and_index_bytes >= mapped);
     assert!(size > 0);
     Ok(cfg)
 }

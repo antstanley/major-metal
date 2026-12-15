@@ -14,25 +14,55 @@ the model and any cartridges. Metal compiles the embedded shaders at runtime.
 curl -fsSL https://github.com/antstanley/major-metal/releases/latest/download/install.sh | sh
 ```
 
-The [installer](install.sh) verifies the CLI against the release SHA-256 checksum
-and installs it in `~/.local/bin` without sudo. It asks before downloading
-[Majorana-1S](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/tree/1.5bpw)
-(5.01 GB) and verifies the model against a pinned SHA-256 digest. You can
-decline and enter a local GGUF path, or put the file in place later.
-
-Press Enter at the settings prompts to use `127.0.0.1:8080`, 4,096 context
-tokens, one lane and KV4. The installer writes `~/.config/major-metal/config.toml`.
-Run it again to upgrade the CLI. It asks before replacing an existing config.
-
-The installer links `mm` to `major-metal` in `~/.local/bin` and adds that directory
-to your shell's PATH. It supports zsh, Bash, fish, sh and ksh. If you already
-have an `mm` command, the installer keeps it and you can use `major-metal`.
+The [installer](install.sh) checks the release SHA-256 checksum, installs
+`major-metal` in `~/.local/bin` without sudo and launches `major-metal init`.
+It links `mm` to the binary and adds the directory to your shell's PATH.
+It supports zsh, Bash, fish, sh and ksh. If you already have an `mm`
+command, the installer keeps it and you can use `major-metal`.
 
 Open a new terminal to pick up the change, or run the activation command
 printed by the installer. For zsh and Bash, use
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
+```
+
+### Choose a model and configure the server
+
+The installer runs setup once. Run it again any time to switch models or
+change settings without reinstalling the binary.
+
+```sh
+mm init
+```
+
+Press Enter for `127.0.0.1:8080`, a 4,096-token context, one lane and KV4.
+Setup checks the Mac's unified memory and Metal budget, then recommends
+the largest model that fits. The table shows estimates for the default settings.
+
+| Model | GGUF download | Estimated peak GPU memory |
+| --- | ---: | ---: |
+| [Majorana-1S, 1.5 bpw](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/blob/02b7b792000daff55d82dafaa359967c0b7a7050/Majorana-1-1.5bpw.gguf) | 5.01 GB | 4.89 GiB |
+| [Majorana-1, 1.716 bpw](https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/blob/2571fe62b846fa58c0d61df7ea818ecced2479bf/Majorana-1.gguf) | 5.71 GB | 5.54 GiB |
+| [Inkling 2 Mini, Q4_K_M](https://huggingface.co/lmstudio-community/Inkling-2-Mini-GGUF/blob/23c938b028945d4b0fa9f71fb603b5cd1a683e71/Inkling-2-Mini-Q4_K_M.gguf) | 17.48 GB | 16.50 GiB |
+
+Apple Silicon shares GPU memory with the rest of the system. The estimates
+include the weights, KV cache growth and working buffers. The GPU budget
+accounts for Metal, macOS and host allocations. Actual usage varies with
+the workload. Choose **5** to change settings and recalculate.
+
+Choose **1–3** to download or reuse a verified model in
+`~/.local/share/major-metal/models/`. Setup uses `curl` and verifies file size
+and SHA-256 before saving the model. Choose **4** (the default) for a local
+GGUF or to put the file in place later. Setup asks before installing a model
+that exceeds the budget. The server still checks available capacity at startup.
+
+Setup saves `~/.config/major-metal/config.toml` and asks before replacing it.
+Use `--config` to keep a separate configuration for another model.
+
+```sh
+mm init --config work.toml
+mm serve --config work.toml
 ```
 
 ### Start the server
@@ -56,8 +86,8 @@ file takes precedence. To always use the installed config, run
 ### Use the CLI directly
 
 `run` and `chat` run locally and skip the server config. These examples use
-the installer's defaults. For custom settings, use the commands printed
-after setup.
+Majorana-1S with the default settings. For another model, use the commands
+printed by `mm init`.
 
 ```sh
 MODEL="$HOME/.local/share/major-metal/models/Majorana-1-1.5bpw.gguf"
@@ -197,7 +227,7 @@ version tags. The workflow uploads a build artifact for each successful run.
 GPU and full-model tests use local fixtures and run separately.
 
 To publish a release, tag a tested commit with the CLI version prefixed by
-`v` (for example, `v0.1.1`) and push the tag. After verifying the version and
+`v` (for example, `v0.1.2`) and push the tag. After verifying the version and
 checksums, CI publishes the `aarch64-apple-darwin` CLI, its SHA-256 file and
 `install.sh` to [GitHub Releases](https://github.com/antstanley/major-metal/releases).
 To test the release locally, run `sh scripts/package.sh` then
