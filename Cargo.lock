@@ -418,6 +418,7 @@ dependencies = [
  "major-metal-text",
  "serde_json",
  "tempfile",
+ "toml_edit",
 ]
 
 [[package]]
