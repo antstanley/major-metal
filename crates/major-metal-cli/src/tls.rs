@@ -21,6 +21,8 @@ use std::{
 
 const TLS_CERT_CHAIN_MAX: usize = 16;
 const HTTP3_MAX_UNI_STREAMS: u32 = 4;
+/// Send a QUIC keep-alive ping after one third of the idle timeout without traffic.
+const HTTP3_KEEP_ALIVE_DIVISOR: u32 = 3;
 
 pub struct TlsMaterial {
     certs: Vec<CertificateDer<'static>>,
@@ -122,6 +124,13 @@ impl TlsMaterial {
 
     /// Build a QUIC `quinn::ServerConfig` for HTTP/3 (TLS 1.3, ALPN `h3`, bounded streams and idle timeout).
     pub fn quic_server_config(&self) -> Result<quinn::ServerConfig> {
+        self.quic_server_config_with_idle(Duration::from_millis(HTTP3_IDLE_TIMEOUT_MS))
+    }
+
+    pub(crate) fn quic_server_config_with_idle(
+        &self,
+        idle: Duration,
+    ) -> Result<quinn::ServerConfig> {
         let mut tls_cfg = self.base_tls13_config()?;
         tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
         // Disable 0-RTT early data so non-idempotent POST inference requests cannot be replayed.
@@ -132,9 +141,16 @@ impl TlsMaterial {
         let mut transport = quinn::TransportConfig::default();
         transport.max_concurrent_bidi_streams(HTTP3_MAX_CONCURRENT_STREAMS.into());
         transport.max_concurrent_uni_streams(HTTP3_MAX_UNI_STREAMS.into());
-        let idle = quinn::IdleTimeout::try_from(Duration::from_millis(HTTP3_IDLE_TIMEOUT_MS))
-            .map_err(|_| "invalid QUIC idle timeout")?;
+        // Keep-alive pings stop QUIC from timing out a connection whose request is still
+        // generating without sending bytes (queued work or a non-streaming response).
+        // `http3` closes connections that have no active request, so idle peers still leave.
+        let keep_alive = idle / HTTP3_KEEP_ALIVE_DIVISOR;
+        if keep_alive.is_zero() {
+            return Err("invalid QUIC idle timeout".into());
+        }
+        let idle = quinn::IdleTimeout::try_from(idle).map_err(|_| "invalid QUIC idle timeout")?;
         transport.max_idle_timeout(Some(idle));
+        transport.keep_alive_interval(Some(keep_alive));
         server_cfg.transport_config(Arc::new(transport));
         const {
             assert!(HTTP3_MAX_CONCURRENT_STREAMS > 0);

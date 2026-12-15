@@ -29,7 +29,7 @@ This component does **not** own: tokenization ([`02-gguf-and-tokenizer.md`](02-g
 |---|---|---|
 | `HTTP_HEADER_BYTES_MAX` | `65_536` (`64 KiB`) | Maximum HTTP request header block size |
 | `HTTP_BODY_BYTES_MAX` | `16_777_216` (`16 MiB`) | Maximum HTTP JSON request body (`413 Payload Too Large` above cap) |
-| `HTTP_CONNS_MAX` | `64` | Maximum concurrent open TCP and QUIC connections (`503` / QUIC refuse above cap) |
+| `HTTP_CONNS_MAX` | `64` | Maximum concurrent open TCP and QUIC connections. Above the cap, a plain-TCP-only listener answers `503`, a TLS-enabled TCP listener drops the connection, and QUIC refuses it |
 | `HTTP_QUEUE_DEPTH_MAX` | `32` | Maximum queued inference requests awaiting a free batch lane (`429` above cap) |
 | `HTTP_READ_TIMEOUT_MS` | `30_000` | Socket header/body read timeout |
 | `HTTP_SSE_KEEPALIVE_MS` | `15_000` | SSE comment heartbeat interval during long prefills |
@@ -42,7 +42,7 @@ This component does **not** own: tokenization ([`02-gguf-and-tokenizer.md`](02-g
 | `HTTP_OUTPUT_BYTES_MAX` | `16_777_216` | Maximum buffered JSON response or individual SSE event |
 | `HTTP2_MAX_CONCURRENT_STREAMS` | `8` | Maximum concurrent HTTP/2 request streams per TCP connection |
 | `HTTP3_MAX_CONCURRENT_STREAMS` | `8` | Maximum concurrent bidirectional HTTP/3 request streams per QUIC connection |
-| `HTTP3_IDLE_TIMEOUT_MS` | `30_000` | Maximum HTTP/3 QUIC connection idle timeout (`HTTP_READ_TIMEOUT_MS`) |
+| `HTTP3_IDLE_TIMEOUT_MS` | `30_000` | QUIC transport idle timeout and maximum time an HTTP/3 connection may stay open with no active request (`HTTP_READ_TIMEOUT_MS`). The server sends QUIC keep-alive pings every third of this value |
 | `TLS_PEM_BYTES_MAX` | `1_048_576` (`1 MiB`) | Maximum TLS PEM certificate or private key file size |
 
 Charge live bodies, parsed data, queued requests and output buffers to the host budget as they grow. Reject work before exceeding the aggregate budget even when a per-request limit allows it. Admission checks the connection cap first, then headers, body size, JSON, model, sampling options and total context including any mounted prefix. Queue only validated work. A peer disconnect or timeout cancels queued work and drains active buffers before reuse.
@@ -108,6 +108,8 @@ Default bind address is `127.0.0.1:8080`. Binding to non-loopback addresses (`0.
 - **HTTP/1.1 (default):** Runs over plain TCP on `--bind`. When TLS is configured, also serves HTTPS HTTP/1.1 via ALPN `http/1.1`.
 - **HTTP/2 (`--http2`):** Served over TLS 1.3 via ALPN `h2` when TLS is configured, and via cleartext prior-knowledge `h2c` on plain TCP or loopback binds. Bounded by `HTTP2_MAX_CONCURRENT_STREAMS` (`8`) and `HTTP_HEADER_BYTES_MAX` (`64 KiB`).
 - **HTTP/3 (`--http3`):** Served over QUIC/UDP on the exact same resolved `--bind` port alongside TCP. Requires TLS 1.3 (`--tls-cert` + `--tls-key`, or `--tls-self-signed` on loopback). Advertises `Alt-Svc: h3=":<port>"; ma=86400` on HTTP/1.1 and HTTP/2 responses. Bounded by `HTTP3_MAX_CONCURRENT_STREAMS` (`8`), `HTTP3_IDLE_TIMEOUT_MS` (`30_000`), and `HTTP_HEADER_BYTES_MAX`.
+- **Connection lifetime:** A queued or generating request keeps its connection open even when no bytes flow. QUIC keep-alive pings prevent a transport idle timeout during silent generations. HTTP/2 and HTTP/3 connections close after one full idle period (`HTTP_READ_TIMEOUT_MS` / `HTTP3_IDLE_TIMEOUT_MS`) with no active or just-finished request, so keep-alive pings cannot pin an `HTTP_CONNS_MAX` slot.
+- **Disconnect detection:** HTTP/1.1 treats TCP EOF and, over TLS, a `close_notify` alert as a peer disconnect. HTTP/2 treats `RST_STREAM` or connection loss as a disconnect. HTTP/3 treats connection loss as a disconnect. A single HTTP/3 stream cancellation (`STOP_SENDING`) is observed only at the next response write, because `h3` does not expose it earlier, so a cancelled non-streaming HTTP/3 request runs to completion.
 - **TLS 1.3 security:** Disables 0-RTT early data (`max_early_data_size = 0`) to prevent POST replay. On non-loopback binds with TLS configured, TCP drops cleartext connections. On loopback binds, TCP multiplexes TLS and cleartext so local HTTP/1.1, `h2c`, HTTPS HTTP/1.1, HTTPS HTTP/2, and HTTP/3 share one port cleanly. `--tls-self-signed` is rejected on non-loopback binds and logs its leaf certificate SHA-256 hex fingerprint.
 
 ---

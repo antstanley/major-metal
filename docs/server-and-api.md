@@ -43,6 +43,8 @@ By default, `mm serve` listens for plain HTTP/1.1 over TCP. You can turn on HTTP
 - **HTTP/3 discovery:** When `--http3` is on, every HTTP/1.1 and HTTP/2 response includes `Alt-Svc: h3=":<port>"; ma=86400` so clients can upgrade to QUIC.
 - **Self-signed testing:** `--tls-self-signed` creates a temporary certificate for `localhost`, `127.0.0.1`, and `::1`, prints its SHA-256 fingerprint at startup, and is rejected on non-loopback binds.
 - **Replay safety:** TLS 1.3 0-RTT early data is disabled so `POST` inference requests cannot be replayed.
+- **Long requests:** A connection stays open while a request is queued or generating, even when no bytes flow. The server sends QUIC keep-alive pings on HTTP/3, so you do not need to configure client pings.
+- **Cancelling a request:** Close the connection (any protocol) or reset the stream (HTTP/2) to stop generation and free the lane. On HTTP/3, cancelling one stream stops a streaming response at its next event, but a non-streaming request runs to completion. Close the QUIC connection to stop it sooner.
 
 ### Quick Local Test (HTTP/2 and HTTP/3)
 
@@ -267,7 +269,7 @@ data: [DONE]
 
 | Limit | Value |
 | --- | --- |
-| Concurrent open TCP and QUIC connections | `64` |
+| Concurrent open TCP and QUIC connections | `64` (plain HTTP/1.1 gets `503`; TLS and QUIC connections above the limit are closed) |
 | Concurrent HTTP/2 streams per TCP connection | `8` |
 | Concurrent HTTP/3 streams per QUIC connection | `8` |
 | Queued inference requests | `32` |
@@ -277,7 +279,8 @@ data: [DONE]
 | TLS certificate or key PEM file | `1 MiB` |
 | `max_tokens` per request | `65,536` |
 | Function tools per request | `128` |
-| Read, write, queue, and QUIC idle timeouts | `30 s` (`5 s` per-read body idle timeout) |
+| Read, write, and queue timeouts | `30 s` (`5 s` per-read body idle timeout) |
+| HTTP/2 or HTTP/3 connection with no active request | Closed after `30 s` |
 | SSE keep-alive heartbeat | `15 s` (`: keep-alive`) |
 
 ---

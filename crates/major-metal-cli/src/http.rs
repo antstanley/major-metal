@@ -103,6 +103,17 @@ impl Failure {
     }
 }
 
+/// Serialize a JSON response body once, bounded by `HTTP_OUTPUT_BYTES_MAX`.
+pub(crate) fn json_body(value: &Value) -> Http<String> {
+    let body = value.to_string();
+    if body.len() as u64 > HTTP_OUTPUT_BYTES_MAX {
+        return Err(Failure::Internal);
+    }
+    assert!(!body.is_empty());
+    assert!(body.len() as u64 <= HTTP_OUTPUT_BYTES_MAX);
+    Ok(body)
+}
+
 /// Protocol-agnostic response writer shared by HTTP/1.1, HTTP/2, and HTTP/3.
 pub(crate) trait Responder {
     fn connected(&mut self) -> bool;
@@ -625,6 +636,7 @@ const IO_BYTES: usize = 8192;
 pub(crate) const HTTP_BODY_IDLE_TIMEOUT_MS: u64 = 5_000;
 const FAST_REJECT_TIMEOUT_MS: u64 = 50;
 const MAX_EINTR_RETRIES: usize = 64;
+const TLS_PROBE_READS_MAX: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FramedRoute {
@@ -725,6 +737,23 @@ impl Transport {
     fn is_tls(&self) -> bool {
         matches!(self, Self::Tls(_))
     }
+    /// Probe peer liveness without blocking and without consuming request bytes.
+    fn peer_open(&mut self) -> bool {
+        if self.socket().set_nonblocking(true).is_err() {
+            return false;
+        }
+        let live = match self {
+            Self::Plain(s) => match s.peek(&mut [0]) {
+                Ok(n) => n > 0,
+                Err(e) => would_block(&e),
+            },
+            Self::Tls(t) => tls_peer_open(t),
+        };
+        if self.socket().set_nonblocking(false).is_err() {
+            return false;
+        }
+        live
+    }
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
@@ -743,6 +772,34 @@ impl Transport {
             Self::Tls(t) => t.flush(),
         }
     }
+}
+
+fn would_block(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+    )
+}
+
+/// Decrypt pending TLS records on a nonblocking socket to find a `close_notify` alert or EOF.
+///
+/// A raw `peek` cannot tell an alert from request bytes, so a peer that closes TLS gracefully
+/// would look alive. Decrypted plaintext stays buffered in `conn` for later reads.
+fn tls_peer_open(t: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>) -> bool {
+    for _ in 0..TLS_PROBE_READS_MAX {
+        match t.conn.read_tls(&mut t.sock) {
+            Ok(0) => return false,
+            Ok(_) => match t.conn.process_new_packets() {
+                Ok(state) if state.peer_has_closed() => return false,
+                Ok(_) => {}
+                Err(_) => return false,
+            },
+            Err(e) if would_block(&e) => return true,
+            // rustls reports a full plaintext buffer as `Other`: the peer is alive and pipelining.
+            Err(e) => return e.kind() == ErrorKind::Other,
+        }
+    }
+    true
 }
 
 impl Drop for Transport {
@@ -836,22 +893,8 @@ impl Client {
             write_timeout: None,
         }
     }
-    pub fn connected(&self) -> bool {
-        let sock = self.transport.socket();
-        if sock.set_nonblocking(true).is_err() {
-            return false;
-        }
-        let live = match sock.peek(&mut [0]) {
-            Ok(n) => n > 0,
-            Err(e) => matches!(
-                e.kind(),
-                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-            ),
-        };
-        if sock.set_nonblocking(false).is_err() {
-            return false;
-        }
-        live
+    pub fn connected(&mut self) -> bool {
+        self.transport.peer_open()
     }
     pub fn write(&mut self, bytes: &[u8]) -> Http<()> {
         self.write_with_timeout(bytes, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
@@ -1118,7 +1161,13 @@ pub(crate) mod test_support {
         pub(crate) gate: Arc<Gate>,
         pub(crate) connections: AtomicU32,
         pub(crate) alt_svc_port: Option<u16>,
+        /// Requests abandoned because the responder reported a peer disconnect.
+        pub(crate) cancelled: AtomicU32,
     }
+
+    const MOCK_DELAY_POLL_MS: u64 = 20;
+    const MOCK_DELAY_MAX_MS: u64 = 120_000;
+    const MOCK_PAD_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
     impl MockService {
         pub(crate) fn new(alt_svc_port: Option<u16>) -> Arc<Self> {
@@ -1128,6 +1177,7 @@ pub(crate) mod test_support {
                 gate,
                 connections: AtomicU32::new(0),
                 alt_svc_port,
+                cancelled: AtomicU32::new(0),
             })
         }
     }
@@ -1165,7 +1215,28 @@ pub(crate) mod test_support {
                 return Err(Failure::Bad);
             }
             lease.admit(|| responder.connected())?;
+            // `delay_ms` models a long silent generation that polls peer liveness.
+            let delay_ms = v.get("delay_ms").and_then(Value::as_u64).unwrap_or(0);
+            assert!(delay_ms <= MOCK_DELAY_MAX_MS);
+            let deadline = Instant::now() + Duration::from_millis(delay_ms);
+            for _ in 0..=(delay_ms / MOCK_DELAY_POLL_MS) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if !responder.connected() {
+                    self.cancelled.fetch_add(1, Ordering::AcqRel);
+                    return Err(Failure::Disconnected);
+                }
+                std::thread::sleep(Duration::from_millis(MOCK_DELAY_POLL_MS));
+            }
+            // `pad` models a response larger than transport flow-control windows.
+            let pad_bytes = v.get("pad").and_then(Value::as_u64).unwrap_or(0);
+            assert!(pad_bytes <= MOCK_PAD_BYTES_MAX);
+            let pad = "x".repeat(usize::try_from(pad_bytes).map_err(|_| Failure::Bad)?);
             let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            if !stream && pad_bytes > 0 {
+                return responder.send_json(200, "OK", &json!({"id":"gen_mock","pad":pad}));
+            }
             if !stream {
                 let payload = match kind {
                     Kind::Chat => {
@@ -1181,6 +1252,9 @@ pub(crate) mod test_support {
                 return responder.send_json(200, "OK", &payload);
             }
             responder.begin_sse()?;
+            if pad_bytes > 0 {
+                responder.send_event(&json!({"id":"gen_mock","pad":pad}))?;
+            }
             if v.get("fail_mid_sse").and_then(Value::as_bool) == Some(true) {
                 return Err(Failure::Internal);
             }
@@ -1445,6 +1519,51 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!live);
+    }
+    #[test]
+    fn tls_connected_detects_close_notify_and_keeps_pipelined_bytes_readable() {
+        let tls = TlsMaterial::generate_self_signed().unwrap();
+        let server_cfg = tls.tcp_server_config(false).unwrap();
+        let client_cfg = tls.test_client_config(vec![b"http/1.1".to_vec()]);
+        let (server_sock, client_sock) = socket_pair();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let peer = std::thread::spawn(move || {
+            let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let conn = rustls::ClientConnection::new(client_cfg, name).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, client_sock);
+            stream.write_all(b"ping").unwrap();
+            stream.flush().unwrap();
+            go_rx.recv().unwrap();
+            // Graceful TLS shutdown: close_notify alert followed by TCP FIN.
+            stream.conn.send_close_notify();
+            stream.flush().unwrap();
+        });
+        let conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let transport = Transport::Tls(Box::new(rustls::StreamOwned::new(conn, server_sock)));
+        let mut client = Client::from_transport(transport, None);
+        // Reading drives the handshake; the peer stays open afterwards.
+        let mut buf = [0u8; 2];
+        let n = client
+            .read_bounded(&mut buf, Instant::now(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(&buf[..n], b"pi");
+        assert!(client.connected());
+        // Liveness probing must not discard plaintext that is still buffered.
+        let n = client
+            .read_bounded(&mut buf, Instant::now(), Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(&buf[..n], b"ng");
+        go_tx.send(()).unwrap();
+        peer.join().unwrap();
+        let mut live = true;
+        for _ in 0..50 {
+            live = client.connected();
+            if !live {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!live, "close_notify must count as a peer disconnect");
     }
     #[test]
     fn alt_svc_header_and_native_sse_error_envelope() {

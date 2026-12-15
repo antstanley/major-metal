@@ -3,7 +3,7 @@ use crate::{
     admission::Lease,
     http::{
         Connection, Failure, FramedRoute, HTTP_BODY_IDLE_TIMEOUT_MS, Http, Responder, Service,
-        validate_framed_request,
+        json_body, validate_framed_request,
     },
 };
 use bytes::Bytes;
@@ -116,10 +116,10 @@ async fn handle_stream<S: Service>(
     };
 
     match route {
-        FramedRoute::Get { path } => match service.diagnostics(&path) {
-            Ok(val) => {
+        FramedRoute::Get { path } => match service.diagnostics(&path).and_then(|v| json_body(&v)) {
+            Ok(body) => {
                 // Peer disconnect while writing diagnostics JSON is non-fatal.
-                let _ = send_json_async(respond, 200, &val, alt_svc_port).await;
+                let _ = send_json_async(respond, 200, body, alt_svc_port).await;
             }
             Err(e) => send_error_async(respond, e, api, alt_svc_port).await,
         },
@@ -280,13 +280,11 @@ async fn write_h2_bytes(
 async fn send_json_async(
     mut respond: h2::server::SendResponse<Bytes>,
     status_code: u16,
-    value: &Value,
+    body: String,
     alt_svc_port: Option<u16>,
 ) -> Http<()> {
-    let body = value.to_string();
-    if body.len() as u64 > HTTP_OUTPUT_BYTES_MAX {
-        return Err(Failure::Internal);
-    }
+    assert!(!body.is_empty());
+    assert!(body.len() as u64 <= HTTP_OUTPUT_BYTES_MAX);
     let resp = build_response(status_code, "application/json", false, alt_svc_port)?;
     let mut stream = respond
         .send_response(resp, false)
@@ -303,11 +301,11 @@ async fn send_error_async(
     if e == Failure::Disconnected {
         return;
     }
-    let body = e.body(api);
-    if send_json_async(respond, e.status_code(), &body, alt_svc_port)
-        .await
-        .is_err()
-    {
+    let sent = match json_body(&e.body(api)) {
+        Ok(body) => send_json_async(respond, e.status_code(), body, alt_svc_port).await,
+        Err(e) => Err(e),
+    };
+    if sent.is_err() {
         // Peer disconnected while writing HTTP/2 error response.
         let _ = writeln!(
             std::io::stderr(),
@@ -367,9 +365,12 @@ impl H2Responder {
             }
         } else {
             match state {
-                H2State::Pending(respond) => {
-                    send_json_async(respond, e.status_code(), &body, self.alt_svc_port).await
-                }
+                H2State::Pending(respond) => match json_body(&body) {
+                    Ok(body) => {
+                        send_json_async(respond, e.status_code(), body, self.alt_svc_port).await
+                    }
+                    Err(e) => Err(e),
+                },
                 _ => Err(Failure::Internal),
             }
         };
@@ -431,6 +432,8 @@ impl Responder for H2Responder {
     }
 
     fn send_json(&mut self, status_code: u16, _reason: &str, value: &Value) -> Http<()> {
+        // Serialize before taking the stream so an oversized body still gets a `500`.
+        let body = json_body(value)?;
         let state = std::mem::replace(&mut self.state, H2State::Closed);
         let H2State::Pending(respond) = state else {
             return Err(Failure::Internal);
@@ -438,7 +441,7 @@ impl Responder for H2Responder {
         self.handle.block_on(send_json_async(
             respond,
             status_code,
-            value,
+            body,
             self.alt_svc_port,
         ))
     }
@@ -639,6 +642,107 @@ mod tests {
                     .load(std::sync::atomic::Ordering::Acquire),
                 0
             );
+        });
+    }
+
+    #[test]
+    fn h2c_delivers_responses_larger_than_flow_control_windows() {
+        run_async(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let service = MockService::new(None);
+            let svc = Arc::clone(&service);
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let active = try_acquire_connection(&svc).unwrap();
+                let opts = TcpDispatchOptions {
+                    enable_http2: true,
+                    allow_cleartext: true,
+                    tls_acceptor: None,
+                };
+                serve_tcp_connection(tcp, active, opts).await;
+            });
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (mut client, conn) = h2::client::handshake(stream).await.unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            const PAD: usize = 1_000_000;
+            for body in [
+                format!(r#"{{"pad":{PAD}}}"#),
+                format!(r#"{{"pad":{PAD},"stream":true}}"#),
+            ] {
+                let req = http::Request::builder()
+                    .method("POST")
+                    .uri("/generate")
+                    .body(())
+                    .unwrap();
+                let (resp_fut, mut send) = client.send_request(req, false).unwrap();
+                let streaming = body.contains("stream");
+                send.send_data(Bytes::from(body), true).unwrap();
+                let (status, _, text) = tokio::time::timeout(Duration::from_secs(10), async {
+                    read_h2_response(resp_fut.await.unwrap()).await
+                })
+                .await
+                .expect("large HTTP/2 response must not stall");
+                assert_eq!(status, 200);
+                assert!(text.len() > PAD, "{}", text.len());
+                assert!(text.contains(&"x".repeat(PAD)));
+                assert_eq!(text.ends_with("data: [DONE]\n\n"), streaming);
+            }
+            drop(client);
+            conn_task.abort();
+            let _ = conn_task.await;
+            server_task.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn h2c_stream_reset_cancels_silent_generation() {
+        run_async(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let service = MockService::new(None);
+            let svc = Arc::clone(&service);
+            let server_task = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let active = try_acquire_connection(&svc).unwrap();
+                let opts = TcpDispatchOptions {
+                    enable_http2: true,
+                    allow_cleartext: true,
+                    tls_acceptor: None,
+                };
+                serve_tcp_connection(tcp, active, opts).await;
+            });
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let (mut client, conn) = h2::client::handshake(stream).await.unwrap();
+            let conn_task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = http::Request::builder()
+                .method("POST")
+                .uri("/generate")
+                .body(())
+                .unwrap();
+            let (resp_fut, mut send) = client.send_request(req, false).unwrap();
+            send.send_data(Bytes::from_static(br#"{"delay_ms":60000}"#), true)
+                .unwrap();
+            // Let the request reach the mock before cancelling only this stream.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send.send_reset(h2::Reason::CANCEL);
+            drop(resp_fut);
+            let cancelled = &service.cancelled;
+            for _ in 0..300 {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(cancelled.load(std::sync::atomic::Ordering::Acquire), 1);
+            drop(client);
+            conn_task.abort();
+            let _ = conn_task.await;
+            server_task.await.unwrap();
         });
     }
 
