@@ -549,7 +549,10 @@ impl Commands<'_> {
             self.prefill_token(kv, ids[0])?;
             return Ok(1);
         }
-        kv.grow(self)?;
+        if let Err(err) = kv.grow(self) {
+            self.abort_recording();
+            return Err(err);
+        }
         self.tile(Rows::Prompt(kv), &ids[..n])?;
         self.cursor = 0;
         kv.tokens.extend_from_slice(&ids[..n]);
