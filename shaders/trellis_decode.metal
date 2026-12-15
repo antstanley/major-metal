@@ -51,11 +51,11 @@ static inline float4 nv4_quad(device const ushort *codes, uint count, uint i) {
 // Four adjacent columns share one vector state or four overlapping scalar states.
 // Each iteration advances by whole 16x16 tiles, so the same word offsets apply.
 struct Quad {
-    uint words, first, second, third, shift, kind;
+    uint words, first, second, third, shift, kind, bits;
 };
 
 static inline Quad locate_quad(uint kind, uint bits, uint row, uint col) {
-    if (kind == 2) { return {0, 0, 0, 0, 0, 2}; }
+    if (kind == 2) { return {0, 0, 0, 0, 0, 2, 0}; }
     bool vec = kind == 3;
     uint words = bits * (vec ? 4 : 16);
     uint k = (row % 16) * 16 + col % 16;
@@ -63,7 +63,7 @@ static inline Quad locate_quad(uint kind, uint bits, uint row, uint col) {
     uint first = bit / 16;
     uint second = first + 1 == words ? 0 : first + 1;
     uint third = second + 1 == words ? 0 : second + 1;
-    return {words, first, second, third, bit % 16, kind};
+    return {words, first, second, third, bit % 16, kind, bits};
 }
 
 static inline uint4 quad_indices(device const ushort *tile, device const uint *d, Quad q) {
@@ -75,8 +75,8 @@ static inline uint4 quad_indices(device const ushort *tile, device const uint *d
         return (uint4(p, p, r, r) >> uint4(16, 24, 16, 24)) & 255;
     }
     // Only 3-bit groups can cross two boundaries (12 + 3*3 + 16 > 32 bits).
-    if (d[1] == 3) { window |= uint(tile[q.third]) >> (16 - q.shift); }
-    uint4 shifts = 16 - uint4(0, 1, 2, 3) * d[1];
+    if (q.bits == 3) { window |= uint(tile[q.third]) >> (16 - q.shift); }
+    uint4 shifts = 16 - uint4(0, 1, 2, 3) * q.bits;
     uint4 s = (uint4(window) >> shifts) & 65535;
     return (((s * d[4]) & 65535) >> 10) + (((s * d[5]) & 65535) >> 10);
 }
@@ -121,12 +121,12 @@ static inline float4 trellis_quad(device const ushort *codes, device const uint 
 }
 
 // Specialize the inner loop once per matrix, including the variable-rate experts.
-template<uint kind>
+template<uint kind, uint bits = 0>
 static inline float project_lane(device const float *input, device const ushort *codes,
     device const uint *d, device const half *gamma, device const half *lut,
     device const float *rbs, constant Args &a, uint2 group, uint lane) {
     uint row = group.x;
-    Quad q = locate_quad(kind, d[1], row, lane * 4);
+    Quad q = locate_quad(kind, bits ? bits : d[1], row, lane * 4);
     // The ABI guarantees 16-byte alignment and widths divisible by 16. Each lane
     // accumulates four-column dots in increasing order, then we reduce once.
     device const float4 *src = (device const float4 *)(input + group.y * a.width);
@@ -136,6 +136,31 @@ static inline float project_lane(device const float *input, device const ushort 
         acc += dot(w, src[i / 4]);
     }
     return acc;
+}
+
+// The dense attention rows of a short batch all use the same four-bit
+// matrix. Reuse decoded weights across adjacent tokens, preserving the
+// exact dot and reduction order of the single-row kernel.
+static inline void project_shared(device float *out, device const float *input,
+    device const ushort *codes, device const uint *d, device const half *gamma, float gain,
+    device const half *lut, device const float *rbs, constant Args &a, uint2 group, uint lane) {
+    constexpr uint rows = 4;
+    if (group.y % rows != 0) { return; }
+    uint count = min(rows, a.batch - group.y);
+    Quad q = locate_quad(0, 4, group.x, lane * 4);
+    device const float4 *x = (device const float4 *)(input + group.y * a.width);
+    float acc[rows] = {};
+    for (uint i = lane * 4; i < a.width; i += MM_SIMD * 4) {
+        float4 w = trellis_quad(codes + d[2], d, gamma, lut, rbs, a, group.x, i, q);
+        #pragma unroll
+        for (uint j = 0; j < rows; j++) {
+            if (j < count) { acc[j] += dot(w, x[(j * a.width + i) / 4]); }
+        }
+    }
+    for (uint j = 0; j < count; j++) {
+        float total = simd_sum(acc[j]);
+        if (lane == 0) { out[(group.y + j) * a.height + group.x] = gain * total; }
+    }
 }
 
 static inline void project(device float *out, device const float *input,
@@ -148,10 +173,21 @@ static inline void project(device float *out, device const float *input,
     if (!valid_codes(d, a)) { return; }
     device const half *gamma = scales + m * ((a.width + a.height) / 16);
     float acc;
-    switch (d[0]) {
-        case 0: acc = project_lane<0>(input, codes, d, gamma, lut, rbs, a, group, lane); break;
-        case 2: acc = project_lane<2>(input, codes, d, gamma, lut, rbs, a, group, lane); break;
-        default: acc = project_lane<3>(input, codes, d, gamma, lut, rbs, a, group, lane); break;
+    // All attention matrices use four bits. The largest head group uses two.
+    if (d[0] == 0 && d[1] == 4) {
+        if (a.batch > 1 && a.parts == 1 && a.experts == 1) {
+            project_shared(out, input, codes, d, gamma, gain[m], lut, rbs, a, group, lane);
+            return;
+        }
+        acc = project_lane<0, 4>(input, codes, d, gamma, lut, rbs, a, group, lane);
+    } else if (d[0] == 0 && d[1] == 2) {
+        acc = project_lane<0, 2>(input, codes, d, gamma, lut, rbs, a, group, lane);
+    } else if (d[0] == 0) {
+        acc = project_lane<0>(input, codes, d, gamma, lut, rbs, a, group, lane);
+    } else if (d[0] == 2) {
+        acc = project_lane<2>(input, codes, d, gamma, lut, rbs, a, group, lane);
+    } else {
+        acc = project_lane<3>(input, codes, d, gamma, lut, rbs, a, group, lane);
     }
     float total = simd_sum(acc);
     if (lane == 0) {

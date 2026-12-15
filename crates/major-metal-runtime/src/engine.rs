@@ -116,7 +116,12 @@ impl Commands<'_> {
             };
             self.norm(&input, &norm)
         };
-        Ok([source("q", 0)?, source("k", 1)?, source("v", 2)?])
+        let q = source("q", 0)?;
+        if !l.global && msg.is_none() {
+            // On the first pass, sliding-window Q, K and V share a single norm.
+            return Ok([q.clone(), q.clone(), q]);
+        }
+        Ok([q, source("k", 1)?, source("v", 2)?])
     }
     fn key_value(&mut self, layer: Layer, cache: &KvCache, axis: &str, x: &B) -> Result<B> {
         let name = format!("blk.{}.attn_{axis}", layer.physical);

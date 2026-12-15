@@ -3,6 +3,10 @@
 use major_metal_core::{abi::Args, limits::*, ports::*, *};
 use major_metal_metal::Metal;
 
+#[path = "vectors/attention.rs"]
+mod attention;
+#[path = "vectors/routing.rs"]
+mod routing;
 #[path = "vectors/trellis.rs"]
 mod trellis;
 

@@ -304,7 +304,7 @@ impl Args {
             }
             "k_loop_ctrl" => Signature::groups(72, 1, 32, vec![e, e, e, e, e]),
             "k_concat" => Signature::groups(72, 1, 32, vec![2 * e, e, e]),
-            "k_situ_moe_route" => Signature::groups(1, 1, 128, vec![64, 512, 512]),
+            "k_situ_moe_route" => Signature::groups(1, 1, 32, vec![64, 512, 512]),
             "k_situ" => Signature::groups(36, 8, 32, vec![8 * 1152 * 4, 8 * 2304 * 4]),
             "k_trellis_moe_comb_dec" => Signature::groups(72, 1, 32, vec![e, 8 * e, 64]),
             "k_conv4_kv_clip"
@@ -392,7 +392,14 @@ impl Args {
         if self.flags == 2 {
             sizes.push(24 * 130 * 4)
         }
-        Signature::groups(24, 1, 32, sizes)
+        // One group per head. Long dense histories use eight independent
+        // partial softmax reductions. Sparse background already has a sum.
+        let threads = if self.flags == 0 && prefix + count >= 128 {
+            256
+        } else {
+            32
+        };
+        Signature::groups(24, 1, threads, sizes)
     }
 }
 

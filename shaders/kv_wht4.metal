@@ -30,10 +30,15 @@ kernel void k_kv_wht4_pack(device uchar *dst [[buffer(0)]], device const float4 
     }
 }
 
-static inline float4 load_row(device const uchar *row, uint tag, uint lane) {
+static inline float4 load_coordinates(device const uchar *row, uint tag, uint lane) {
     if (tag == 256) { return float4(((device const half4 *)row)[lane]); }
     if (tag == 128) { return float4(((device const char4 *)row)[lane]) / 16; }
     uint packed = ((device const ushort *)row)[lane];
     uint4 q = uint4(packed, packed >> 4, packed >> 8, packed >> 12) & 15;
-    return wht128((float4(q) - 8) * ((device const float *)row)[16], lane);
+    return (float4(q) - 8) * ((device const float *)row)[16];
+}
+
+static inline float4 load_row(device const uchar *row, uint tag, uint lane) {
+    float4 coords = load_coordinates(row, tag, lane);
+    return tag == 68 ? wht128(coords, lane) : coords;
 }

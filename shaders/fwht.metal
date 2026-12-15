@@ -38,13 +38,16 @@ static inline void higher(threadgroup float *v, uint n, uint radix, uint tid) {
     }
 }
 
+// Majorana-1S uses these fixed radices. Let the compiler fold the order,
+// butterfly stages and sign matrix, retaining a generic path for other sizes.
+template<uint fixed_block>
 static inline void rotate(device float *dst, device const float *src,
     device const uchar *signs, device const float *io, device const uint *desc,
     device const uint *ids, constant Args &a, uint2 group, uint tid,
     threadgroup float *v, bool out) {
     uint m = matrix_id(a, ids, group.y);
     if (m >= a.experts * a.parts) { return; }
-    uint n = a.block, len = out ? a.height : a.width;
+    uint n = fixed_block ? fixed_block : a.block, len = out ? a.height : a.width;
     uint start = group.x * n, base = group.y * len + start;
     uint sign_base = (a.width + a.height) * m + (out ? a.width : 0) + start;
     if (n == 1 || desc[8 * m] == 2) {
@@ -87,7 +90,12 @@ kernel void NAME(device float *dst [[buffer(0)]],                               
     device const uint *ids [[buffer(5)]], constant Args &a [[buffer(6)]],        \
     uint2 g [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]]) { \
     threadgroup float v[3072];                                                  \
-    rotate(dst, src, signs, io, d, ids, a, g, t, v, OUT);                       \
+    if (a.block == 384) { rotate<384>(dst, src, signs, io, d, ids, a, g, t, v, OUT); } \
+    else if (a.block == 768) { rotate<768>(dst, src, signs, io, d, ids, a, g, t, v, OUT); } \
+    else if (a.block == 3072) { rotate<3072>(dst, src, signs, io, d, ids, a, g, t, v, OUT); } \
+    else if (a.block == 1024) { rotate<1024>(dst, src, signs, io, d, ids, a, g, t, v, OUT); } \
+    else if (a.block == 32) { rotate<32>(dst, src, signs, io, d, ids, a, g, t, v, OUT); } \
+    else { rotate<0>(dst, src, signs, io, d, ids, a, g, t, v, OUT); }                       \
 }
 MM_ROT(k_trellis_rot_in, false)
 MM_ROT(k_trellis_rot_in_grp, false)

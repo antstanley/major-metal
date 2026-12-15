@@ -144,7 +144,7 @@ impl<'a> Commands<'a> {
             return Err(Error::Limit);
         }
         let output = self.scratch(signature.bytes[0])?;
-        self.encode_into(name, args, inputs, output.clone())?;
+        self.record_op(name, args, signature, inputs, output.clone())?;
         Ok(output)
     }
     pub(crate) fn encode_into(
@@ -158,7 +158,18 @@ impl<'a> Commands<'a> {
             return Err(Error::Limit);
         }
         let signature = args.signature(name)?;
-        let mut bindings = vec![output];
+        self.record_op(name, args, signature, inputs, output)
+    }
+    fn record_op(
+        &mut self,
+        name: &str,
+        args: Args,
+        signature: Signature,
+        inputs: &[BufferBinding],
+        output: BufferBinding,
+    ) -> Result<()> {
+        let mut bindings = Vec::with_capacity(inputs.len() + 2);
+        bindings.push(output);
         bindings.extend_from_slice(inputs);
         bindings.push(BufferBinding {
             handle: self.uniforms.clone(),
@@ -186,6 +197,16 @@ impl<'a> Commands<'a> {
         assert!(self.params.len() as u64 <= UNIFORM_BYTES);
         assert!(self.cursor <= self.size);
         Ok(())
+    }
+    /// Allow several tiled layers in flight while leaving room for the next one.
+    pub(crate) fn layer_fits(&self, rows: usize) -> bool {
+        // Per row, at most four control stacks plus attention, experts and
+        // seven history copies. Matrix dispatches are shared across rows.
+        const ROW_OPS: usize = 128;
+        const SHARED_OPS: usize = 64;
+        assert!((1..=BATCH_LANES_MAX as usize).contains(&rows));
+        assert!(self.ops.len() <= OPS_MAX);
+        OPS_MAX - self.ops.len() >= rows * ROW_OPS + SHARED_OPS
     }
     fn enqueue(&self, range: std::ops::Range<usize>) -> Result<CommandBatchId> {
         let gpu = &self.model.gpu;
