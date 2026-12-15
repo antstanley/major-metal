@@ -42,7 +42,7 @@ fn expected(a: Args, d: [u32; 8], codes: &[u16]) -> Vec<u16> {
             let scale = if d[6] == 1 { x } else { wave };
             let block = a.flags == 2 && (row + col / 256) % 2 == 1;
             let sign = if (scale % 2 == 1) ^ block { 0x8000 } else { 0 };
-            weights.push(sign | (0x3c00 + d[3] as u16 + idx));
+            weights.push(sign | (0x3c00 + u16::try_from(d[3]).unwrap() + idx));
         }
     }
     weights

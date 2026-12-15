@@ -1,10 +1,16 @@
 use crate::{Object, Result};
 use major_metal_core::ports::{BackendError, MetalCapabilityTier};
+use objc2::{rc::autoreleasepool, runtime::NSObjectProtocol, sel};
 use objc2_foundation::NSString;
 use objc2_metal::*;
 use std::collections::HashMap;
 
-pub(crate) type Pipelines = HashMap<&'static str, Object<dyn MTLComputePipelineState>>;
+pub(crate) struct PipelineInfo {
+    pub state: Object<dyn MTLComputePipelineState>,
+    pub static_tg_mem_bytes: u64,
+    pub max_total_threads: usize,
+}
+pub(crate) type Pipelines = HashMap<&'static str, PipelineInfo>;
 const SOURCE: &str = concat!(
     include_str!("../../../shaders/common_abi.h"),
     include_str!("../../../shaders/inkling_ops.metal"),
@@ -69,52 +75,73 @@ const KERNELS: &[&str] = &[
 ];
 
 fn compile(device: &ProtocolDevice, accelerate: bool) -> Result<Pipelines> {
-    let options = MTLCompileOptions::new();
-    let (language, preamble) = if accelerate {
-        (MTLLanguageVersion::Version4_0, "#define MAJOR_METAL_V4 1\n")
-    } else {
-        (MTLLanguageVersion::Version3_1, "")
-    };
-    options.setLanguageVersion(language);
-    options.setMathMode(MTLMathMode::Safe);
-    let code = NSString::from_str(&format!("{preamble}{SOURCE}"));
-    let lib = device
-        .newLibraryWithSource_options_error(&code, Some(&options))
-        .map_err(|e| BackendError::Compilation(e.to_string()))?;
-    let mut map = Pipelines::new();
-    for &name in KERNELS {
-        let function = lib
-            .newFunctionWithName(&NSString::from_str(name))
-            .ok_or_else(|| BackendError::Compilation(name.into()))?;
-        let pipeline = device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|e| BackendError::Compilation(e.to_string()))?;
-        if pipeline.threadExecutionWidth() != 32 {
-            return Err(BackendError::Device);
+    autoreleasepool(|_| {
+        let options = MTLCompileOptions::new();
+        let (language, preamble) = if accelerate {
+            (MTLLanguageVersion::Version4_0, "#define MAJOR_METAL_V4 1\n")
+        } else {
+            (MTLLanguageVersion::Version3_1, "")
+        };
+        options.setLanguageVersion(language);
+        if options.respondsToSelector(sel!(setMathMode:)) {
+            options.setMathMode(MTLMathMode::Safe);
+        } else {
+            // macOS 14 lacks `MTLCompileOptions.setMathMode:`; fall back to
+            // disabling fast math via `setFastMathEnabled(false)`.
+            #[allow(deprecated)]
+            options.setFastMathEnabled(false);
         }
-        map.insert(name, pipeline);
-    }
-    assert!(!map.is_empty());
-    assert_eq!(map.len(), KERNELS.len());
-    Ok(map)
+        let code = NSString::from_str(&format!("{preamble}{SOURCE}"));
+        let lib = device
+            .newLibraryWithSource_options_error(&code, Some(&options))
+            .map_err(|e| BackendError::Compilation(e.to_string()))?;
+        let mut map = Pipelines::with_capacity(KERNELS.len());
+        for &name in KERNELS {
+            let function = lib
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| BackendError::Compilation(name.into()))?;
+            let pipeline = device
+                .newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| BackendError::Compilation(e.to_string()))?;
+            if pipeline.threadExecutionWidth() != 32 {
+                return Err(BackendError::Device);
+            }
+            let static_tg_mem_bytes = pipeline.staticThreadgroupMemoryLength() as u64;
+            let max_total_threads = pipeline.maxTotalThreadsPerThreadgroup();
+            assert!(max_total_threads > 0);
+            map.insert(
+                name,
+                PipelineInfo {
+                    state: pipeline,
+                    static_tg_mem_bytes,
+                    max_total_threads,
+                },
+            );
+        }
+        assert!(!map.is_empty());
+        assert_eq!(map.len(), KERNELS.len());
+        Ok(map)
+    })
 }
 type ProtocolDevice = objc2::runtime::ProtocolObject<dyn MTLDevice>;
 pub(crate) fn build(
     device: &ProtocolDevice,
     accelerate: bool,
 ) -> Result<(MetalCapabilityTier, Pipelines)> {
-    let base = compile(device, false)?;
+    // Try Metal 4 first when supported so M5+ devices do not compile the full shader library twice.
     if accelerate
         && std::env::var_os("MAJOR_METAL_TIER").is_none_or(|s| s != "metal3")
         && let Ok(optional) = compile(device, true)
     {
         return Ok((MetalCapabilityTier::Metal4TensorOps, optional));
     }
+    let base = compile(device, false)?;
     Ok((MetalCapabilityTier::Metal3Simdgroup, base))
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
     #[test]
     #[ignore = "requires an OS with a Metal 4 compiler"]

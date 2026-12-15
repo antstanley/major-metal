@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used)]
 use major_metal_core::{
     Bytes,
     ports::{CartridgeStore, StoreError},
