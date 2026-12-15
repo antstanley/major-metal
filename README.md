@@ -48,13 +48,14 @@ file takes precedence. To always use the installed config, run
 
 ### Use the CLI directly
 
-These commands run locally without starting the HTTP server. Change `MODEL`
-if you supplied your own file.
+`run` and `chat` run locally and skip the server config. These examples use
+the installer's defaults. For custom settings, use the commands printed
+after setup.
 
 ```sh
 MODEL="$HOME/.local/share/major-metal/models/Majorana-1-1.5bpw.gguf"
-major-metal run -m "$MODEL" --kv4 --greedy -p "Hello" -n 16
-major-metal chat -m "$MODEL" --kv4 --effort none
+major-metal run -m "$MODEL" -c 4096 --kv4 --greedy -p "Hello" -n 16
+major-metal chat -m "$MODEL" -c 4096 --kv4 --effort none
 major-metal --help
 ```
 

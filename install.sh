@@ -44,6 +44,13 @@ cleanup() {
     if [ -n "$stage" ]; then rm -f "$stage"; fi
 }
 
+# A dangling symlink or a special file must not be mistaken for a missing file.
+check_file() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        [ -f "$1" ] || fail "$1 is not a regular file."
+    fi
+}
+
 # Stage each file next to its destination. Failed downloads leave a prior install intact.
 download() {
     stage=$(mktemp "$1.XXXXXXXX")
@@ -56,7 +63,7 @@ install_cli() {
     asset=major-metal-aarch64-apple-darwin
     base=https://github.com/antstanley/major-metal/releases/latest/download
     mkdir -p "$HOME/.local/bin"
-    [ ! -d "$bin" ] || fail "$bin is a directory."
+    check_file "$bin"
     printf 'Installing %s\n' "$bin"
     checksum=$(fetch -sS "$base/$asset.sha256")
     download "$bin" "$base/$asset" "${checksum%% *}"
@@ -74,7 +81,7 @@ choose_model() {
     url=https://huggingface.co/SyzygyResearch/Majorana-1-GGUF/resolve/$revision
     if [ ! -f "$model" ] && confirm "Download Majorana-1S from Hugging Face (5.01 GB)?"; then
         mkdir -p "$models"
-        [ ! -d "$model" ] || fail "$model is a directory."
+        check_file "$model"
         download "$model" "$url/Majorana-1-1.5bpw.gguf" "$digest"
         mv "$stage" "$model"
         stage=
@@ -82,22 +89,23 @@ choose_model() {
     fi
     ask "GGUF path, or press Enter to use $model"
     case "$reply" in
-        '') ;;
+        '') mkdir -p "$models" ;;
         /*) model=$reply ;;
         \~/*) model=$HOME/${reply#\~/} ;;
         *) model=$PWD/$reply ;;
     esac
+    check_file "$model"
     if [ ! -f "$model" ]; then
         printf 'Before running inference, place a GGUF at %s or edit the model path.\n' "$model"
     fi
 }
 
 configure() {
+    check_file "$config"
     if [ -f "$config" ] && ! confirm "Replace the existing $config?"; then
         printf 'Keeping %s\n' "$config"
         return
     fi
-    [ ! -d "$config" ] || fail "$config is a directory."
     choose_model
     case "$model" in *[[:cntrl:]]*) fail "Invalid character in the model path." ;; esac
     number "Local HTTP port on 127.0.0.1" 8080 65535
@@ -138,13 +146,17 @@ instructions() {
     if [ -n "$port" ]; then printf '  # http://127.0.0.1:%s\n' "$port"; fi
     printf '\nOr use the CLI directly\n'
     if [ -n "$model" ]; then
+        options="-c $context"
+        if [ "$cache" != fp16 ]; then options="$options --$cache"; fi
         quoted=$(printf '%s\n' "$model" | sed "s/'/'\\\\''/g")
         printf "  MODEL='%s'\n" "$quoted"
     else
+        options=--kv4
         printf '%s\n' '  MODEL="/path/to/your/model.gguf"'
     fi
-    printf '%s\n' '  major-metal run -m "$MODEL" --kv4 --greedy -p "Hello" -n 16' \
-        '  major-metal chat -m "$MODEL" --kv4 --effort none' '  major-metal --help'
+    printf '  major-metal run -m "$MODEL" %s --greedy -p "Hello" -n 16\n' "$options"
+    printf '  major-metal chat -m "$MODEL" %s --effort none\n' "$options"
+    printf '  major-metal --help\n'
 }
 
 main() {

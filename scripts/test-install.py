@@ -73,7 +73,8 @@ class InstallTest(unittest.TestCase):
     def test_defaults_and_upgrade(self):
         output = install(self.home, "\n" * 6)
         self.assertIn("major-metal serve", output)
-        self.assertIn("major-metal chat", output)
+        self.assertIn('major-metal chat -m "$MODEL" -c 4096 --kv4', output)
+        self.assertTrue((self.home / ".local/share/major-metal/models").is_dir())
         settings = self.config.read_text()
         self.assertIn('bind = "127.0.0.1:8080"', settings)
         self.assertIn("context = 4096\nlanes = 1\nkv4 = true", settings)
@@ -89,6 +90,7 @@ class InstallTest(unittest.TestCase):
         answers = f"n\n{path}\n0\n9090\nbad\n2048\n17\n2\nbad\nkv8\n"
         output = install(self.home, answers)
         self.assertIn("127.0.0.1:9090", output)
+        self.assertIn('major-metal run -m "$MODEL" -c 2048 --kv8', output)
         settings = self.config.read_text()
         self.assertIn(r'my \"weights\"\\', settings)
         self.assertIn("context = 2048\nlanes = 2\nkv8 = true", settings)
@@ -97,6 +99,21 @@ class InstallTest(unittest.TestCase):
                                 cwd=self.home, env=dict(os.environ, HOME=str(self.home)),
                                 capture_output=True, text=True, timeout=10)
         self.assertIn("requires --allow-remote", result.stderr)
+
+    def test_fp16_and_limits(self):
+        output = install(self.home, "n\n\n65536\n65535\n1048577\n1048576\n16\nfp16\n")
+        self.assertIn('major-metal chat -m "$MODEL" -c 1048576 --effort none', output)
+        settings = self.config.read_text()
+        self.assertIn('bind = "127.0.0.1:65535"', settings)
+        self.assertIn("context = 1048576\nlanes = 16", settings)
+        self.assertNotIn("kv4 =", settings)
+        self.assertNotIn("kv8 =", settings)
+
+    def test_dangling_config_link_is_preserved(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.symlink_to("absent.toml")
+        self.assertIn("not a regular file", install(self.home, "\n" * 6, expect=1))
+        self.assertTrue(self.config.is_symlink())
 
     def test_corrupt_binary_leaves_old_install(self):
         self.binary.parent.mkdir(parents=True)
