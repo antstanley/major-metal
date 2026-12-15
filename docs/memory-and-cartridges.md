@@ -1,40 +1,42 @@
 # Memory, Sparse Attention & Cartridges
 
-`major-metal` runs on Apple Silicon unified memory, where macOS, host processes, and Metal share the same physical RAM. This guide explains how to size context windows, choose KV cache formats, precompute `.ikv` prefixes, and run routed macro-RAG pools.
+Use this guide to fit larger models and longer contexts into Apple Silicon unified memory, save reusable prompt prefixes into `.ikv` cartridges, serve routed document pools, and fix common memory errors.
 
 ---
 
-## Memory Budgeting & KV Cache Modes
+## How Unified Memory Budgeting Works
 
-Before allocating GPU buffers, `major-metal` checks your Mac's Metal working set, wired memory limit (`iogpu.wired_limit_mb`), physical RAM, and host reserves. The process **never** modifies system `sysctl` settings. If a plan does not fit, startup fails cleanly with the required bytes and cap.
+On Apple Silicon, macOS, apps, and Metal GPU buffers share one pool of RAM. Before allocating GPU memory, `major-metal` checks your Mac's working set, wired memory cap, physical memory, and OS reserves. It never alters your system settings. If a plan will not fit, `major-metal` exits cleanly and prints both the required bytes and the available cap.
 
-### Choosing a KV Cache Format
+### Choose the Right KV Cache Mode
 
-| Mode | Flag | Best For | Memory Footprint |
+A **KV cache** stores the model's attention state for past tokens. Choosing a smaller KV format lets you run longer contexts or more concurrent lanes in the same RAM.
+
+| Mode | Flag | When to Choose It | Memory Trade-Off |
 | --- | --- | --- | --- |
-| **WHT-KV4** | `--kv4` | Everyday serving, 8–16 GB Macs, long contexts, `.ikv` cartridges | Lowest (~4× smaller than FP16) |
-| **KV8** | `--kv8` | Higher KV precision than KV4 with ~2× savings over FP16 | Medium |
-| **FP16** | *(default)* | Highest KV precision or short contexts on Macs with ample RAM | Highest |
-| **FP16 + Disk Spill** | `--sparse --kv-disk-spill` | Very long single-lane FP16 contexts without mounting `--ikv` | Keeps only recent window + GPU slab in RAM; uses ~32 KiB disk per token per lane in a private uncached temp file |
+| **WHT-KV4** | `--kv4` | Best default for everyday serving, 8–16 GB Macs, long contexts, and `.ikv` cartridges. | Smallest (~4× less RAM than FP16). |
+| **KV8** | `--kv8` | When you want higher KV precision than KV4 while still saving memory. | Medium (~2× less RAM than FP16). |
+| **FP16** | *(default)* | When you have plenty of RAM and want uncompressed KV precision. | Largest. |
+| **FP16 + Disk Spill** | `--sparse --kv-disk-spill` | Long single-lane FP16 contexts without mounting `--ikv`. | Keeps only the recent window and GPU cache slab in RAM; stores completed pages in a private temp file (~32 KiB disk per token per lane). |
 
-**Tips to fit a workload:**
-1. Enable `--kv4` (already the default in `mm init` and `server.toml`).
-2. Lower `-c` (context length) — remember `-c` includes prompt + output allowance + any single mounted `--ikv` prefix.
+### Four Ways to Make a Workload Fit
+1. Turn on `--kv4` (already enabled by `mm init` and `server.toml`).
+2. Lower `-c` (context length). Remember `-c` covers your prompt, reply, and any mounted `--ikv` prefix.
 3. Lower `--lanes` (each lane reserves its own KV cache).
-4. Use `mm init` (option **5**) to preview estimated peak GPU memory across different settings before starting the server.
+4. Run `mm init` and choose option **5** to preview peak GPU memory across different settings before starting the server.
 
 ---
 
-## Long Contexts & Sparse Attention
+## Use Sparse Attention for Long Contexts
 
-Passing `--sparse` activates `KvPageWht2` per-head sparse page selection on the 8 global attention layers (the 40 sliding-window layers always attend over their fixed 1,024-token local window):
+Add `--sparse` when working with long documents so global attention layers focus on the most relevant parts of the context instead of scanning every past token:
 
-- Always attends to the **2 pinned header pages** (first 256 tokens) and the **1,024-token recent local window**.
-- Selects the top `--top-k-pages` far 128-token pages per head (default `64` pages = 8,192 far tokens; max `256`).
-- Optional tuning flags:
-  - `--sparse-leaders 8|4|cross_pass_4` — Share page selections across paired global slots (`4` or `cross_pass_4`) to reduce selection overhead.
-  - `--centroids` — Fold unselected far pages into a background summary plane.
-  - `--ivf-clusters <K> --ivf-nprobe <P>` — Use `e-means` IVF coarse routing (`K <= 1024`, `P <= 128`) for very large page counts.
+- Always keeps the **first 2 header pages** (256 tokens) and the **most recent 1,024 tokens**.
+- Picks the top `--top-k-pages` far 128-token pages per attention head (default `64` pages = 8,192 far tokens; max `256`).
+- Optional tuning:
+  - `--sparse-leaders 8|4|cross_pass_4`: Share page selections across paired global layers (`4` or `cross_pass_4`) to cut selection work.
+  - `--centroids`: Summarize unselected far pages into a background average plane so skipped pages still contribute context.
+  - `--ivf-clusters <K> --ivf-nprobe <P>`: Add coarse cluster search (`K <= 1024`, `P <= 128`) for very long contexts.
 
 **Example (long sparse context with KV4):**
 
@@ -42,7 +44,7 @@ Passing `--sparse` activates `KvPageWht2` per-head sparse page selection on the 
 mm serve -m "$MODEL" -c 32768 --kv4 --sparse --top-k-pages 64 --centroids
 ```
 
-**Example (unmounted sparse FP16 with disk spill):**
+**Example (long sparse FP16 with disk spill):**
 
 ```sh
 mm run -m "$MODEL" -c 16384 --sparse --kv-disk-spill -f long_doc.txt -n 128
@@ -50,13 +52,13 @@ mm run -m "$MODEL" -c 16384 --sparse --kv-disk-spill -f long_doc.txt -n 128
 
 ---
 
-## Single Precomputed Prefix Cartridges (`pack` + `serve --ikv`)
+## Reuse a Long Prompt with a Single Cartridge (`pack` + `serve --ikv`)
 
-If many requests share the same long system prompt, codebase summary, or reference document, precompute its KV cache once into an immutable `IKV1` cartridge (`.ikv`) and mount it at serve time.
+When many requests share the same long system prompt or reference document, precompute its KV cache once into an immutable `.ikv` file (**cartridge**). The server mounts the cartridge and skips re-processing that document on every request.
 
-> **Provenance rule:** Always use the **exact same GGUF model and KV format** (`--kv4`, `--kv8`, or FP16) for `pack` and `serve`. Cartridges embed whole-file digests and fail closed on mismatch.
+> **Important:** Always use the **exact same GGUF model and KV mode** (`--kv4`, `--kv8`, or FP16) for `pack` and `serve`. Cartridges store whole-file fingerprints and fail closed if the model or KV format differs.
 
-### 1. Pack a Document
+### Step 1: Pack Your Document
 
 ```sh
 mkdir -p .local/notes .local/chunks
@@ -67,26 +69,26 @@ mm pack -m "$MODEL" -c 256 --kv4 \
   -o .local/chunks/survey.ikv
 ```
 
-- By default `--bos-strip 8` prepends 8 BOS sink tokens before prefill and strips them from the stored sequence.
-- The `-o` output path must not already exist (atomic no-clobber write).
+- `--bos-strip` defaults to `8`, prepending 8 sink tokens during prefill and stripping them from the saved sequence.
+- `-o` must point to a new file path (`pack` never overwrites an existing cartridge).
 
-### 2. Serve with the Mounted Prefix
+### Step 2: Start the Server with the Mounted Cartridge
 
 ```sh
 mm serve -m "$MODEL" -c 512 --kv4 --ikv .local/chunks/survey.ikv
 ```
 
-Requests on `/v1/chat/completions`, `/v1/completions`, and `/generate` automatically reuse the precomputed prefix KV state without re-prefilling it (on `/generate`, you can pass `"use_prefix": false` to bypass it for a single call).
+Every request on `/v1/chat/completions`, `/v1/completions`, and `/generate` now starts from that precomputed prefix. On `/generate`, pass `"use_prefix": false` to skip the prefix for a single request.
 
 ---
 
-## Multi-Cartridge Macro-RAG Pools (`serve-pool`)
+## Serve a Collection of Documents (`serve-pool`)
 
-When you have a collection of documents, pack each one into its own `.ikv` cartridge and serve them with `serve-pool`. On each incoming query, `Router v2` scores passages using BM25 + Markdown hub links (`IRX1` binary index), selects up to `--top-chunks` cartridges (plus an optional always-on `--anchor-chunk-label`), and executes sparse attention through a bounded GPU LRU slab.
+When you have many documents, pack each one into its own `.ikv` cartridge and serve them together with `serve-pool`. For each incoming query, the built-in router scores passages using a binary `IRX1` index, selects up to `--top-chunks` relevant cartridges, and pages needed KV data into a bounded GPU **slab** (a fixed-size GPU cache with least-recently-used eviction).
 
-### 1. Pack Your Corpus
+### Step 1: Pack One Cartridge per Markdown File
 
-Keep one Markdown file per cartridge basename (e.g., `notes/api.md` ↔ `chunks/api.ikv`, `notes/survey.md` ↔ `chunks/survey.ikv`):
+Give each Markdown file and its `.ikv` cartridge the same basename (for example, `notes/api.md` and `chunks/api.ikv`):
 
 ```sh
 for md in .local/notes/*.md; do
@@ -95,7 +97,7 @@ for md in .local/notes/*.md; do
 done
 ```
 
-### 2. Build the Router Index and Serve
+### Step 2: Build the Router Index and Start `serve-pool`
 
 ```sh
 mm serve-pool -m "$MODEL" -c 256 --kv4 \
@@ -107,26 +109,30 @@ mm serve-pool -m "$MODEL" -c 256 --kv4 \
   --ram-budget-gib 0
 ```
 
-- **First run:** `--build-index .local/notes` builds and verifies `.local/router.idx` from your Markdown files and cartridge digests.
-- **Subsequent runs:** Omit `--build-index` to start immediately using the saved `.local/router.idx`. Whenever you add or replace a `.ikv` file, re-run with `--build-index` so whole-file digests stay in sync.
-- **Context split:** `-c` limits live tokens (prompt + generation), while `--max-active-tokens` limits total tokens including the stitched routed cartridges.
-- **Slab & RAM tuning:**
-  - `--slab-pages` (`64..=1024`, default `256`) controls the GPU LRU slab capacity per head and must be `>= --top-k-pages`.
-  - `--far-v-u3` (with `--kv4`) compresses far-page values in the slab from 68 B to 52 B per row to save GPU memory.
-  - `--ram-budget-gib` controls the host RAM block cache for `.ikv` reads (`0` uses direct uncached NVMe reads with bounded staging memory).
-  - `--preload-chunks` keeps routed chunks resident instead of demand-paging on misses.
-  - `--anchor-chunk-label <NAME>` always includes one base cartridge ahead of dynamically routed chunks.
+- **First run:** `--build-index .local/notes` creates `.local/router.idx` and records every cartridge's digest.
+- **Later runs:** Omit `--build-index` to start right away from `.local/router.idx`. Whenever you add or replace a `.ikv` file, re-run with `--build-index` so digests stay in sync.
+- **Context split:** `-c` limits live tokens (prompt + reply), while `--max-active-tokens` limits total tokens across routed cartridges plus live tokens.
+
+### Tuning Pool Memory & Speed
+
+| Option | Effect |
+| --- | --- |
+| `--slab-pages <N>` (`64..=1024`, default `256`) | GPU slab cache capacity per head. Must be `>= --top-k-pages`. |
+| `--far-v-u3` (with `--kv4`) | Compresses far-page Value rows in the GPU slab from 68 B to 52 B to save GPU RAM. |
+| `--ram-budget-gib <N>` (default `1`) | Host RAM cache for cartridge blocks (`0` reads straight from disk through bounded staging memory). |
+| `--preload-chunks` | Keeps routed cartridge KV data in memory instead of paging pages on cache misses. |
+| `--anchor-chunk-label <LABEL>` | Always includes one pinned cartridge ahead of dynamically routed chunks. |
 
 ---
 
 ## Troubleshooting
 
-| Symptom / Error | Cause & Resolution |
-| --- | --- |
-| `memory_budget`: `Need ... bytes, cap is ... bytes` | Workload exceeds your Mac's Metal working set or wired limit. Switch to `--kv4`, reduce `-c`, reduce `--lanes`, or choose Majorana-1S (`1.5 bpw`). |
-| `mapping_failed`: `Check the file and writable APFS parent directory` | Model/cartridge path is missing, empty, or on a non-APFS volume (such as exFAT/FAT32/SMB) where APFS copy-on-write cloning (`fclonefileat`) is unsupported. Move the file onto an APFS volume. |
-| `context_limit`: `Increase -c or shorten input` | Prompt tokens + `max_tokens` + mounted prefix exceeds `-c`. Increase `-c` (or `--max-active-tokens` for `serve-pool`) or lower `max_tokens`. |
-| `503 memory_pressure_critical` | macOS signaled critical unified memory pressure. The server automatically sheds cartridge caches and pauses new inference until pressure returns to normal; close memory-heavy apps or restart with a smaller context/model. |
-| `metal_compile` or Metal 4 issues on M5+ | Force the universal Metal 3 baseline with `MAJOR_METAL_TIER=metal3 mm serve`. |
-| `mm` runs a different tool on your Mac | The installer preserves any pre-existing `mm` command. Use `major-metal` instead (both run the exact same binary). |
-| `serve` picks up the wrong model | When run without `--config` or `-m`, `serve` reads `./server.toml` in your current directory before `~/.config/major-metal/config.toml`. Pass `--config "$HOME/.config/major-metal/config.toml"` to pin your user config. |
+| Problem or Error | Likely Cause | How to Fix It |
+| --- | --- | --- |
+| `memory_budget`: `Need ... bytes, cap is ... bytes` | Model + KV + scratch exceeds your Mac's GPU budget. | Add `--kv4`, lower `-c` or `--lanes`, or switch to Majorana-1S (`1.5 bpw`). |
+| `mapping_failed`: `Check the file and writable APFS parent directory` | File is missing, empty, or stored on a non-APFS drive (such as exFAT, FAT32, or SMB). | Move the GGUF or `.ikv` file onto a writable APFS drive. |
+| `context_limit`: `Increase -c or shorten input` | Prompt + `max_tokens` + mounted prefix exceeds `-c`. | Raise `-c` (or `--max-active-tokens`), shorten the prompt, or lower `max_tokens`. |
+| `503 memory_pressure_critical` | macOS signaled critical RAM pressure; the server shed caches and paused new requests. | Close memory-heavy apps and wait until `GET /health` returns `"ready"`, or restart with smaller `-c`. |
+| `metal_compile` or Metal 4 errors on M5+ | Metal 4 pipeline probe failed on this OS/device. | Run with `MAJOR_METAL_TIER=metal3` to use the universal Metal 3 path. |
+| `mm` runs another program | The installer kept your existing `mm` command. | Run `major-metal` instead (identical binary). |
+| `mm serve` loads the wrong model | Without `--config` or `-m`, `serve` reads `./server.toml` in your current folder before `~/.config/major-metal/config.toml`. | Run `mm serve --config "$HOME/.config/major-metal/config.toml"`. |

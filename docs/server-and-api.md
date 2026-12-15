@@ -1,17 +1,18 @@
-# Server Configuration & HTTP API
+# Server & HTTP API
 
-`major-metal serve` and `major-metal serve-pool` run an HTTP/1.1 server with Server-Sent Events (SSE) streaming, OpenAI-compatible completion routes, a native `/generate` route with telemetry, and diagnostics endpoints.
+Use this guide to connect apps, scripts, and OpenAI SDKs to `major-metal serve` and `major-metal serve-pool`.
 
-> **Security notice:** The server has **no authentication and no TLS**. By default it binds only to loopback (`127.0.0.1:8080`). Non-loopback binds (e.g., `0.0.0.0:8080`, `[::]:8080`) are rejected unless `--allow-remote` is passed explicitly on the command line. Keep remote listeners on a trusted private network or behind an authenticating reverse proxy.
+The server speaks HTTP/1.1 with **Server-Sent Events (SSE)** for token-by-token streaming.
+
+> **Security notice:** The server has **no authentication and no TLS encryption**. By default it listens only on your Mac's loopback address (`127.0.0.1:8080`), which other computers cannot reach. To listen on another address, pass `--allow-remote` explicitly on the command line and stay on a trusted private network or behind an authenticating reverse proxy.
 
 ---
 
-## TOML Configuration (`server.toml` / `config.toml`)
+## Configuring the Server
 
-Server settings can be stored in a flat TOML file up to **64 KiB**.
+`mm serve` loads settings from a flat TOML file (up to 64 KiB):
 
 ```toml
-# ~/.config/major-metal/config.toml (or ./server.toml)
 model = "/Users/you/.local/share/major-metal/models/Majorana-1-1.5bpw.gguf"
 context = 4096
 kv4 = true
@@ -19,25 +20,21 @@ lanes = 1
 bind = "127.0.0.1:8080"
 ```
 
-### Rules
-- **Key names:** Use the long CLI flag name with underscores instead of hyphens (for example, `top_k_pages = 64`, `sparse_leaders = "cross_pass_4"`, `ikv_dir = ".local/chunks"`, `router_index = ".local/router.idx"`, `max_active_tokens = 1024`).
-- **Types:** Booleans for switches (`kv4 = true`), integers for counts (`context = 4096`), strings for paths, `bind`, `sparse_leaders`, and `anchor_chunk_label`.
-- **Relative paths:** Paths inside a config file are resolved relative to the **config file's directory**. Paths passed as CLI flags are resolved relative to your **current working directory**.
-- **Precedence:** Explicit CLI flags override settings in the TOML file, including conflicting KV cache switches (for example, `mm serve --sparse --kv-disk-spill` overrides `kv4 = true` in the config file).
-- **Discovery (`serve` only):** When neither `--config` nor `--model` is supplied, `serve` checks `./server.toml` first and then `~/.config/major-metal/config.toml`. Passing `-m`/`--model` without `--config` skips automatic discovery. `serve-pool` requires `--config FILE` explicitly if you want TOML configuration.
-- **Forbidden keys:** `allow_remote`, `config`, `help`, and `version` are rejected in TOML files. Remote access can only be enabled on the command line via `--allow-remote`.
+- Without `--config` or `--model`, `mm serve` reads `./server.toml` first and then `~/.config/major-metal/config.toml`.
+- Flags passed on the command line override the file.
+- `allow_remote` is forbidden in config files and must be passed on the command line.
 
-See the **[Configuration File Reference](config-reference.md)** for every supported TOML key, type, valid range, conflict matrix, and annotated `serve` / `serve-pool` examples.
+See the **[Configuration File Reference](config-reference.md)** for all 24 TOML keys, path rules, CLI override rules, and complete `serve` / `serve-pool` examples.
 
 ---
 
-## Diagnostics & Discovery Endpoints
+## Health, Device Info & Model Discovery (`GET`)
 
 All `GET` endpoints return `200 OK` with `Content-Type: application/json`.
 
 ### `GET /health`
 
-Reports server readiness, lane utilization, queue depth, macOS memory pressure state, and live Metal wired memory.
+Check whether the server can accept inference requests right now, how many lanes are busy, and whether macOS is under memory pressure:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/health
@@ -54,12 +51,12 @@ curl -fsS http://127.0.0.1:8080/health
 }
 ```
 
-- `status`: `"ready"` (normal), `"degraded"` (`memory_pressure == "warning"`), or `"overloaded"` (admission closed under `critical` pressure or budget recheck failure).
+- `status`: `"ready"` (normal), `"degraded"` (macOS memory warning), or `"overloaded"` (inference paused during critical memory pressure).
 - `memory_pressure`: `"normal"`, `"warning"`, or `"critical"`.
 
 ### `GET /info`
 
-Reports Apple Silicon device name, active Metal tier (`metal3_simdgroup` or `metal4_tensor_ops`), loaded model ID, weight family (`trellis` or `block_quant`), wired memory cap, and headroom.
+Inspect your Apple Silicon GPU name, active Metal tier (`metal3_simdgroup` or `metal4_tensor_ops`), loaded model ID, weight format (`trellis` or `block_quant`), wired memory cap, and remaining headroom:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/info
@@ -67,7 +64,7 @@ curl -fsS http://127.0.0.1:8080/info
 
 ### `GET /v1/models`
 
-OpenAI-compatible model listing returning the exact `id` string required by `/v1/chat/completions` and `/v1/completions`.
+Retrieve the exact `id` string required in the `"model"` field of `/v1/chat/completions` and `/v1/completions`:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/v1/models
@@ -90,26 +87,28 @@ curl -fsS http://127.0.0.1:8080/v1/models
 
 ---
 
-## Inference Endpoints
+## Generating Text (`POST`)
 
-All `POST` endpoints expect `Content-Type: application/json`, a valid `Content-Length` header (chunked `Transfer-Encoding` and `Content-Encoding` are rejected), and unknown JSON fields are rejected with `400 Bad Request`.
-
-When `temperature > 0` (the default `1.0`), each request is seeded from fresh system entropy; pass `"temperature": 0` for deterministic greedy decoding.
+Rules shared by all `POST` endpoints:
+- Send `Content-Type: application/json` and an exact `Content-Length` header (chunked `Transfer-Encoding` and compressed `Content-Encoding` are rejected).
+- Send only the documented JSON fields; unknown fields return `400 Bad Request`.
+- When `temperature > 0` (the default `1.0`), each request draws fresh random entropy. Pass `"temperature": 0` for deterministic output.
 
 ### `POST /v1/chat/completions`
 
-OpenAI-compatible chat completions with optional SSE streaming and function tool calling.
+OpenAI-compatible chat endpoint supporting SSE streaming and function tool calling.
 
-**Accepted JSON fields:**
-- `model` *(string, required)* — Must match the `id` returned by `GET /v1/models`.
-- `messages` *(array, required, non-empty)* — Objects with `role` (`"system"`, `"user"`, `"assistant"`, `"tool"`), `content` (string, or `null` on an assistant message that carries `tool_calls`), optional `tool_calls` (on `"assistant"`), and required `tool_call_id` (on `"tool"`).
-- `max_tokens` *(integer `1..=65536`, optional)* — Defaults to remaining context (capped at `65536`).
-- `temperature` *(number `>= 0`, optional, default `1.0`)*
-- `top_p` *(number `(0, 1]`, optional, default `1.0`)*
-- `stream` *(boolean, optional, default `false`)* — When `true`, responds with `text/event-stream` SSE deltas ending in `data: [DONE]`.
-- `tools` *(array, optional, max `128`)* — OpenAI function tool declarations (`{"type":"function","function":{"name":"...","description":"...","parameters":{...}}}`). Callers execute tools locally and send results back as a `role: "tool"` message with the matching `tool_call_id`.
+| Field | Required | Default | Description |
+| --- | --- | --- | --- |
+| `model` | Yes | — | Exact `id` from `GET /v1/models`. |
+| `messages` | Yes | — | Non-empty array of message objects with `role` (`"system"`, `"user"`, `"assistant"`, or `"tool"`), `content` (string, or `null` when an `"assistant"` message has `tool_calls`), optional `tool_calls` (on `"assistant"`), and required `tool_call_id` (on `"tool"`). |
+| `max_tokens` | No | Remaining context (up to `65536`) | Maximum tokens to generate (`1..=65536`). |
+| `temperature` | No | `1.0` | Sampling temperature (`>= 0.0`; `0` is deterministic). |
+| `top_p` | No | `1.0` | Nucleus sampling threshold (`(0.0, 1.0]`). |
+| `stream` | No | `false` | When `true`, streams SSE `data: {...}` chunks ending in `data: [DONE]`. |
+| `tools` | No | `[]` | Up to `128` OpenAI function definitions (`{"type":"function","function":{"name":"...","description":"...","parameters":{...}}}`). Execute any returned `tool_calls` in your app and send results back as `role: "tool"` with the matching `tool_call_id`. |
 
-**Example (streaming):**
+**Streaming `curl` example:**
 
 ```sh
 ID=$(curl -fsS http://127.0.0.1:8080/v1/models | python3 -c 'import json,sys; print(json.load(sys.stdin)["data"][0]["id"])')
@@ -128,7 +127,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   }"
 ```
 
-**Using with the OpenAI Python SDK:**
+**OpenAI Python SDK example:**
 
 ```python
 from openai import OpenAI
@@ -136,22 +135,29 @@ from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="local")
 model_id = client.models.list().data[0].id
 
-resp = client.chat.completions.create(
+response = client.chat.completions.create(
     model=model_id,
     messages=[{"role": "user", "content": "Hello from Python!"}],
     max_tokens=64,
     temperature=0,
 )
-print(resp.choices[0].message.content)
+print(response.choices[0].message.content)
 ```
 
 ---
 
 ### `POST /v1/completions`
 
-OpenAI-compatible raw text completions (no chat template wrapping).
+OpenAI-compatible raw text continuation (sends your prompt without chat formatting).
 
-**Accepted JSON fields:** `model` *(required)*, `prompt` *(non-empty string, required)*, `max_tokens`, `temperature`, `top_p`, `stream`.
+| Field | Required | Default | Description |
+| --- | --- | --- | --- |
+| `model` | Yes | — | Exact `id` from `GET /v1/models`. |
+| `prompt` | Yes | — | Non-empty prompt string. |
+| `max_tokens` | No | Remaining context (up to `65536`) | Maximum tokens to generate (`1..=65536`). |
+| `temperature` | No | `1.0` | Sampling temperature (`>= 0.0`). |
+| `top_p` | No | `1.0` | Nucleus sampling threshold (`(0.0, 1.0]`). |
+| `stream` | No | `false` | Stream SSE chunks when `true`. |
 
 ```sh
 curl -N http://127.0.0.1:8080/v1/completions \
@@ -163,25 +169,26 @@ curl -N http://127.0.0.1:8080/v1/completions \
 
 ### `POST /generate`
 
-Native single-response JSON endpoint returning both `text`, `thinking`, and prefill/decode telemetry.
+Single-response native endpoint that returns the final `text`, separate `thinking` trace, and timing metrics in one JSON object.
 
-**Accepted JSON fields:**
-- `prompt` *(non-empty string, required)*
-- `max_tokens` *(integer `1..=65536`, required)*
-- `temperature` *(number `>= 0`, required)*
-- `top_p` *(number `(0, 1]`, optional, default `1.0`)*
-- `top_k` *(integer `0..=1024`, optional, default `0`)*
-- `effort` *(string, optional, default `"high"`)* — `"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`.
-- `use_prefix` *(boolean, optional, default `true`)* — Whether to mount the configured `--ikv` or `serve-pool` routed prefix for this request.
-- `stream` *(boolean, optional, must be `false` if present)*
-
-**Example:**
+| Field | Required | Default | Description |
+| --- | --- | --- | --- |
+| `prompt` | Yes | — | Non-empty prompt string. |
+| `max_tokens` | Yes | — | Maximum tokens to generate (`1..=65536`). |
+| `temperature` | Yes | — | Sampling temperature (`>= 0.0`). |
+| `top_p` | No | `1.0` | Nucleus sampling threshold (`(0.0, 1.0]`). |
+| `top_k` | No | `0` | Top-K candidate cutoff (`0..=1024`; `0` disables). |
+| `effort` | No | `"high"` | Inkling reasoning effort (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`). |
+| `use_prefix` | No | `true` | Uses the mounted `--ikv` or routed `serve-pool` prefix when `true`. |
+| `stream` | No | `false` | Must be `false` if provided (`/generate` returns one JSON response). |
 
 ```sh
 curl -fsS http://127.0.0.1:8080/generate \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Hello","max_tokens":32,"temperature":0,"effort":"none"}'
 ```
+
+Example response:
 
 ```json
 {
@@ -197,33 +204,33 @@ curl -fsS http://127.0.0.1:8080/generate \
 
 ---
 
-## Limits & Error Responses
-
-### Built-in Server Limits
+## Built-in Server Limits
 
 | Limit | Value |
 | --- | --- |
-| Max concurrent TCP connections | `64` |
-| Max queued inference requests | `32` |
-| Max request header block | `64 KiB` (`128` headers) |
-| Max request JSON body | `16 MiB` (max JSON depth `64`) |
-| Max response / SSE event size | `16 MiB` |
-| Max `max_tokens` per request | `65,536` |
-| Max function tools per request | `128` |
-| Read / write / queue timeouts | `30 s` (`5 s` per-read idle timeout) |
-| SSE heartbeat interval | `15 s` (`: keep-alive`) |
+| Concurrent open TCP connections | `64` |
+| Queued inference requests | `32` |
+| Request header block | `64 KiB` (`128` headers) |
+| Request JSON body | `16 MiB` (max JSON depth `64`) |
+| Response or single SSE event | `16 MiB` |
+| `max_tokens` per request | `65,536` |
+| Function tools per request | `128` |
+| Read, write, and queue timeouts | `30 s` (`5 s` per-read idle timeout) |
+| SSE keep-alive heartbeat | `15 s` (`: keep-alive`) |
 
-### Error Envelopes
+---
 
-Versioned routes (`/v1/*`) wrap errors in `{"error":{"code":"...","message":"..."}}`; native routes (`/generate`, `/health`, `/info`) return `{"code":"...","message":"..."}`.
+## Error Responses
 
-| HTTP Status | `code` | Meaning |
-| --- | --- | --- |
-| `400 Bad Request` | `invalid_request` | Malformed JSON, unknown field, invalid parameter range, or prompt + `max_tokens` exceeds context. |
-| `400 Bad Request` | `unknown_model` | `model` field does not match the loaded model ID from `/v1/models`. |
-| `413 Payload Too Large` | `body_too_large` | `Content-Length` exceeds `16 MiB`. |
-| `429 Too Many Requests` | `queue_full` | All lanes are busy and the 32-slot queue is full or timed out after `30 s`. |
-| `431 Request Header Fields Too Large` | `header_too_large` | Header block exceeds `64 KiB` or `128` headers. |
-| `503 Service Unavailable` | `memory_pressure_critical` | macOS reported critical memory pressure; inference admission is paused until pressure returns to normal. |
-| `503 Service Unavailable` | `capacity` | Connection cap (`64`), request-memory budget, or GPU allocation capacity reached. |
-| `500 Internal Server Error` | `internal` | Unexpected runtime or generation failure. |
+Versioned routes (`/v1/*`) return `{"error":{"code":"...","message":"..."}}`. Native routes (`/generate`, `/health`, `/info`) return `{"code":"...","message":"..."}`.
+
+| HTTP Status | `code` | What Happened | What to Do |
+| --- | --- | --- | --- |
+| `400 Bad Request` | `invalid_request` | Invalid JSON, unknown field, out-of-range value, or input exceeds context. | Fix the request payload or shorten the prompt / `max_tokens`. |
+| `400 Bad Request` | `unknown_model` | `"model"` does not match the loaded model ID. | Fetch the current `id` from `GET /v1/models`. |
+| `413 Payload Too Large` | `body_too_large` | `Content-Length` exceeds `16 MiB`. | Send a smaller request body. |
+| `429 Too Many Requests` | `queue_full` | All lanes and all `32` queue slots are full, or the request waited over `30 s`. | Back off and retry, or increase `--lanes`. |
+| `431 Request Header Fields Too Large` | `header_too_large` | Headers exceed `64 KiB` or `128` entries. | Trim unnecessary HTTP headers. |
+| `503 Service Unavailable` | `memory_pressure_critical` | macOS reported critical memory pressure and paused new requests. | Free system memory and wait for `/health` to return `"ready"`. |
+| `503 Service Unavailable` | `capacity` | Connection limit (`64`), request memory budget, or GPU memory cap reached. | Retry shortly or reduce concurrency/context. |
+| `500 Internal Server Error` | `internal` | Unexpected runtime error during generation. | Check server terminal logs and retry. |
