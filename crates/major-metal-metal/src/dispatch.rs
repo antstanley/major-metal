@@ -78,6 +78,9 @@ impl Batch {
         self.draining = true;
         Ok((self.command.clone(), started))
     }
+    pub fn cancel_drain(&mut self) {
+        self.draining = false;
+    }
     pub fn finish_drain(&mut self, started: Instant) -> Result<Milliseconds> {
         assert!(self.draining);
         assert!(self.encoder.is_none());
@@ -104,7 +107,9 @@ impl Drop for Batch {
             if let Some(enc) = self.encoder.take() {
                 enc.endEncoding();
             }
-            if self.started.is_some() && !self.draining {
+            // Wait whenever `finish_drain` has not cleared `started`, even if
+            // `draining` was set before an unwind or poisoned re-lock.
+            if self.started.is_some() {
                 self.command.waitUntilCompleted();
             }
         });
@@ -308,5 +313,31 @@ impl Metal {
         }
         batch.dispatches += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    #[ignore = "requires Apple Silicon and Metal"]
+    fn batch_cancel_drain_and_drop_waits_for_committed_command() {
+        autoreleasepool(|_| {
+            let gpu = MTLCreateSystemDefaultDevice().unwrap();
+            let queue = gpu.newCommandQueue().unwrap();
+            let cmd = queue.commandBuffer().unwrap();
+            let mut batch = Batch::new(cmd).unwrap();
+            batch.commit().unwrap();
+            let (_cmd, _started) = batch.begin_drain().unwrap();
+            assert_eq!(batch.begin_drain().err(), Some(BackendError::Command));
+            batch.cancel_drain();
+            let (cmd_handle, _started) = batch.begin_drain().unwrap();
+            // Dropping a batch while `draining == true` and `started.is_some()` must still
+            // synchronize completion before releasing resources.
+            drop(batch);
+            assert_eq!(cmd_handle.status(), MTLCommandBufferStatus::Completed);
+        });
     }
 }

@@ -139,6 +139,21 @@ impl ComputeBackend for Metal {
         })
     }
     fn wait_batch(&self, id: CommandBatchId) -> Result<Milliseconds> {
+        struct DrainGuard<'a> {
+            metal: &'a Metal,
+            id: CommandBatchId,
+            active: bool,
+        }
+        impl Drop for DrainGuard<'_> {
+            fn drop(&mut self) {
+                if self.active
+                    && let Ok(mut batches) = self.metal.batches.lock()
+                    && let Some(batch) = batches.get_mut(&self.id)
+                {
+                    batch.cancel_drain();
+                }
+            }
+        }
         autoreleasepool(|_| {
             let (command, started) = {
                 let mut batches = self.lock()?;
@@ -147,12 +162,19 @@ impl ComputeBackend for Metal {
                     .ok_or(BackendError::Command)?
                     .begin_drain()?
             };
+            let mut guard = DrainGuard {
+                metal: self,
+                id,
+                active: true,
+            };
             // Release the registry lock while blocking on GPU completion so independent
             // threads can make progress; the batch stays registered to guard its buffers.
             command.waitUntilCompleted();
             let mut batch = {
                 let mut batches = self.lock()?;
-                batches.remove(&id).ok_or(BackendError::Command)?
+                let removed = batches.remove(&id).ok_or(BackendError::Command)?;
+                guard.active = false;
+                removed
             };
             batch.finish_drain(started)
         })

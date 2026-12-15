@@ -71,3 +71,61 @@ fn no_copy_read_only() {
     drop(h);
     assert_eq!(gpu.allocation_bytes(), Bytes(0));
 }
+
+#[test]
+#[ignore = "requires Apple Silicon and Metal"]
+fn failed_encode_leaves_access_tags_unmodified() {
+    let gpu = Metal::new(Bytes(4 * MIB)).unwrap();
+    let args = abi::Args {
+        batch: 1,
+        width: 4,
+        ..Default::default()
+    };
+    let sig = args.signature("k_copy").unwrap();
+    // Share one allocation across output (offset 0) and uniform (offset 64) to trigger
+    // a Binding error after signature validation succeeds.
+    let shared = gpu.alloc_shared(Bytes(128)).unwrap();
+    gpu.write_shared(&shared, Bytes(64), &args.bytes()).unwrap();
+    let src = gpu.alloc_shared(Bytes(16)).unwrap();
+    gpu.write_shared(&src, Bytes(0), &[42u8; 16]).unwrap();
+    let plan = KernelDispatchPlan {
+        id: DispatchId::generate(&SystemIds),
+        kernel_name: "k_copy".into(),
+        grid_size: sig.grid,
+        threadgroup_size: sig.threads,
+        threadgroup_memory_bytes: Bytes(0),
+        buffer_binding_count: 3,
+    };
+    let bad_bindings = [
+        BufferBinding {
+            handle: shared.clone(),
+            offset_bytes: Bytes(0),
+            extent_bytes: Bytes(16),
+        },
+        binding(&src, 16),
+        BufferBinding {
+            handle: shared.clone(),
+            offset_bytes: Bytes(64),
+            extent_bytes: Bytes(64),
+        },
+    ];
+    let batch = gpu.begin_command_batch().unwrap();
+    assert_eq!(
+        gpu.encode_dispatch(batch, &plan, &bad_bindings),
+        Err(BackendError::Binding)
+    );
+    // Because the failed encode must not tag `shared` as UNIFORM or OUTPUT, `shared`
+    // can still be used as an output buffer with a separate uniform buffer.
+    let uniform = gpu.alloc_shared(Bytes(64)).unwrap();
+    gpu.write_shared(&uniform, Bytes(0), &args.bytes()).unwrap();
+    let good_bindings = [
+        binding(&shared, 16),
+        binding(&src, 16),
+        binding(&uniform, 64),
+    ];
+    gpu.encode_dispatch(batch, &plan, &good_bindings).unwrap();
+    gpu.commit_and_wait(batch).unwrap();
+    let mut out = [0u8; 16];
+    gpu.read_shared(&shared, Bytes(0), &mut out).unwrap();
+    assert_eq!(out, [42u8; 16]);
+}
