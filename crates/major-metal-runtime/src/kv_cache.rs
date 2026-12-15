@@ -67,6 +67,7 @@ pub(crate) fn allocate(model: &Weights, n: u64) -> Result<B> {
 }
 /// Token-major rows. Each execution uses one physical stream, even on repeated passes.
 pub struct KvCache {
+    pub(crate) owner: ModelId,
     pub(crate) config: KvCacheConfig,
     pub(crate) conv: B,
     pub(crate) full: B,
@@ -105,6 +106,7 @@ impl KvCache {
             &vec![0; usize::try_from(CONV_BYTES)?],
         )?;
         Ok(Self {
+            owner: model.manifest.id,
             config,
             conv,
             full: allocate(model, group * 8)?,
@@ -133,28 +135,55 @@ impl KvCache {
             s.validate()?
         }
         self.index_completed(c.model)?;
-        let n = (self.tokens.len() as u64 + 1).next_multiple_of(KV_GROW_STEP_TOKENS);
-        let full = if self.config.kv_disk_spill {
-            n.min(SPARSE_PAGE_TOKENS)
+        let needed_tokens = (self.tokens.len() as u64 + 1).next_multiple_of(KV_GROW_STEP_TOKENS);
+        let max_cap = self
+            .config
+            .max_context_tokens
+            .0
+            .next_multiple_of(KV_GROW_STEP_TOKENS);
+        let max_swa_tokens = max_cap.min(KV_SWA_WINDOW_TOKENS);
+        let max_full_tokens = if self.config.kv_disk_spill {
+            max_cap.min(SPARSE_PAGE_TOKENS)
         } else {
-            n
+            max_cap
         };
         let bytes = 16 * self.config.kv_mode.row_bytes();
-        for (buffer, needed) in [
-            (&mut self.swa, n.min(KV_SWA_WINDOW_TOKENS) * bytes * 40),
-            (&mut self.full, full * bytes * 8),
+        let swa_row = bytes * u64::from(SWA_SLOTS);
+        let full_row = bytes * u64::from(GLOBAL_SLOTS);
+        let step = usize::try_from(COPY_BYTES)?;
+        for (buffer, row_bytes, needed_cap, max_tokens) in [
+            (
+                &mut self.swa,
+                swa_row,
+                needed_tokens.min(max_swa_tokens),
+                max_swa_tokens,
+            ),
+            (
+                &mut self.full,
+                full_row,
+                needed_tokens.min(max_full_tokens),
+                max_full_tokens,
+            ),
         ] {
-            if needed <= buffer.extent_bytes.0 {
+            let cur_tokens = buffer.extent_bytes.0 / row_bytes;
+            if needed_cap <= cur_tokens {
                 continue;
             }
-            let next = allocate(c.model, needed)?;
-            let mut at = 0;
-            while at < buffer.extent_bytes.0 {
+            let target_tokens = cur_tokens
+                .saturating_mul(2)
+                .max(needed_cap)
+                .min(max_tokens)
+                .next_multiple_of(KV_GROW_STEP_TOKENS)
+                .min(max_tokens);
+            let target_bytes = target_tokens * row_bytes;
+            assert!(target_bytes > buffer.extent_bytes.0);
+            assert!(target_tokens <= max_tokens);
+            let next = allocate(c.model, target_bytes)?;
+            for at in (0..buffer.extent_bytes.0).step_by(step) {
                 let len = COPY_BYTES.min(buffer.extent_bytes.0 - at);
                 assert!(len > 0);
                 assert!(len.is_multiple_of(4));
                 c.copy(&region(buffer, at, len)?, region(&next, at, len)?)?;
-                at += len;
             }
             c.flush()?;
             *buffer = next;
@@ -305,5 +334,224 @@ impl Commands<'_> {
             ..Args::default()
         };
         self.encode_into("k_copy", args, std::slice::from_ref(x), dst)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::Lane;
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
+
+    struct MemFile(Vec<u8>);
+    impl MappedFile for MemFile {
+        fn len_bytes(&self) -> Bytes {
+            Bytes(self.0.len() as u64)
+        }
+        fn as_slice(&self) -> &[u8] {
+            &self.0
+        }
+        fn page_size_bytes(&self) -> u32 {
+            4096
+        }
+    }
+    #[derive(Default)]
+    struct CountingGpu {
+        allocs: AtomicU64,
+        batches: Mutex<HashMap<CommandBatchId, Vec<(BufferBinding, BufferBinding)>>>,
+        serial: AtomicU64,
+    }
+    impl ComputeBackend for CountingGpu {
+        fn capability_tier(&self) -> MetalCapabilityTier {
+            MetalCapabilityTier::Metal3Simdgroup
+        }
+        fn alloc_shared(&self, len: Bytes) -> std::result::Result<BufferHandle, BackendError> {
+            self.allocs.fetch_add(1, Ordering::Relaxed);
+            Ok(BufferHandle(Arc::new(Mutex::new(vec![
+                0u8;
+                usize::try_from(
+                    len.0
+                )
+                .unwrap()
+            ]))))
+        }
+        fn read_shared(
+            &self,
+            h: &BufferHandle,
+            at: Bytes,
+            dst: &mut [u8],
+        ) -> std::result::Result<(), BackendError> {
+            let buf =
+                h.0.downcast_ref::<Mutex<Vec<u8>>>()
+                    .unwrap()
+                    .lock()
+                    .unwrap();
+            let r = at
+                .range(Bytes(dst.len() as u64), Bytes(buf.len() as u64))
+                .map_err(|_| BackendError::Bounds)?;
+            dst.copy_from_slice(&buf[r]);
+            Ok(())
+        }
+        fn write_shared(
+            &self,
+            h: &BufferHandle,
+            at: Bytes,
+            src: &[u8],
+        ) -> std::result::Result<(), BackendError> {
+            let mut buf =
+                h.0.downcast_ref::<Mutex<Vec<u8>>>()
+                    .unwrap()
+                    .lock()
+                    .unwrap();
+            let r = at
+                .range(Bytes(src.len() as u64), Bytes(buf.len() as u64))
+                .map_err(|_| BackendError::Bounds)?;
+            buf[r].copy_from_slice(src);
+            Ok(())
+        }
+        fn wrap_mmap_nocopy(
+            &self,
+            _: Arc<dyn MappedFile>,
+        ) -> std::result::Result<BufferHandle, BackendError> {
+            self.alloc_shared(Bytes(16))
+        }
+        fn begin_command_batch(&self) -> std::result::Result<CommandBatchId, BackendError> {
+            let id = CommandBatchId(self.serial.fetch_add(1, Ordering::Relaxed) + 1);
+            self.batches.lock().unwrap().insert(id, Vec::new());
+            Ok(id)
+        }
+        fn encode_dispatch(
+            &self,
+            id: CommandBatchId,
+            plan: &KernelDispatchPlan,
+            b: &[BufferBinding],
+        ) -> std::result::Result<(), BackendError> {
+            if plan.kernel_name != "k_copy" || b.len() != 3 {
+                return Err(BackendError::Binding);
+            }
+            self.batches
+                .lock()
+                .unwrap()
+                .get_mut(&id)
+                .ok_or(BackendError::Command)?
+                .push((b[0].clone(), b[1].clone()));
+            Ok(())
+        }
+        fn encode_barrier(&self, _: CommandBatchId) -> std::result::Result<(), BackendError> {
+            Ok(())
+        }
+        fn commit_async(&self, _: CommandBatchId) -> std::result::Result<(), BackendError> {
+            Ok(())
+        }
+        fn wait_batch(
+            &self,
+            id: CommandBatchId,
+        ) -> std::result::Result<Milliseconds, BackendError> {
+            let copies = self
+                .batches
+                .lock()
+                .unwrap()
+                .remove(&id)
+                .ok_or(BackendError::Command)?;
+            for (dst, src) in copies {
+                let mut data = vec![0u8; usize::try_from(src.extent_bytes.0).unwrap()];
+                self.read_shared(&src.handle, src.offset_bytes, &mut data)?;
+                self.write_shared(&dst.handle, dst.offset_bytes, &data)?;
+            }
+            Ok(Milliseconds(1.))
+        }
+        fn commit_and_wait(
+            &self,
+            id: CommandBatchId,
+        ) -> std::result::Result<Milliseconds, BackendError> {
+            self.commit_async(id)?;
+            self.wait_batch(id)
+        }
+        fn discard_uncommitted(&self, id: CommandBatchId) -> std::result::Result<(), BackendError> {
+            self.batches.lock().unwrap().remove(&id);
+            Ok(())
+        }
+    }
+
+    fn bind_weights(gpu: Arc<CountingGpu>, id: ModelId) -> Weights {
+        let file = Arc::new(MemFile(vec![b'a'; 16]));
+        let mut directory = major_metal_format::Directory::new();
+        directory.insert(
+            "t".into(),
+            major_metal_format::Tensor {
+                tag: 0,
+                dims: vec![4],
+                offset: 0,
+                length: 16,
+            },
+        );
+        let gguf = major_metal_format::Gguf {
+            manifest: ModelManifest {
+                id,
+                file_path: "mem".into(),
+                file_size_bytes: Bytes(16),
+                weight_family: WeightFamily::BlockQuant,
+                bits_per_weight: 4.0,
+                trellis_tensors: Default::default(),
+                quant_tensors: Default::default(),
+            },
+            tokenizer: TokenizerData {
+                vocab: TokenizerVocab {
+                    id: TokenizerId::generate(&SystemIds),
+                    vocab_size: 1,
+                    bos_token_id: 0,
+                    eos_token_id: 0,
+                    eot_token_id: 0,
+                    think_start_token_id: 0,
+                    think_end_token_id: 0,
+                    merge_count: 0,
+                },
+                tokens: vec![std::str::from_utf8(file.as_slice()).unwrap()],
+                merges: vec![],
+            },
+            directory,
+            layers: std::array::from_fn(|_| Default::default()),
+        };
+        Weights::bind(gpu, file.clone(), gguf).unwrap()
+    }
+
+    #[test]
+    fn geometric_growth_and_model_provenance() {
+        let gpu = Arc::new(CountingGpu::default());
+        let w1 = bind_weights(gpu.clone(), ModelId::generate(&SystemIds));
+        let w2 = bind_weights(gpu.clone(), ModelId::generate(&SystemIds));
+        let cfg = KvCacheConfig {
+            kv_mode: KvMode::WhtKv4,
+            max_context_tokens: Tokens(512),
+            kv_disk_spill: false,
+        };
+        let mut kv = KvCache::new(&w1, cfg).unwrap();
+        let mut c = Commands::new(&w1).unwrap();
+        let allocs_before = gpu.allocs.load(Ordering::Relaxed);
+        let row_full = 8 * 16 * KvMode::WhtKv4.row_bytes();
+        // Crossing 64, 128, 256, 384 with geometric growth doubles 64 -> 128 -> 256 -> 512 (3 steps, not 7).
+        for step in (64..=448).step_by(64) {
+            kv.tokens.resize(step, 1);
+            kv.grow(&mut c).unwrap();
+        }
+        let allocs_after = gpu.allocs.load(Ordering::Relaxed);
+        // 3 doublings * 2 buffers (swa + full) = 6 allocations (linear +64 would allocate 14).
+        assert_eq!(allocs_after - allocs_before, 6);
+        assert_eq!(kv.full.extent_bytes.0, 512 * row_full);
+
+        // ModelId provenance must reject pack() and Lane::new() against a different Weights instance.
+        let mut out = std::io::Cursor::new(Vec::new());
+        assert_eq!(kv.pack(&w2, 0, "wrong", &mut out), Err(Error::Provenance));
+        let fresh = KvCache::new(&w1, cfg).unwrap();
+        assert!(matches!(
+            Lane::new(&w2, fresh, Tokens(64)),
+            Err(Error::Provenance)
+        ));
     }
 }

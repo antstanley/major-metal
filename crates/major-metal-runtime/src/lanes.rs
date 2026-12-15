@@ -88,6 +88,9 @@ fn elapsed(start: Instant) -> Milliseconds {
 }
 impl<'a> Lane<'a> {
     pub fn new(model: &'a Weights, kv: KvCache, chunk: Tokens) -> Result<Self> {
+        if kv.owner != model.manifest.id {
+            return Err(Error::Provenance);
+        }
         if !matches!(chunk.0, 32 | 64 | 128 | 256 | 512 | 1024) || !kv.tokens.is_empty() {
             return Err(Error::InvalidConfig);
         }
@@ -126,6 +129,11 @@ impl<'a> Lane<'a> {
             self.state.advance(Tokens(kv.len()))?;
         }
         let result = self.steps(r, &mut event);
+        if result.is_err()
+            && let Some(slab) = self.kv.as_ref().and_then(|kv| kv.slab.as_ref())
+        {
+            slab.discard_pending();
+        }
         let next = if result.is_ok() {
             SessionPhase::Paused
         } else {
@@ -165,6 +173,17 @@ impl<'a> Lane<'a> {
         if !event(None) {
             return Err(Error::Cancelled);
         }
+        let model = self.c.model;
+        let batch_eligible = self
+            .kv
+            .as_ref()
+            .is_some_and(|kv| kv.slab.is_none() && kv.sparse.is_none())
+            && r.sampling.loopcd_omega == 0.;
+        let _decode_guard = if batch_eligible {
+            Some(model.batcher.enter_decode()?)
+        } else {
+            None
+        };
         let mut token = self.c.predict(&mut self.kv, *last, true, &mut sampler)?;
         self.state.advance(Tokens(1))?;
         let ms = elapsed(start);

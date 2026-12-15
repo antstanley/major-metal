@@ -89,3 +89,80 @@ fn irx_integrity() {
     t.regions[0].note = u32::MAX;
     assert!(t.encode("x").is_err());
 }
+#[test]
+fn duplicate_subterms_and_subterm_cap() {
+    let labels = ["alpha", "beta"];
+    let chunks: Vec<_> = labels
+        .iter()
+        .map(|s| Chunk {
+            label: s.to_string(),
+            file: format!("{s}.ikv"),
+            digest: ikv::digest(s.as_bytes()),
+        })
+        .collect();
+    let notes: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, s)| Note {
+            filename: format!("{s}.md"),
+            chunk: u32::try_from(i).unwrap(),
+        })
+        .collect();
+    let mut b = IndexBuilder::new(chunks, notes).unwrap();
+    b.add(0, "foo bar").unwrap();
+    b.add(1, "baz targetword").unwrap();
+    let r = Router::load(&b.finish("subterms").unwrap()).unwrap();
+
+    // "fooBarFoo" must not double-count "foo" postings or IDF relative to "fooBar".
+    let once = r.route("fooBar", 1, None).unwrap();
+    let dup = r.route("fooBarFoo", 1, None).unwrap();
+    assert_eq!(once.selected_chunks, ["alpha"]);
+    assert_eq!(dup.selected_chunks, ["alpha"]);
+    assert_eq!(dup.postings_examined, once.postings_examined);
+    assert!((dup.primary_idf_coverage - once.primary_idf_coverage).abs() < 1e-12);
+
+    // Alternating alphanumeric words exceeding the sub-term cap must not hit a false Error::Limit.
+    let mut heavy = String::new();
+    for w in 0..64 {
+        for n in 0..16 {
+            heavy.push_str(&format!("x{w}y{n}"));
+        }
+        heavy.push(' ');
+    }
+    heavy.push_str("targetword");
+    let capped = r.route(&heavy, 1, None).unwrap();
+    assert_eq!(capped.selected_chunks, ["beta"]);
+}
+#[test]
+fn out_of_bounds_note_does_not_corrupt_builder() {
+    let make = || {
+        let chunks = vec![Chunk {
+            label: "c0".into(),
+            file: "c0.ikv".into(),
+            digest: ikv::digest(b"c0"),
+        }];
+        let notes = vec![
+            Note {
+                filename: "a.md".into(),
+                chunk: 0,
+            },
+            Note {
+                filename: "b.md".into(),
+                chunk: 0,
+            },
+        ];
+        IndexBuilder::new(chunks, notes).unwrap()
+    };
+    // Out-of-bounds note must not satisfy finish() when a real note is missing.
+    let mut b1 = make();
+    assert_eq!(b1.add(99, "invalid"), Err(Error::InvalidConfig));
+    b1.add(0, "valid zero").unwrap();
+    assert_eq!(b1.finish("demo"), Err(Error::Missing));
+
+    // Adding all valid notes after a rejected out-of-bounds call must succeed without panicking.
+    let mut b2 = make();
+    assert_eq!(b2.add(99, "invalid"), Err(Error::InvalidConfig));
+    b2.add(0, "valid zero").unwrap();
+    b2.add(1, "valid one").unwrap();
+    assert!(b2.finish("demo").is_ok());
+}

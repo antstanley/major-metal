@@ -1,6 +1,6 @@
 //! GPU page planning, bounded staging and attention over an ordered active set.
 use crate::{
-    cards::Cards,
+    cards::{Cards, PageCardData},
     kv_cache::{B, allocate, region},
     sparse::Selection,
     *,
@@ -8,6 +8,20 @@ use crate::{
 use major_metal_core::{abi::Args, limits::*, ports::SpillFile, *};
 use std::sync::{Arc, Mutex, atomic::Ordering};
 const HIT: u32 = 1 << 31;
+
+/// Reusable GPU slab buffers and host staging scratch pooled across requests.
+pub(crate) struct SlabBuffers {
+    pub(crate) owner: ModelId,
+    pub(crate) slots: Vec<(B, B)>,
+    pub(crate) staging: Option<B>,
+    pub(crate) scratch: Vec<u8>,
+    pub(crate) staged: Vec<u8>,
+}
+#[derive(Default)]
+struct StagingScratch {
+    scratch: Vec<u8>,
+    staged: Vec<u8>,
+}
 
 #[derive(Default, Debug, Clone, Copy)]
 pub struct SlabCacheStats {
@@ -135,11 +149,40 @@ enum Backing {
 }
 pub(crate) struct Slab {
     backing: Backing,
+    owner: ModelId,
     layout: Layout,
     slots: Vec<(B, B)>,
     source: B,
     meter: Mutex<Meter>,
+    staging_scratch: Mutex<StagingScratch>,
     bytes: Bytes,
+}
+impl Drop for Slab {
+    fn drop(&mut self) {
+        if let Backing::Pool(active) = &self.backing
+            && self.slots.len() == GLOBAL_SLOTS as usize
+        {
+            let slots = std::mem::take(&mut self.slots);
+            let staging = (!self.layout.preload_chunks).then(|| self.source.clone());
+            let (scratch, staged) = self
+                .staging_scratch
+                .lock()
+                .map(|mut s| {
+                    (
+                        std::mem::take(&mut s.scratch),
+                        std::mem::take(&mut s.staged),
+                    )
+                })
+                .unwrap_or_default();
+            active.pool.return_slab(SlabBuffers {
+                owner: self.owner,
+                slots,
+                staging,
+                scratch,
+                staged,
+            });
+        }
+    }
 }
 impl Slab {
     pub(crate) fn validate(&self) -> Result<()> {
@@ -147,6 +190,11 @@ impl Slab {
             active.validate()?
         }
         Ok(())
+    }
+    pub(crate) fn discard_pending(&self) {
+        if let Ok(mut m) = self.meter.lock() {
+            m.pending.clear();
+        }
     }
     pub(crate) fn spill(&mut self, at: Bytes, page: &[u8]) -> Result<()> {
         let Backing::Spill(file, _) = &mut self.backing else {
@@ -177,27 +225,55 @@ impl Slab {
         let row = cfg.mode;
         let tags = table_bytes(cfg.slab_pages.0 + SLAB_RESERVED_PAGES);
         let size = slot_bytes(row, cfg.slab_pages.0, cfg.far_v_u3);
-        let mut slots = Vec::new();
-        for _ in 0..GLOBAL_SLOTS {
-            let t = allocate(w, tags)?;
-            w.gpu
-                .write_shared(&t.handle, Bytes(0), &vec![0; usize::try_from(tags)?])?;
-            slots.push((allocate(w, size)?, t));
-        }
-        let source = if cfg.preload_chunks {
-            full
+        let zeros = vec![0u8; usize::try_from(tags)?];
+        let pooled = match &backing {
+            Backing::Pool(active) => active.pool.take_slab(w.manifest.id),
+            Backing::Spill(_, _) => None,
+        };
+        let (slots, source, staging_scratch) = if let Some(bufs) = pooled {
+            for (_, t) in &bufs.slots {
+                w.gpu.write_shared(&t.handle, Bytes(0), &zeros)?;
+            }
+            let source = if cfg.preload_chunks {
+                full
+            } else if let Some(s) = bufs.staging {
+                s
+            } else {
+                allocate(w, POOL_STAGING_RING_BYTES)?
+            };
+            (
+                bufs.slots,
+                source,
+                StagingScratch {
+                    scratch: bufs.scratch,
+                    staged: bufs.staged,
+                },
+            )
         } else {
-            allocate(w, POOL_STAGING_RING_BYTES)?
+            let mut slots = Vec::with_capacity(GLOBAL_SLOTS as usize);
+            for _ in 0..GLOBAL_SLOTS {
+                let t = allocate(w, tags)?;
+                w.gpu.write_shared(&t.handle, Bytes(0), &zeros)?;
+                slots.push((allocate(w, size)?, t));
+            }
+            let source = if cfg.preload_chunks {
+                full
+            } else {
+                allocate(w, POOL_STAGING_RING_BYTES)?
+            };
+            (slots, source, StagingScratch::default())
         };
         let bytes = Bytes(8 * (size + tags) + source.extent_bytes.0 + index);
         assert_eq!(slots.len(), 8);
         assert!(bytes.0 >= 8 * size);
         Ok(Self {
             backing,
+            owner: w.manifest.id,
             layout: cfg,
             slots,
             source,
             meter: Default::default(),
+            staging_scratch: Mutex::new(staging_scratch),
             bytes,
         })
     }
@@ -256,11 +332,15 @@ impl Slab {
             )
         };
         let cfg = self.layout;
+        let cap = cfg.slab_pages.0 + SLAB_RESERVED_PAGES;
+        if n > cap {
+            return Err(Error::Limit);
+        }
         let (slab, tags) = &self.slots[kv.experts as usize];
         let a = Args {
             batch: 1,
             width: n,
-            height: cfg.slab_pages.0 + SLAB_RESERVED_PAGES,
+            height: cap,
             tag: kv.tag,
             experts: kv.experts,
             offset: kv.offset,
@@ -276,11 +356,17 @@ impl Slab {
                 &[plan.clone(), self.source.clone()],
                 slab.clone(),
             )?;
-            self.meter
-                .lock()
-                .map_err(|_| Error::Busy)?
-                .pending
-                .push((prefill, a, plan.clone()));
+            let mut m = self.meter.lock().map_err(|_| Error::Busy)?;
+            // Discard uncollected arena bindings if a new recording wrapped or reused this slot.
+            let stale = m.pending.iter().any(|(_, prev_a, prev_b)| {
+                prev_a.experts == a.experts
+                    || (Arc::ptr_eq(&prev_b.handle.0, &plan.handle.0)
+                        && prev_b.offset_bytes.0 + prev_b.extent_bytes.0 > plan.offset_bytes.0)
+            });
+            if stale {
+                m.pending.clear();
+            }
+            m.pending.push((prefill, a, plan.clone()));
         } else {
             self.faults(c, a, &plan, slab, prefill)?;
         }
@@ -367,8 +453,16 @@ impl Slab {
     ) -> Result<()> {
         let row = a.tag as usize;
         let stride = 128 * row;
-        let mut scratch = vec![0; 128 * stride];
-        let mut staged = vec![0; n * a.width as usize * 256 * row];
+        let scratch_len = 128 * stride;
+        let staged_len = n * a.width as usize * 256 * row;
+        let mut buf = self.staging_scratch.lock().map_err(|_| Error::Busy)?;
+        if buf.scratch.len() < scratch_len {
+            buf.scratch.resize(scratch_len, 0);
+        }
+        if buf.staged.len() < staged_len {
+            buf.staged.resize(staged_len, 0);
+        }
+        let StagingScratch { scratch, staged } = &mut *buf;
         for (page, positions) in missing {
             let first = u64::from(page) * 128;
             if first >= a.offset {
@@ -386,11 +480,15 @@ impl Slab {
                         staged[to..to + row].copy_from_slice(&scratch[from..from + row]);
                     }
                 }
+                if count < 128 {
+                    staged[dst + 2 * count * row..dst + 256 * row].fill(0);
+                }
             }
         }
-        assert!(staged.len() as u64 <= POOL_STAGING_RING_BYTES);
+        assert!(staged_len as u64 <= POOL_STAGING_RING_BYTES);
         assert!(start + n <= 8);
-        Ok(w.gpu.write_shared(&self.source.handle, Bytes(0), &staged)?)
+        Ok(w.gpu
+            .write_shared(&self.source.handle, Bytes(0), &staged[..staged_len])?)
     }
 }
 impl ActiveSet {
@@ -412,6 +510,9 @@ impl ActiveSet {
     /// Index the concatenated logical stream once. A cold prefix retains only
     /// cards, boundary state and the bounded per-slot slab.
     pub fn mount(self, w: &Weights, config: KvCacheConfig) -> Result<KvCache> {
+        self.pool
+            .config
+            .validate(self.pool.mode, self.pool.sparse)?;
         let config = self.mount_config(config)?;
         self.validate()?;
         let mode = self.pool.mode;
@@ -423,25 +524,77 @@ impl ActiveSet {
         let resident = !cfg.paged_slab_enabled || cfg.preload_chunks;
         let full = allocate(w, if resident { self.count * stride } else { 4 })?;
         let npages = if self.pool.sparse.enabled {
-            self.count / 128
+            self.count / SPARSE_PAGE_TOKENS
         } else {
             0
         };
         let mut cards = Cards::new(w, self.pool.sparse, npages)?;
+        let mut page_cards: Vec<Arc<PageCardData>> = Vec::with_capacity(usize::try_from(npages)?);
         let mut rem = Vec::new();
-        for i in (0..self.count).step_by(128) {
-            let mut page = vec![0; usize::try_from((self.count - i).min(128) * stride)?];
-            self.rows(i, &mut page)?;
-            if resident {
-                w.gpu.write_shared(&full.handle, Bytes(i * stride), &page)?
-            }
-            if i + 128 <= self.count {
-                if self.pool.sparse.enabled {
-                    cards.append(w, mode, &page)?
+        if resident {
+            let mut page = Vec::new();
+            let page_step = usize::try_from(SPARSE_PAGE_TOKENS)?;
+            for i in (0..self.count).step_by(page_step) {
+                let len = usize::try_from((self.count - i).min(SPARSE_PAGE_TOKENS) * stride)?;
+                page.resize(len, 0);
+                self.rows(i, &mut page)?;
+                w.gpu.write_shared(&full.handle, Bytes(i * stride), &page)?;
+                if i + SPARSE_PAGE_TOKENS <= self.count {
+                    if self.pool.sparse.enabled {
+                        let single = self.single_chunk_page(i);
+                        let card = if let Some((id, digest, local)) = single
+                            && let Some(hit) = self.pool.cached_card(id, digest, local)
+                        {
+                            hit
+                        } else {
+                            let computed =
+                                Arc::new(PageCardData::compute(&page, mode, self.pool.sparse)?);
+                            if let Some((id, digest, local)) = single {
+                                self.pool.cache_card(id, digest, local, computed.clone());
+                            }
+                            computed
+                        };
+                        page_cards.push(card);
+                    }
+                } else {
+                    rem = std::mem::take(&mut page);
                 }
-            } else {
-                rem = page
             }
+        } else {
+            if self.pool.sparse.enabled {
+                let page_bytes = usize::try_from(SPARSE_PAGE_TOKENS * stride)?;
+                let mut page = Vec::new();
+                for p in 0..npages {
+                    let first = p * SPARSE_PAGE_TOKENS;
+                    let single = self.single_chunk_page(first);
+                    if let Some((id, digest, local)) = single
+                        && let Some(hit) = self.pool.cached_card(id, digest, local)
+                    {
+                        page_cards.push(hit);
+                        continue;
+                    }
+                    if page.len() != page_bytes {
+                        page.resize(page_bytes, 0);
+                    }
+                    self.rows(first, &mut page)?;
+                    let computed = Arc::new(PageCardData::compute(&page, mode, self.pool.sparse)?);
+                    if let Some((id, digest, local)) = single {
+                        self.pool.cache_card(id, digest, local, computed.clone());
+                    }
+                    page_cards.push(computed);
+                }
+            }
+            let tail_tokens = self.count % SPARSE_PAGE_TOKENS;
+            if tail_tokens > 0 {
+                rem = vec![0; usize::try_from(tail_tokens * stride)?];
+                self.rows(
+                    (self.count / SPARSE_PAGE_TOKENS) * SPARSE_PAGE_TOKENS,
+                    &mut rem,
+                )?;
+            }
+        }
+        if !page_cards.is_empty() {
+            cards.append_batch(w, &page_cards)?;
         }
         let (swa_bytes, history) = self.tail()?;
         let swa = allocate(w, (swa_bytes.len() as u64).max(4))?;
