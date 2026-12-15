@@ -171,3 +171,67 @@ fn help_forwards_to_unmutated_cli() {
         assert_eq!(via_config.to_string(), direct.to_string());
     }
 }
+
+#[test]
+fn http2_http3_and_tls_settings_parse_and_override_conflicts() {
+    let settings = r#"
+        model = "model.gguf"
+        http2 = true
+        http3 = true
+        tls_cert = "certs/server.pem"
+        tls_key = "certs/server.key"
+    "#;
+    let Serve { network, .. } = configured("serve", settings, &[]).unwrap().command else {
+        panic!("expected serve")
+    };
+    let file = network.config.unwrap();
+    assert!(network.http2);
+    assert!(network.http3);
+    assert!(!network.tls_self_signed);
+    assert_eq!(
+        network.tls_cert.unwrap(),
+        file.parent().unwrap().join("certs/server.pem")
+    );
+    assert_eq!(
+        network.tls_key.unwrap(),
+        file.parent().unwrap().join("certs/server.key")
+    );
+
+    // CLI --tls-self-signed overrides TOML tls_cert + tls_key cleanly.
+    let Serve { network, .. } = configured("serve", settings, &["--tls-self-signed"])
+        .unwrap()
+        .command
+    else {
+        panic!("expected serve")
+    };
+    assert!(network.tls_self_signed);
+    assert!(network.tls_cert.is_none());
+    assert!(network.tls_key.is_none());
+
+    // CLI --tls-cert + --tls-key overrides TOML tls_self_signed cleanly.
+    let self_signed_toml = "model='model.gguf'\nhttp3=true\ntls_self_signed=true";
+    let Serve { network, .. } = configured(
+        "serve",
+        self_signed_toml,
+        &["--tls-cert", "a.pem", "--tls-key", "a.key"],
+    )
+    .unwrap()
+    .command
+    else {
+        panic!("expected serve")
+    };
+    assert!(!network.tls_self_signed);
+    assert_eq!(network.tls_cert.unwrap(), Path::new("a.pem"));
+    assert_eq!(network.tls_key.unwrap(), Path::new("a.key"));
+
+    // Conflicting or incomplete TLS flags are rejected.
+    assert!(configured("serve", "model='x'\ntls_cert='a.pem'", &[]).is_err());
+    assert!(
+        configured(
+            "serve",
+            "model='x'\ntls_cert='a.pem'\ntls_key='a.key'\ntls_self_signed=true",
+            &[]
+        )
+        .is_err()
+    );
+}

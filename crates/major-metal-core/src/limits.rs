@@ -124,6 +124,14 @@ pub const HTTP_JSON_DEPTH_MAX: u32 = 64;
 pub const HTTP_TOOL_COUNT_MAX: u32 = 128;
 /// Maximum buffered JSON response or individual SSE event.
 pub const HTTP_OUTPUT_BYTES_MAX: u64 = 16_777_216;
+/// Maximum concurrent HTTP/2 request streams per TCP connection.
+pub const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 8;
+/// Maximum concurrent bidirectional HTTP/3 request streams per QUIC connection.
+pub const HTTP3_MAX_CONCURRENT_STREAMS: u32 = 8;
+/// Maximum HTTP/3 QUIC connection idle timeout.
+pub const HTTP3_IDLE_TIMEOUT_MS: u64 = HTTP_READ_TIMEOUT_MS;
+/// Maximum TLS PEM certificate or private key file size.
+pub const TLS_PEM_BYTES_MAX: u64 = 1_048_576;
 
 pub const SLAB_PAGES_MAX: u32 = 1024;
 /// Two pinned pages and up to nine local pages, including a partial last page.

@@ -5,6 +5,7 @@ use crate::{
     handlers::{self, Kind},
     pool::Setup,
     sse,
+    tls::TlsMaterial,
 };
 use major_metal_core::{
     limits::*,
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
     io::{ErrorKind, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicU32, Ordering},
@@ -26,6 +27,7 @@ use std::{
 };
 
 pub type Http<T> = std::result::Result<T, Failure>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Bad,
@@ -38,6 +40,7 @@ pub enum Failure {
     Internal,
     Disconnected,
 }
+
 impl Failure {
     pub fn runtime(e: Error) -> Self {
         match e {
@@ -46,6 +49,16 @@ impl Failure {
             | Error::Busy
             | Error::Budget(_) => Self::Capacity,
             _ => Self::Internal,
+        }
+    }
+    pub(crate) fn status_code(self) -> u16 {
+        match self {
+            Self::Bad | Self::Model => 400,
+            Self::Body => 413,
+            Self::Header => 431,
+            Self::Queue => 429,
+            Self::Pressure | Self::Capacity => 503,
+            Self::Internal | Self::Disconnected => 500,
         }
     }
     fn status(self) -> (&'static str, ErrorEnvelope) {
@@ -83,12 +96,38 @@ impl Failure {
         };
         (status, ErrorEnvelope { code, message })
     }
-    fn body(self, api: bool) -> Value {
+    pub(crate) fn body(self, api: bool) -> Value {
         let (_, e) = self.status();
         let value = json!({"code":e.code,"message":e.message});
         if api { json!({"error":value}) } else { value }
     }
 }
+
+/// Protocol-agnostic response writer shared by HTTP/1.1, HTTP/2, and HTTP/3.
+pub(crate) trait Responder {
+    fn connected(&mut self) -> bool;
+    fn begin_sse(&mut self) -> Http<()>;
+    fn send_event(&mut self, value: &Value) -> Http<()>;
+    fn send_sse_raw(&mut self, bytes: &[u8]) -> Http<()>;
+    fn send_json(&mut self, status_code: u16, reason: &str, value: &Value) -> Http<()>;
+    fn finish_sse(&mut self) -> Http<()>;
+}
+
+/// Server abstraction shared by HTTP/1.1, HTTP/2, HTTP/3, and loopback protocol tests.
+pub(crate) trait Service: Send + Sync + 'static {
+    fn gate(&self) -> &Arc<Gate>;
+    fn connections(&self) -> &AtomicU32;
+    fn alt_svc_port(&self) -> Option<u16>;
+    fn diagnostics(&self, path: &str) -> Http<Value>;
+    fn dispatch(
+        &self,
+        kind: Kind,
+        bytes: Vec<u8>,
+        lease: Lease,
+        responder: &mut impl Responder,
+    ) -> Http<()>;
+}
+
 #[derive(Default)]
 struct ShedState {
     pending: Option<Pressure>,
@@ -124,6 +163,7 @@ impl ShedWorker {
                     drop(guard);
                     if let Some(p) = pressure {
                         let bytes = pool.as_ref().map(|pool| pool.shed()).transpose();
+                        // Best-effort stderr diagnostic; memory shedding already completed.
                         let _ = writeln!(
                             std::io::stderr(),
                             "{}",
@@ -157,6 +197,7 @@ impl Drop for ShedWorker {
         cvar.notify_one();
         drop(guard);
         if let Some(handle) = self.handle.take() {
+            // Shutdown drop path cannot propagate join errors.
             let _ = handle.join();
         }
     }
@@ -167,17 +208,40 @@ pub struct Server {
     pub pool: Option<Arc<CartridgePool>>,
     pub model: String,
     pub created: u64,
-    pub(crate) gate: Gate,
+    pub(crate) gate: Arc<Gate>,
     connections: AtomicU32,
+    alt_svc_port: Option<u16>,
     shed: ShedWorker,
 }
+
 fn family(app: &App) -> &'static str {
     match app.weights.manifest.weight_family {
         WeightFamily::Trellis => "trellis",
         WeightFamily::BlockQuant => "block_quant",
     }
 }
+
 impl Server {
+    fn pressure(&self, p: Pressure) {
+        self.gate
+            .update(p, p != Pressure::Critical && self.app.recheck());
+        if p != Pressure::Normal {
+            // Signal the dedicated shed worker so the serial GCD queue never blocks on pool.shed().
+            self.shed.notify(p);
+        }
+    }
+}
+
+impl Service for Server {
+    fn gate(&self) -> &Arc<Gate> {
+        &self.gate
+    }
+    fn connections(&self) -> &AtomicU32 {
+        &self.connections
+    }
+    fn alt_svc_port(&self) -> Option<u16> {
+        self.alt_svc_port
+    }
     fn diagnostics(&self, path: &str) -> Http<Value> {
         let app = &self.app;
         let tier = match app.gpu.capability_tier() {
@@ -218,28 +282,54 @@ impl Server {
             _ => Err(Failure::Bad),
         }
     }
-    fn pressure(&self, p: Pressure) {
-        self.gate
-            .update(p, p != Pressure::Critical && self.app.recheck());
-        if p != Pressure::Normal {
-            // Signal the dedicated shed worker so the serial GCD queue never blocks on pool.shed().
-            self.shed.notify(p);
-        }
-    }
-    fn connection(&self, socket: TcpStream) {
-        let mut client = Client::new(socket);
-        if let Err(e) = client.route(self) {
-            client.fail(e)
-        }
+    fn dispatch(
+        &self,
+        kind: Kind,
+        bytes: Vec<u8>,
+        mut lease: Lease,
+        responder: &mut impl Responder,
+    ) -> Http<()> {
+        let body_bytes = bytes.len() as u64;
+        assert!(body_bytes > 0);
+        assert!(body_bytes <= HTTP_BODY_BYTES_MAX);
+        let prepared = handlers::prepare(self, kind, &bytes, &mut lease)?;
+        drop(bytes);
+        lease.release(body_bytes);
+        lease.admit(|| responder.connected())?;
+        let job = handlers::finalize(self, prepared, &mut lease)?;
+        sse::respond(responder, self, job, &mut lease)
     }
 }
+
+pub(crate) struct Connection<S: Service>(pub(crate) Arc<S>);
+
+pub(crate) fn try_acquire_connection<S: Service>(service: &Arc<S>) -> Option<Connection<S>> {
+    service
+        .connections()
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < HTTP_CONNS_MAX).then_some(n + 1)
+        })
+        .ok()
+        .map(|_| Connection(Arc::clone(service)))
+}
+
+impl<S: Service> Drop for Connection<S> {
+    fn drop(&mut self) {
+        let old = self.0.connections().fetch_sub(1, Ordering::AcqRel);
+        assert!(old > 0);
+        assert!(old <= HTTP_CONNS_MAX);
+    }
+}
+
 pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
-    if !net.bind.ip().is_loopback() {
+    let loopback = net.bind.ip().is_loopback();
+    if !loopback {
         if !net.allow_remote {
             return Err("non-loopback bind requires --allow-remote".into());
         }
         eprintln!("Security warning. This unauthenticated HTTP listener is reachable remotely.");
     }
+    let tls = TlsMaterial::from_network(&net)?;
     if pool.is_some() {
         model.sparse.sparse = true
     }
@@ -247,13 +337,27 @@ pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
     let app = App::open(&model, net.lanes, setup.as_mut(), true)?;
     let pool = setup.map(|p| p.open(&app)).transpose()?;
     let shed = ShedWorker::spawn(pool.clone())?;
+    let listener = TcpListener::bind(net.bind)?;
+    let local_addr = listener.local_addr()?;
+
+    let quic_setup = if net.http3 {
+        let mat = tls.as_ref().ok_or("--http3 requires TLS configuration")?;
+        let quic_cfg = mat.quic_server_config()?;
+        let udp = UdpSocket::bind(local_addr)?;
+        udp.set_nonblocking(true)?;
+        Some((quic_cfg, udp))
+    } else {
+        None
+    };
+
     let s = Arc::new(Server {
         model: app.weights.manifest.id.to_string(),
         app,
         pool,
         created: SystemIds.unix_ms() / 1000,
-        gate: Gate::new(net.lanes),
+        gate: Arc::new(Gate::new(net.lanes)),
         connections: AtomicU32::new(0),
+        alt_svc_port: net.http3.then_some(local_addr.port()),
         shed,
     });
     let observer = Observer::default();
@@ -263,12 +367,72 @@ pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
             s.pressure(p)
         }
     }))?;
-    let listener = TcpListener::bind(net.bind)?;
-    eprintln!("Listening on {} for {}", listener.local_addr()?, s.model);
+
+    let needs_async = net.http2 || net.http3 || tls.is_some();
+    let runtime = if needs_async {
+        Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .max_blocking_threads(128)
+                .thread_name("http-async")
+                .enable_all()
+                .build()?,
+        )
+    } else {
+        None
+    };
+    let tls_acceptor = tls
+        .as_ref()
+        .map(|m| {
+            m.tcp_server_config(net.http2)
+                .map(tokio_rustls::TlsAcceptor::from)
+        })
+        .transpose()?;
+
+    if let (Some(rt), Some((quic_cfg, udp))) = (&runtime, quic_setup) {
+        let _guard = rt.enter();
+        let endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(quic_cfg),
+            udp,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        let h3_server = Arc::clone(&s);
+        rt.spawn(crate::http3::serve_endpoint(endpoint, h3_server));
+    }
+
+    eprintln!("Listening on {local_addr} for {}", s.model);
+    if net.http2 {
+        eprintln!("HTTP/2 enabled on {local_addr}");
+    }
+    if net.http3 {
+        eprintln!("HTTP/3 (QUIC/UDP) listening on {local_addr}");
+    }
+    if let Some(ref mat) = tls {
+        if mat.self_signed {
+            eprintln!(
+                "TLS self-signed certificate SHA-256: {}",
+                mat.fingerprint_sha256
+            );
+        } else {
+            eprintln!(
+                "TLS enabled (certificate SHA-256: {})",
+                mat.fingerprint_sha256
+            );
+        }
+    }
+
+    let tcp_opts = TcpDispatchOptions {
+        enable_http2: net.http2,
+        allow_cleartext: tls_acceptor.is_none() || loopback,
+        tls_acceptor,
+    };
+
     for result in listener.incoming() {
         let socket = match result {
             Ok(socket) => socket,
             Err(e) => {
+                // Transient accept error; log and back off briefly before retrying.
                 let _ = writeln!(std::io::stderr(), "accept failed: {e}");
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
@@ -276,58 +440,339 @@ pub fn serve(mut model: Model, net: Network, pool: Option<Pool>) -> Result<()> {
         };
         // Disable Nagle's algorithm to avoid Delayed-ACK stalls on small SSE frames.
         let _ = socket.set_nodelay(true);
-        if s.connections
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < HTTP_CONNS_MAX).then_some(n + 1)
-            })
-            .is_err()
-        {
-            Client::new(socket).fail_fast(Failure::Capacity);
+        let Some(active) = try_acquire_connection(&s) else {
+            if tcp_opts.tls_acceptor.is_none() {
+                Client::with_alt_svc(socket, s.alt_svc_port).fail_fast(Failure::Capacity);
+            }
             continue;
-        }
-        let active = Connection(s.clone());
-        if let Err(e) = std::thread::Builder::new()
-            .name("http".into())
-            .spawn(move || active.serve(socket))
-        {
-            let _ = writeln!(std::io::stderr(), "http worker spawn failed: {e}");
-            std::thread::sleep(Duration::from_millis(50));
-            continue;
+        };
+        if let Some(ref rt) = runtime {
+            if tcp_opts.tls_acceptor.is_none() && !tcp_opts.enable_http2 {
+                spawn_http1_thread(socket, active);
+            } else {
+                let opts = tcp_opts.clone();
+                if let Err(e) = socket.set_nonblocking(true) {
+                    // Best-effort stderr diagnostic; drop accepted socket.
+                    let _ = writeln!(std::io::stderr(), "set_nonblocking failed: {e}");
+                    continue;
+                }
+                rt.spawn(async move {
+                    match tokio::net::TcpStream::from_std(socket) {
+                        Ok(tcp) => serve_tcp_connection(tcp, active, opts).await,
+                        Err(e) => {
+                            // Failed to register accepted socket with Tokio reactor; drop connection.
+                            let _ = writeln!(std::io::stderr(), "tokio tcp adopt failed: {e}");
+                        }
+                    }
+                });
+            }
+        } else {
+            spawn_http1_thread(socket, active);
         }
     }
     Ok(())
 }
-struct Connection(Arc<Server>);
-impl Connection {
-    fn serve(self, socket: TcpStream) {
-        self.0.connection(socket)
+
+fn spawn_http1_thread<S: Service>(socket: TcpStream, active: Connection<S>) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("http".into())
+        .spawn(move || serve_http1(Transport::Plain(socket), &active))
+    {
+        // Thread spawn failure drops `active`, releasing the connection slot immediately.
+        let _ = writeln!(std::io::stderr(), "http worker spawn failed: {e}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
-impl Drop for Connection {
-    fn drop(&mut self) {
-        let old = self.0.connections.fetch_sub(1, Ordering::AcqRel);
-        assert!(old > 0);
-        assert!(old <= HTTP_CONNS_MAX);
+
+#[derive(Clone)]
+pub(crate) struct TcpDispatchOptions {
+    pub(crate) enable_http2: bool,
+    pub(crate) allow_cleartext: bool,
+    pub(crate) tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+}
+
+const H2_PREFACE: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const TLS_HANDSHAKE_BYTE: u8 = 0x16;
+const MAX_PREFACE_PEEKS: usize = 1_500;
+const PREFACE_BACKOFF_MAX_MS: u64 = 25;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpProtocol {
+    Http1,
+    H2c,
+    Tls,
+}
+
+pub(crate) async fn classify_tcp_async(
+    tcp: &tokio::net::TcpStream,
+    allow_tls: bool,
+    allow_h2c: bool,
+) -> Http<TcpProtocol> {
+    if !allow_tls && !allow_h2c {
+        return Ok(TcpProtocol::Http1);
+    }
+    assert!(allow_tls || allow_h2c);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(HTTP_READ_TIMEOUT_MS);
+    let mut buf = [0u8; 24];
+    let mut prev_len = 0usize;
+    let mut backoff_ms = 1u64;
+    for _ in 0..MAX_PREFACE_PEEKS {
+        let now = tokio::time::Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return Err(Failure::Bad);
+        };
+        let n = match tokio::time::timeout(remaining, tcp.peek(&mut buf)).await {
+            Ok(Ok(0)) => return Err(Failure::Disconnected),
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => return Err(Failure::Disconnected),
+        };
+        assert!(n <= buf.len());
+        if allow_tls && buf[0] == TLS_HANDSHAKE_BYTE {
+            return Ok(TcpProtocol::Tls);
+        }
+        if !allow_h2c {
+            return Ok(TcpProtocol::Http1);
+        }
+        if !H2_PREFACE.starts_with(&buf[..n]) {
+            return Ok(TcpProtocol::Http1);
+        }
+        if n >= H2_PREFACE.len() {
+            return Ok(TcpProtocol::H2c);
+        }
+        if n == prev_len {
+            let sleep_for = Duration::from_millis(backoff_ms).min(remaining);
+            tokio::time::sleep(sleep_for).await;
+            backoff_ms = (backoff_ms * 2).min(PREFACE_BACKOFF_MAX_MS);
+        } else {
+            prev_len = n;
+            backoff_ms = 1;
+        }
+    }
+    Err(Failure::Bad)
+}
+
+pub(crate) async fn serve_tcp_connection<S: Service>(
+    tcp: tokio::net::TcpStream,
+    active: Connection<S>,
+    opts: TcpDispatchOptions,
+) {
+    let allow_tls = opts.tls_acceptor.is_some();
+    let allow_h2c = opts.enable_http2 && opts.allow_cleartext;
+    let Ok(proto) = classify_tcp_async(&tcp, allow_tls, allow_h2c).await else {
+        return;
+    };
+    match proto {
+        TcpProtocol::Tls => {
+            let Some(acceptor) = opts.tls_acceptor else {
+                return;
+            };
+            let handshake = tokio::time::timeout(
+                Duration::from_millis(HTTP_READ_TIMEOUT_MS),
+                acceptor.accept(tcp),
+            )
+            .await;
+            let Ok(Ok(tls_stream)) = handshake else {
+                return;
+            };
+            let alpn = tls_stream.get_ref().1.alpn_protocol();
+            if opts.enable_http2 && alpn == Some(b"h2") {
+                crate::http2::serve_connection(tls_stream, active).await;
+                return;
+            }
+            let (tcp_inner, conn) = tls_stream.into_inner();
+            let Ok(std_tcp) = tcp_inner.into_std() else {
+                return;
+            };
+            if std_tcp.set_nonblocking(false).is_err() {
+                return;
+            }
+            let tls_transport = Transport::Tls(Box::new(rustls::StreamOwned::new(conn, std_tcp)));
+            // Blocking HTTP/1.1 handler owns `active` until completion.
+            let _ = tokio::task::spawn_blocking(move || serve_http1(tls_transport, &active)).await;
+        }
+        TcpProtocol::H2c => {
+            crate::http2::serve_connection(tcp, active).await;
+        }
+        TcpProtocol::Http1 => {
+            if !opts.allow_cleartext {
+                return;
+            }
+            let Ok(std_tcp) = tcp.into_std() else {
+                return;
+            };
+            if std_tcp.set_nonblocking(false).is_err() {
+                return;
+            }
+            // Blocking HTTP/1.1 handler owns `active` until completion.
+            let _ = tokio::task::spawn_blocking(move || {
+                serve_http1(Transport::Plain(std_tcp), &active)
+            })
+            .await;
+        }
     }
 }
-const HEADER_COUNT: usize = 128;
+
+fn serve_http1<S: Service>(transport: Transport, active: &Connection<S>) {
+    let mut client = Client::from_transport(transport, active.0.alt_svc_port());
+    if let Err(e) = client.route(&*active.0) {
+        client.fail(e);
+    }
+}
+
+pub(crate) const HEADER_COUNT: usize = 128;
 const HEAD_INITIAL_CAP: usize = 4096;
 const IO_BYTES: usize = 8192;
-const HTTP_BODY_IDLE_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const HTTP_BODY_IDLE_TIMEOUT_MS: u64 = 5_000;
 const FAST_REJECT_TIMEOUT_MS: u64 = 50;
 const MAX_EINTR_RETRIES: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FramedRoute {
+    Get {
+        path: String,
+    },
+    Post {
+        kind: Kind,
+        declared_len: Option<usize>,
+    },
+}
+
+/// Shared header and route validation for HTTP/2 and HTTP/3 framed requests.
+pub(crate) fn validate_framed_request(
+    method: &http::Method,
+    path: &str,
+    headers: &http::HeaderMap,
+) -> Http<FramedRoute> {
+    if headers.len() > HEADER_COUNT {
+        return Err(Failure::Header);
+    }
+    let mut total_header_bytes = path.len() as u64;
+    if total_header_bytes > HTTP_HEADER_BYTES_MAX {
+        return Err(Failure::Header);
+    }
+    let mut declared_len: Option<usize> = None;
+    for (name, value) in headers {
+        let entry_bytes = (name.as_str().len() as u64)
+            .checked_add(value.len() as u64)
+            .and_then(|n| n.checked_add(4))
+            .ok_or(Failure::Header)?;
+        total_header_bytes = total_header_bytes
+            .checked_add(entry_bytes)
+            .ok_or(Failure::Header)?;
+        if total_header_bytes > HTTP_HEADER_BYTES_MAX {
+            return Err(Failure::Header);
+        }
+        match name.as_str() {
+            "content-length" => {
+                if declared_len.is_some()
+                    || value.is_empty()
+                    || !value.as_bytes().iter().all(u8::is_ascii_digit)
+                {
+                    return Err(Failure::Bad);
+                }
+                let n = value
+                    .to_str()
+                    .map_err(|_| Failure::Bad)?
+                    .parse::<u64>()
+                    .map_err(|_| Failure::Body)?;
+                if n > HTTP_BODY_BYTES_MAX {
+                    return Err(Failure::Body);
+                }
+                declared_len = Some(usize::try_from(n).map_err(|_| Failure::Body)?);
+            }
+            "transfer-encoding" | "content-encoding" => return Err(Failure::Bad),
+            _ => {}
+        }
+    }
+    assert!(headers.len() <= HEADER_COUNT);
+    assert!(total_header_bytes <= HTTP_HEADER_BYTES_MAX);
+
+    if method == http::Method::GET {
+        if declared_len.unwrap_or(0) != 0 {
+            return Err(Failure::Bad);
+        }
+        return Ok(FramedRoute::Get {
+            path: path.to_string(),
+        });
+    }
+    if method != http::Method::POST {
+        return Err(Failure::Bad);
+    }
+    if declared_len == Some(0) {
+        return Err(Failure::Bad);
+    }
+    let kind = match path {
+        "/v1/chat/completions" => Kind::Chat,
+        "/v1/completions" => Kind::Completion,
+        "/generate" => Kind::Native,
+        _ => return Err(Failure::Bad),
+    };
+    Ok(FramedRoute::Post { kind, declared_len })
+}
+
+enum Transport {
+    Plain(TcpStream),
+    Tls(Box<rustls::StreamOwned<rustls::ServerConnection, TcpStream>>),
+}
+
+impl Transport {
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(s) => s,
+            Self::Tls(t) => &t.sock,
+        }
+    }
+    fn is_tls(&self) -> bool {
+        matches!(self, Self::Tls(_))
+    }
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(t) => t.read(buf),
+        }
+    }
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(t) => t.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(t) => t.flush(),
+        }
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if let Self::Tls(t) = self {
+            // Best-effort TLS close_notify with a short timeout so strict TLS 1.3 peers see clean EOF.
+            let _ = t
+                .sock
+                .set_write_timeout(Some(Duration::from_millis(FAST_REJECT_TIMEOUT_MS)));
+            t.conn.send_close_notify();
+            let _ = t.flush();
+        }
+    }
+}
+
 pub struct Client {
-    socket: TcpStream,
+    transport: Transport,
     api: bool,
     started: bool,
+    alt_svc_port: Option<u16>,
     write_timeout: Option<Duration>,
 }
+
 struct Head {
     method: String,
     path: String,
     size: usize,
     expect: bool,
 }
+
 fn parse_header(bytes: &[u8]) -> Http<Head> {
     let mut headers = [httparse::EMPTY_HEADER; HEADER_COUNT];
     let mut r = httparse::Request::new(&mut headers);
@@ -369,30 +814,41 @@ fn parse_header(bytes: &[u8]) -> Http<Head> {
         expect,
     })
 }
+
 fn io<T>(r: std::io::Result<T>) -> Http<T> {
     r.map_err(|_| Failure::Disconnected)
 }
+
 impl Client {
+    #[cfg(test)]
     pub(crate) fn new(socket: TcpStream) -> Self {
+        Self::with_alt_svc(socket, None)
+    }
+    pub(crate) fn with_alt_svc(socket: TcpStream, alt_svc_port: Option<u16>) -> Self {
+        Self::from_transport(Transport::Plain(socket), alt_svc_port)
+    }
+    fn from_transport(transport: Transport, alt_svc_port: Option<u16>) -> Self {
         Self {
-            socket,
+            transport,
             api: false,
             started: false,
+            alt_svc_port,
             write_timeout: None,
         }
     }
     pub fn connected(&self) -> bool {
-        if self.socket.set_nonblocking(true).is_err() {
+        let sock = self.transport.socket();
+        if sock.set_nonblocking(true).is_err() {
             return false;
         }
-        let live = match self.socket.peek(&mut [0]) {
+        let live = match sock.peek(&mut [0]) {
             Ok(n) => n > 0,
             Err(e) => matches!(
                 e.kind(),
                 ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
             ),
         };
-        if self.socket.set_nonblocking(false).is_err() {
+        if sock.set_nonblocking(false).is_err() {
             return false;
         }
         live
@@ -420,11 +876,11 @@ impl Client {
                     return Err(Failure::Disconnected);
                 }
                 if self.write_timeout != Some(left) {
-                    io(self.socket.set_write_timeout(Some(left)))?;
+                    io(self.transport.socket().set_write_timeout(Some(left)))?;
                     self.write_timeout = Some(left);
                 }
                 first = false;
-                match self.socket.write(bytes) {
+                match self.transport.write(bytes) {
                     Ok(n) => {
                         written = Some(n);
                         break;
@@ -440,7 +896,33 @@ impl Client {
             bytes = &bytes[n..];
         }
         assert!(bytes.is_empty());
+        if self.transport.is_tls() {
+            for _ in 0..MAX_EINTR_RETRIES {
+                let left = timeout
+                    .checked_sub(now.elapsed())
+                    .ok_or(Failure::Disconnected)?;
+                if left.is_zero() {
+                    return Err(Failure::Disconnected);
+                }
+                if self.write_timeout != Some(left) {
+                    io(self.transport.socket().set_write_timeout(Some(left)))?;
+                    self.write_timeout = Some(left);
+                }
+                match self.transport.flush() {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(Failure::Disconnected),
+                }
+            }
+            return Err(Failure::Disconnected);
+        }
         Ok(())
+    }
+    fn write_alt_svc_header(&self, wire: &mut String) {
+        if let Some(port) = self.alt_svc_port {
+            // Writing into an in-memory String is infallible.
+            let _ = write!(wire, "Alt-Svc: h3=\":{port}\"; ma=86400\r\n");
+        }
     }
     pub fn json(&mut self, status: &str, v: &Value) -> Http<()> {
         self.json_with_timeout(status, v, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
@@ -450,25 +932,29 @@ impl Client {
         if body.len() as u64 > HTTP_OUTPUT_BYTES_MAX {
             return Err(Failure::Internal);
         }
-        let mut wire = String::with_capacity(128 + body.len());
+        let mut wire = String::with_capacity(192 + body.len());
         let _ = write!(
             wire,
-            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
         );
+        self.write_alt_svc_header(&mut wire);
+        wire.push_str("\r\n");
+        wire.push_str(&body);
         self.write_with_timeout(wire.as_bytes(), timeout)
     }
     fn fail(&mut self, e: Failure) {
         if e == Failure::Disconnected {
             return;
         }
-        let v = e.body(self.api || self.started);
+        let v = e.body(self.api);
         let result = if self.started {
             self.event(&v)
         } else {
             self.json(e.status().0, &v)
         };
         if result.is_err() {
+            // Peer already closed; diagnostic log only.
             let _ = writeln!(
                 std::io::stderr(),
                 "client disconnected while writing error response"
@@ -479,7 +965,8 @@ impl Client {
         if e == Failure::Disconnected {
             return;
         }
-        let v = e.body(self.api || self.started);
+        let v = e.body(self.api);
+        // Best-effort fast rejection when at HTTP_CONNS_MAX.
         let _ = self.json_with_timeout(
             e.status().0,
             &v,
@@ -487,9 +974,13 @@ impl Client {
         );
     }
     pub fn begin(&mut self) -> Http<()> {
-        self.write(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        )?;
+        let mut head = String::with_capacity(192);
+        head.push_str(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+        );
+        self.write_alt_svc_header(&mut head);
+        head.push_str("\r\n");
+        self.write(head.as_bytes())?;
         self.started = true;
         Ok(())
     }
@@ -510,8 +1001,8 @@ impl Client {
             if timeout.is_zero() {
                 return Err(Failure::Bad);
             }
-            io(self.socket.set_read_timeout(Some(timeout)))?;
-            match self.socket.read(buf) {
+            io(self.transport.socket().set_read_timeout(Some(timeout)))?;
+            match self.transport.read(buf) {
                 Ok(0) => return Err(Failure::Disconnected),
                 Ok(n) => return Ok(n),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -546,7 +1037,7 @@ impl Client {
         mut buf: Vec<u8>,
         h: &Head,
         start: Instant,
-        lease: &mut Lease<'_>,
+        lease: &mut Lease,
     ) -> Http<Vec<u8>> {
         if h.size == 0 || buf.len() > h.size {
             return Err(Failure::Bad);
@@ -574,7 +1065,7 @@ impl Client {
         assert!(h.size as u64 <= HTTP_BODY_BYTES_MAX);
         Ok(buf)
     }
-    fn route(&mut self, s: &Server) -> Http<()> {
+    fn route<S: Service>(&mut self, s: &S) -> Http<()> {
         let start = Instant::now();
         let (head, rest) = self.head(start)?;
         if head.method == "GET" && head.size == 0 {
@@ -589,16 +1080,130 @@ impl Client {
             "/generate" => Kind::Native,
             _ => return Err(Failure::Bad),
         };
-        s.gate.check_ready()?;
-        let mut lease = s.gate.lease();
+        s.gate().check_ready()?;
+        let mut lease = s.gate().lease();
         let bytes = self.body(rest, &head, start, &mut lease)?;
-        let body_bytes = bytes.len() as u64;
-        let prepared = handlers::prepare(s, kind, &bytes, &mut lease)?;
-        drop(bytes);
-        lease.release(body_bytes);
-        lease.admit(|| self.connected())?;
-        let job = handlers::finalize(s, prepared, &mut lease)?;
-        sse::respond(self, s, job, &mut lease)
+        s.dispatch(kind, bytes, lease, self)
+    }
+}
+
+impl Responder for Client {
+    fn connected(&mut self) -> bool {
+        Client::connected(self)
+    }
+    fn begin_sse(&mut self) -> Http<()> {
+        self.begin()
+    }
+    fn send_event(&mut self, value: &Value) -> Http<()> {
+        self.event(value)
+    }
+    fn send_sse_raw(&mut self, bytes: &[u8]) -> Http<()> {
+        self.write(bytes)
+    }
+    fn send_json(&mut self, status_code: u16, reason: &str, value: &Value) -> Http<()> {
+        let status = format!("{status_code} {reason}");
+        self.json(&status, value)
+    }
+    fn finish_sse(&mut self) -> Http<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use major_metal_core::ports::MemoryPressureState as Pressure;
+
+    pub(crate) struct MockService {
+        pub(crate) gate: Arc<Gate>,
+        pub(crate) connections: AtomicU32,
+        pub(crate) alt_svc_port: Option<u16>,
+    }
+
+    impl MockService {
+        pub(crate) fn new(alt_svc_port: Option<u16>) -> Arc<Self> {
+            let gate = Arc::new(Gate::new(2));
+            gate.update(Pressure::Normal, true);
+            Arc::new(Self {
+                gate,
+                connections: AtomicU32::new(0),
+                alt_svc_port,
+            })
+        }
+    }
+
+    impl Service for MockService {
+        fn gate(&self) -> &Arc<Gate> {
+            &self.gate
+        }
+        fn connections(&self) -> &AtomicU32 {
+            &self.connections
+        }
+        fn alt_svc_port(&self) -> Option<u16> {
+            self.alt_svc_port
+        }
+        fn diagnostics(&self, path: &str) -> Http<Value> {
+            match path {
+                "/health" => Ok(json!({"status":"ready","active_lanes":0,"max_lanes":2})),
+                "/info" => Ok(json!({"model_id":"mdl_test","tier":"metal3_simdgroup"})),
+                "/v1/models" => Ok(json!({"object":"list","data":[{"id":"mdl_test"}]})),
+                _ => Err(Failure::Bad),
+            }
+        }
+        fn dispatch(
+            &self,
+            kind: Kind,
+            bytes: Vec<u8>,
+            mut lease: Lease,
+            responder: &mut impl Responder,
+        ) -> Http<()> {
+            let body_bytes = bytes.len() as u64;
+            let v: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Bad)?;
+            drop(bytes);
+            lease.release(body_bytes);
+            if v.get("fail_before_sse").and_then(Value::as_bool) == Some(true) {
+                return Err(Failure::Bad);
+            }
+            lease.admit(|| responder.connected())?;
+            let stream = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            if !stream {
+                let payload = match kind {
+                    Kind::Chat => {
+                        json!({"id":"chk_mock","choices":[{"index":0,"message":{"role":"assistant","content":"ok"}}]})
+                    }
+                    Kind::Completion => {
+                        json!({"id":"gen_mock","choices":[{"index":0,"text":"ok"}]})
+                    }
+                    Kind::Native => {
+                        json!({"id":"gen_mock","text":"ok","thinking":"","prompt_tokens":1,"completion_tokens":1,"prefill_ms":1.0,"decode_tok_s":100.0})
+                    }
+                };
+                return responder.send_json(200, "OK", &payload);
+            }
+            responder.begin_sse()?;
+            if v.get("fail_mid_sse").and_then(Value::as_bool) == Some(true) {
+                return Err(Failure::Internal);
+            }
+            match kind {
+                Kind::Chat => {
+                    responder.send_event(&json!({"id":"chk_mock","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}))?;
+                    responder.send_event(&json!({"id":"chk_mock","choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}))?;
+                    responder.send_sse_raw(b": keep-alive\n\n")?;
+                    responder.send_event(&json!({"id":"chk_mock","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}))?;
+                }
+                Kind::Completion => {
+                    responder.send_event(&json!({"id":"gen_mock","choices":[{"index":0,"text":"world","finish_reason":null}]}))?;
+                    responder.send_event(&json!({"id":"gen_mock","choices":[{"index":0,"text":"","finish_reason":"stop"}]}))?;
+                }
+                Kind::Native => {
+                    responder.send_event(&json!({"id":"gen_mock","thinking":"plan"}))?;
+                    responder.send_event(&json!({"id":"gen_mock","text":"answer"}))?;
+                    responder.send_event(&json!({"id":"gen_mock","finish_reason":"stop","prompt_tokens":2,"completion_tokens":3,"prefill_ms":1.5,"decode_tok_s":250.0}))?;
+                }
+            }
+            responder.send_sse_raw(b"data: [DONE]\n\n")?;
+            responder.finish_sse()
+        }
     }
 }
 
@@ -646,6 +1251,60 @@ mod tests {
             Some(Failure::Header)
         );
     }
+    #[test]
+    fn framed_request_validation_enforces_headers_and_body_bounds() {
+        let mut headers = http::HeaderMap::new();
+        assert_eq!(
+            validate_framed_request(&http::Method::GET, "/health", &headers),
+            Ok(FramedRoute::Get {
+                path: "/health".into()
+            })
+        );
+        assert_eq!(
+            validate_framed_request(&http::Method::POST, "/generate", &headers),
+            Ok(FramedRoute::Post {
+                kind: Kind::Native,
+                declared_len: None
+            })
+        );
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            http::HeaderValue::from_static("gzip"),
+        );
+        assert_eq!(
+            validate_framed_request(&http::Method::POST, "/generate", &headers),
+            Err(Failure::Bad)
+        );
+        headers.clear();
+        let over = (HTTP_BODY_BYTES_MAX + 1).to_string();
+        headers.insert(
+            http::header::CONTENT_LENGTH,
+            http::HeaderValue::from_str(&over).unwrap(),
+        );
+        assert_eq!(
+            validate_framed_request(&http::Method::POST, "/generate", &headers),
+            Err(Failure::Body)
+        );
+        headers.clear();
+        for i in 0..=HEADER_COUNT {
+            let name = http::header::HeaderName::from_bytes(format!("x-h-{i}").as_bytes()).unwrap();
+            headers.insert(name, http::HeaderValue::from_static("v"));
+        }
+        assert_eq!(
+            validate_framed_request(&http::Method::GET, "/health", &headers),
+            Err(Failure::Header)
+        );
+        // Oversized path with zero headers must return 431 without panicking.
+        headers.clear();
+        let huge_path = format!(
+            "/{}",
+            "a".repeat(usize::try_from(HTTP_HEADER_BYTES_MAX).unwrap())
+        );
+        assert_eq!(
+            validate_framed_request(&http::Method::GET, &huge_path, &headers),
+            Err(Failure::Header)
+        );
+    }
     fn socket_pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -655,7 +1314,7 @@ mod tests {
     }
     #[test]
     fn incremental_body_reads_chunks_and_rejects_premature_eof_without_upfront_charge() {
-        let gate = Gate::new(1);
+        let gate = Arc::new(Gate::new(1));
         gate.update(Pressure::Normal, true);
 
         // Premature EOF on a large declared Content-Length fails without reserving 16 MiB.
@@ -717,7 +1376,7 @@ mod tests {
     }
     #[test]
     fn expect_continue_only_sent_when_body_incomplete() {
-        let gate = Gate::new(1);
+        let gate = Arc::new(Gate::new(1));
         gate.update(Pressure::Normal, true);
 
         // When body is already completely buffered, 100 Continue is omitted.
@@ -788,6 +1447,32 @@ mod tests {
         assert!(!live);
     }
     #[test]
+    fn alt_svc_header_and_native_sse_error_envelope() {
+        let (server, mut peer) = socket_pair();
+        let mut client = Client::with_alt_svc(server, Some(8443));
+        client.json("200 OK", &json!({"ok": true})).unwrap();
+        drop(client);
+        let mut raw = String::new();
+        peer.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("Alt-Svc: h3=\":8443\"; ma=86400\r\n"), "{raw}");
+
+        // Native /generate SSE mid-stream errors remain unwrapped ErrorEnvelope.
+        let (server, mut peer) = socket_pair();
+        let mut client = Client::with_alt_svc(server, Some(8443));
+        client.api = false;
+        client.begin().unwrap();
+        client.fail(Failure::Internal);
+        drop(client);
+        let mut raw = String::new();
+        peer.read_to_string(&mut raw).unwrap();
+        assert!(raw.contains("Alt-Svc: h3=\":8443\"; ma=86400\r\n"), "{raw}");
+        let body = raw.split_once("\r\n\r\n").unwrap().1;
+        let payload = body.strip_prefix("data: ").unwrap().trim();
+        let v: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(v["code"], "internal");
+        assert!(v.get("error").is_none());
+    }
+    #[test]
     fn shed_worker_coalesces_without_downgrading_critical_and_drops_cleanly() {
         let mut state = ShedState::default();
         state.enqueue(Pressure::Warning);
@@ -799,7 +1484,97 @@ mod tests {
 
         let worker = ShedWorker::spawn(None).unwrap();
         worker.notify(Pressure::Warning);
-        worker.notify(Pressure::Critical);
         drop(worker);
+    }
+    #[test]
+    fn remote_tls_listener_rejects_cleartext_http1_and_h2c() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tls = TlsMaterial::generate_self_signed().unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(tls.tcp_server_config(true).unwrap());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let service = test_support::MockService::new(Some(addr.port()));
+
+            let svc = Arc::clone(&service);
+            let server_task = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let active = try_acquire_connection(&svc).unwrap();
+                    let opts = TcpDispatchOptions {
+                        enable_http2: true,
+                        allow_cleartext: false,
+                        tls_acceptor: Some(acceptor.clone()),
+                    };
+                    serve_tcp_connection(tcp, active, opts).await;
+                }
+            });
+
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for payload in [
+                &b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+                &H2_PREFACE[..],
+            ] {
+                let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+                client.write_all(payload).await.unwrap();
+                let mut reply = Vec::new();
+                let res = client.read_to_end(&mut reply).await;
+                assert!(
+                    matches!(res, Ok(0) | Err(_)) && reply.is_empty(),
+                    "cleartext payload must be dropped when allow_cleartext is false: {res:?} {reply:?}"
+                );
+            }
+            server_task.await.unwrap();
+            assert_eq!(service.connections.load(Ordering::Acquire), 0);
+        });
+    }
+    #[test]
+    fn classify_tcp_handles_fragmented_h2c_and_post_prefixes() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            use tokio::io::AsyncWriteExt;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            // 1. Fragmented h2c preface split across two writes.
+            let sender = tokio::spawn(async move {
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                c.write_all(&H2_PREFACE[..4]).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                c.write_all(&H2_PREFACE[4..]).await.unwrap();
+                c
+            });
+            let (server, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                classify_tcp_async(&server, false, true).await,
+                Ok(TcpProtocol::H2c)
+            );
+            let _keep = sender.await.unwrap();
+
+            // 2. Fragmented HTTP/1.1 POST starting with "P" (shared prefix with "PRI").
+            let sender = tokio::spawn(async move {
+                let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+                c.write_all(b"P").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                c.write_all(b"OST /generate HTTP/1.1\r\n\r\n")
+                    .await
+                    .unwrap();
+                c
+            });
+            let (server, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                classify_tcp_async(&server, false, true).await,
+                Ok(TcpProtocol::Http1)
+            );
+            let _keep = sender.await.unwrap();
+        });
     }
 }

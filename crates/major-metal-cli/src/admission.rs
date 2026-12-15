@@ -2,7 +2,7 @@ use crate::http::{Failure, Http};
 use major_metal_core::{limits::*, ports::MemoryPressureState as Pressure};
 use std::{
     collections::VecDeque,
-    sync::{Condvar, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -24,12 +24,12 @@ pub struct Gate {
     changed: Condvar,
     pub limit: u8,
 }
-pub struct Lease<'a> {
-    gate: &'a Gate,
+pub struct Lease {
+    gate: Arc<Gate>,
     charge: u64,
     active: bool,
 }
-impl Drop for Lease<'_> {
+impl Drop for Lease {
     fn drop(&mut self) {
         let mut s = self.gate.inner.lock().unwrap_or_else(|e| e.into_inner());
         assert!(s.used >= self.charge);
@@ -95,15 +95,15 @@ impl Gate {
         assert!(g.queue.len() <= HTTP_QUEUE_DEPTH_MAX as usize);
         (g.active, g.queue.len(), g.state, g.closed)
     }
-    pub fn lease(&self) -> Lease<'_> {
+    pub fn lease(self: &Arc<Self>) -> Lease {
         Lease {
-            gate: self,
+            gate: Arc::clone(self),
             charge: 0,
             active: false,
         }
     }
 }
-impl Lease<'_> {
+impl Lease {
     /// Reserve before allocating a body, parser workspace or output.
     pub fn charge(&mut self, n: u64) -> Http<()> {
         let mut g = self.gate.inner.lock().map_err(|_| Failure::Internal)?;
@@ -203,7 +203,7 @@ mod tests {
     };
     #[test]
     fn latch_and_reservations() {
-        let g = Gate::new(1);
+        let g = Arc::new(Gate::new(1));
         g.update(Pressure::Warning, true);
         let mut lease = g.lease();
         lease.charge(REQUEST_BYTES).unwrap();
@@ -222,7 +222,7 @@ mod tests {
     }
     #[test]
     fn release_refunds_temporary_charges() {
-        let g = Gate::new(1);
+        let g = Arc::new(Gate::new(1));
         g.update(Pressure::Normal, true);
         let mut a = g.lease();
         a.charge(REQUEST_BYTES).unwrap();

@@ -2,9 +2,9 @@
 
 Use this guide to connect apps, scripts, and OpenAI SDKs to `major-metal serve` and `major-metal serve-pool`.
 
-The server speaks HTTP/1.1 with **Server-Sent Events (SSE)** for token-by-token streaming.
+The server supports **HTTP/1.1**, **HTTP/2**, and **HTTP/3 (QUIC)** with **Server-Sent Events (SSE)** for token-by-token streaming on `/v1/chat/completions`, `/v1/completions`, and `/generate`.
 
-> **Security notice:** The server has **no authentication and no TLS encryption**. By default it listens only on your Mac's loopback address (`127.0.0.1:8080`), which other computers cannot reach. To listen on another address, pass `--allow-remote` explicitly on the command line and stay on a trusted private network or behind an authenticating reverse proxy.
+> **Security notice:** The server has **no built-in authentication**. By default it uses plain HTTP/1.1 and listens only on your Mac's loopback address (`127.0.0.1:8080`), which other computers cannot reach. You can turn on TLS 1.3 encryption with `--tls-cert` and `--tls-key` (or `--tls-self-signed` on loopback). To listen on another address, pass `--allow-remote` explicitly on the command line and stay on a trusted private network or behind an authenticating reverse proxy.
 
 ---
 
@@ -24,7 +24,48 @@ bind = "127.0.0.1:8080"
 - Flags passed on the command line override the file.
 - `allow_remote` is forbidden in config files and must be passed on the command line.
 
-See the **[Configuration File Reference](config-reference.md)** for all 24 TOML keys, path rules, CLI override rules, and complete `serve` / `serve-pool` examples.
+See the **[Configuration File Reference](config-reference.md)** for all 29 TOML keys, path rules, CLI override rules, and complete `serve` / `serve-pool` examples.
+
+---
+
+## Choosing HTTP/1.1, HTTP/2, HTTP/3, and TLS 1.3
+
+By default, `mm serve` listens for plain HTTP/1.1 over TCP. You can turn on HTTP/2, HTTP/3, and TLS 1.3 on the same `--bind` address:
+
+| Mode | Flags | What Works on `--bind` |
+| --- | --- | --- |
+| Default | *(none)* | Plain HTTP/1.1 over TCP (`http://`). |
+| HTTP/2 (cleartext) | `--http2` | Plain HTTP/1.1 and cleartext HTTP/2 (`h2c` prior knowledge) over TCP. |
+| HTTPS (TLS 1.3) | `--tls-cert <FILE> --tls-key <FILE>` | HTTPS HTTP/1.1 over TLS 1.3. Add `--http2` for HTTPS HTTP/2 (ALPN `h2`). |
+| Full stack (loopback) | `--http2 --http3 --tls-self-signed` | Plain HTTP/1.1, `h2c`, HTTPS HTTP/1.1, HTTPS HTTP/2 (ALPN `h2`), and HTTP/3 (QUIC/UDP). |
+| Full stack (certificate files) | `--http2 --http3 --tls-cert <FILE> --tls-key <FILE>` | Same as above on loopback. On non-loopback `--allow-remote` binds, TCP accepts only TLS 1.3 and drops cleartext connections. |
+
+- **HTTP/3 discovery:** When `--http3` is on, every HTTP/1.1 and HTTP/2 response includes `Alt-Svc: h3=":<port>"; ma=86400` so clients can upgrade to QUIC.
+- **Self-signed testing:** `--tls-self-signed` creates a temporary certificate for `localhost`, `127.0.0.1`, and `::1`, prints its SHA-256 fingerprint at startup, and is rejected on non-loopback binds.
+- **Replay safety:** TLS 1.3 0-RTT early data is disabled so `POST` inference requests cannot be replayed.
+
+### Quick Local Test (HTTP/2 and HTTP/3)
+
+1. Start the server with HTTP/2, HTTP/3, and a temporary loopback certificate:
+
+```sh
+mm serve --http2 --http3 --tls-self-signed
+```
+
+2. In a second terminal, test HTTP/2 and HTTP/3 (pass `-k` only for the temporary self-signed certificate):
+
+```sh
+# HTTP/2 over TLS 1.3
+curl -k --http2 -fsS https://127.0.0.1:8080/health
+
+# Cleartext HTTP/2 (h2c prior knowledge) on loopback
+curl --http2-prior-knowledge -fsS http://127.0.0.1:8080/health
+
+# HTTP/3 over QUIC/UDP (requires curl built with HTTP/3 support)
+curl -k --http3-only -N https://127.0.0.1:8080/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Hello","max_tokens":32,"temperature":0,"stream":true}'
+```
 
 ---
 
@@ -90,7 +131,7 @@ curl -fsS http://127.0.0.1:8080/v1/models
 ## Generating Text (`POST`)
 
 Rules shared by all `POST` endpoints:
-- Send `Content-Type: application/json` and an exact `Content-Length` header (chunked `Transfer-Encoding` and compressed `Content-Encoding` are rejected).
+- Send `Content-Type: application/json`. On HTTP/1.1, include an exact `Content-Length` header (chunked `Transfer-Encoding` is rejected). On HTTP/2 and HTTP/3, `Content-Length` is optional because frames carry body length, and compressed `Content-Encoding` is always rejected.
 - Send only the documented JSON fields; unknown fields return `400 Bad Request`.
 - When `temperature > 0` (the default `1.0`), each request draws fresh random entropy. Pass `"temperature": 0` for deterministic output.
 
@@ -169,7 +210,7 @@ curl -N http://127.0.0.1:8080/v1/completions \
 
 ### `POST /generate`
 
-Single-response native endpoint that returns the final `text`, separate `thinking` trace, and timing metrics in one JSON object.
+Native endpoint that returns `text`, a separate `thinking` trace, and timing metrics. Returns one JSON object by default, or streams Server-Sent Events (SSE) when `"stream": true` over HTTP/1.1, HTTP/2, or HTTP/3.
 
 | Field | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -180,15 +221,15 @@ Single-response native endpoint that returns the final `text`, separate `thinkin
 | `top_k` | No | `0` | Top-K candidate cutoff (`0..=1024`; `0` disables). |
 | `effort` | No | `"high"` | Inkling reasoning effort (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`). |
 | `use_prefix` | No | `true` | Uses the mounted `--ikv` or routed `serve-pool` prefix when `true`. |
-| `stream` | No | `false` | Must be `false` if provided (`/generate` returns one JSON response). |
+| `stream` | No | `false` | When `true`, streams SSE `data: {...}` events for `thinking`, `text`, and final telemetry, ending with `data: [DONE]`. |
+
+**Single JSON response:**
 
 ```sh
 curl -fsS http://127.0.0.1:8080/generate \
   -H 'Content-Type: application/json' \
   -d '{"prompt":"Hello","max_tokens":32,"temperature":0,"effort":"none"}'
 ```
-
-Example response:
 
 ```json
 {
@@ -202,20 +243,41 @@ Example response:
 }
 ```
 
+**Streaming SSE response (`"stream": true`):**
+
+```sh
+curl -N http://127.0.0.1:8080/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"Hello","max_tokens":32,"temperature":0,"effort":"low","stream":true}'
+```
+
+```text
+data: {"id":"gen_...","thinking":"..."}
+
+data: {"id":"gen_...","text":"Hello"}
+
+data: {"id":"gen_...","finish_reason":"stop","prompt_tokens":18,"completion_tokens":12,"prefill_ms":112.4,"decode_tok_s":9.4}
+
+data: [DONE]
+```
+
 ---
 
 ## Built-in Server Limits
 
 | Limit | Value |
 | --- | --- |
-| Concurrent open TCP connections | `64` |
+| Concurrent open TCP and QUIC connections | `64` |
+| Concurrent HTTP/2 streams per TCP connection | `8` |
+| Concurrent HTTP/3 streams per QUIC connection | `8` |
 | Queued inference requests | `32` |
 | Request header block | `64 KiB` (`128` headers) |
 | Request JSON body | `16 MiB` (max JSON depth `64`) |
 | Response or single SSE event | `16 MiB` |
+| TLS certificate or key PEM file | `1 MiB` |
 | `max_tokens` per request | `65,536` |
 | Function tools per request | `128` |
-| Read, write, and queue timeouts | `30 s` (`5 s` per-read idle timeout) |
+| Read, write, queue, and QUIC idle timeouts | `30 s` (`5 s` per-read body idle timeout) |
 | SSE keep-alive heartbeat | `15 s` (`: keep-alive`) |
 
 ---
@@ -228,7 +290,7 @@ Versioned routes (`/v1/*`) return `{"error":{"code":"...","message":"..."}}`. Na
 | --- | --- | --- | --- |
 | `400 Bad Request` | `invalid_request` | Invalid JSON, unknown field, out-of-range value, or input exceeds context. | Fix the request payload or shorten the prompt / `max_tokens`. |
 | `400 Bad Request` | `unknown_model` | `"model"` does not match the loaded model ID. | Fetch the current `id` from `GET /v1/models`. |
-| `413 Payload Too Large` | `body_too_large` | `Content-Length` exceeds `16 MiB`. | Send a smaller request body. |
+| `413 Payload Too Large` | `body_too_large` | Request body (or `Content-Length`) exceeds `16 MiB`. | Send a smaller request body. |
 | `429 Too Many Requests` | `queue_full` | All lanes and all `32` queue slots are full, or the request waited over `30 s`. | Back off and retry, or increase `--lanes`. |
 | `431 Request Header Fields Too Large` | `header_too_large` | Headers exceed `64 KiB` or `128` entries. | Trim unnecessary HTTP headers. |
 | `503 Service Unavailable` | `memory_pressure_critical` | macOS reported critical memory pressure and paused new requests. | Free system memory and wait for `/health` to return `"ready"`. |

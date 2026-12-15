@@ -1,7 +1,7 @@
 use crate::{
     admission::{Lease, POLL},
     handlers::{Job, Kind},
-    http::{Client, Failure, Http, Server},
+    http::{Failure, Http, Responder, Server},
 };
 use major_metal_core::{limits::*, *};
 use major_metal_runtime::{ActiveSet, Generation, Request};
@@ -75,22 +75,23 @@ impl Response {
         }
         Ok(calls)
     }
-    fn terminal(&self, client: &mut Client, calls: Vec<Value>, reason: &str) -> Http<()> {
+    fn terminal(&self, client: &mut impl Responder, calls: Vec<Value>, reason: &str) -> Http<()> {
         for (i, mut call) in calls.into_iter().enumerate() {
             call["index"] = json!(i);
             let arguments = call["function"]["arguments"].take();
             call["function"]["arguments"] = json!("");
-            client.event(&self.versioned(json!({"tool_calls":[call]}), None, true))?;
+            client.send_event(&self.versioned(json!({"tool_calls":[call]}), None, true))?;
             let delta = json!({"tool_calls":[{"index":i,"function":{"arguments":arguments}}]});
-            client.event(&self.versioned(delta, None, true))?;
+            client.send_event(&self.versioned(delta, None, true))?;
         }
         let last = if self.kind == Kind::Chat {
             json!({})
         } else {
             json!("")
         };
-        client.event(&self.versioned(last, Some(reason), true))?;
-        client.write(b"data: [DONE]\n\n")
+        client.send_event(&self.versioned(last, Some(reason), true))?;
+        client.send_sse_raw(b"data: [DONE]\n\n")?;
+        client.finish_sse()
     }
 }
 
@@ -137,7 +138,16 @@ fn produce(
 enum Decoder {
     ChatStream(Box<FrameDecoder>),
     CompletionStream(Utf8Stream),
+    NativeStream(Box<FrameDecoder>),
     Buffered(Vec<u32>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamDelta {
+    ChatText(String),
+    CompletionText(String),
+    NativeText(String),
+    NativeThinking(String),
 }
 
 /// Streaming responses decode incrementally via `FrameDecoder` / `Utf8Stream`, while
@@ -155,6 +165,10 @@ impl Output {
                 Decoder::ChatStream(Box::new(dec))
             }
             (Kind::Completion, true) => Decoder::CompletionStream(Utf8Stream::new()),
+            (Kind::Native, true) => {
+                let dec = FrameDecoder::new(tok, id, true).map_err(|_| Failure::Internal)?;
+                Decoder::NativeStream(Box::new(dec))
+            }
             _ => Decoder::Buffered(Vec::new()),
         };
         Ok(Self {
@@ -168,8 +182,8 @@ impl Output {
         tok: &Tokenizer,
         tools: &[Tool],
         id: u32,
-        lease: &mut Lease<'_>,
-    ) -> Http<Option<String>> {
+        lease: &mut Lease,
+    ) -> Http<Option<StreamDelta>> {
         let piece = tok.piece(id).map_err(|_| Failure::Internal)?;
         let piece_len = piece.len() as u64;
         self.bytes = self.bytes.checked_add(piece_len).ok_or(Failure::Internal)?;
@@ -187,7 +201,7 @@ impl Output {
         }
         match &mut self.decoder {
             Decoder::ChatStream(dec) => match dec.push(tok, id).map_err(|_| Failure::Internal)? {
-                FrameDelta::Text(text) => Ok(Some(text)),
+                FrameDelta::Text(text) => Ok(Some(StreamDelta::ChatText(text))),
                 FrameDelta::ToolCall(call) => {
                     if !tools.iter().any(|t| t.name == call.name) {
                         return Err(Failure::Internal);
@@ -198,7 +212,15 @@ impl Output {
             },
             Decoder::CompletionStream(utf8) => {
                 let text = utf8.push(piece);
-                Ok((!text.is_empty()).then_some(text))
+                Ok((!text.is_empty()).then_some(StreamDelta::CompletionText(text)))
+            }
+            Decoder::NativeStream(dec) => {
+                match dec.push(tok, id).map_err(|_| Failure::Internal)? {
+                    FrameDelta::Text(text) => Ok(Some(StreamDelta::NativeText(text))),
+                    FrameDelta::Thinking(think) => Ok(Some(StreamDelta::NativeThinking(think))),
+                    FrameDelta::ToolCall(_) => Err(Failure::Internal),
+                    FrameDelta::None => Ok(None),
+                }
             }
             Decoder::Buffered(ids) => {
                 ids.push(id);
@@ -206,7 +228,7 @@ impl Output {
             }
         }
     }
-    fn flush_charge(&mut self, lease: &mut Lease<'_>) -> Http<()> {
+    fn flush_charge(&mut self, lease: &mut Lease) -> Http<()> {
         if self.pending_charge > 0 {
             let amount = self.pending_charge;
             lease.charge(amount)?;
@@ -217,7 +239,7 @@ impl Output {
     fn finish(
         self,
         response: &Response,
-        client: &mut Client,
+        client: &mut impl Responder,
         tok: &Tokenizer,
         j: &Job,
         g: Generation,
@@ -227,14 +249,14 @@ impl Output {
             Decoder::CompletionStream(mut utf8) => {
                 let tail = utf8.finish();
                 if !tail.is_empty() {
-                    client.event(&response.versioned(json!(tail), None, true))?;
+                    client.send_event(&response.versioned(json!(tail), None, true))?;
                 }
                 response.terminal(client, vec![], reason)
             }
             Decoder::ChatStream(dec) => {
                 let (reply, tail) = dec.finish(tok).map_err(|_| Failure::Internal)?;
                 if let FrameDelta::Text(text) = tail {
-                    client.event(&response.versioned(json!({"content": text}), None, true))?;
+                    client.send_event(&response.versioned(json!({"content": text}), None, true))?;
                 }
                 let calls = response.tool_calls(j, &reply)?;
                 if !calls.is_empty() {
@@ -242,11 +264,39 @@ impl Output {
                 }
                 response.terminal(client, calls, reason)
             }
+            Decoder::NativeStream(dec) => {
+                let (reply, tail) = dec.finish(tok).map_err(|_| Failure::Internal)?;
+                match tail {
+                    FrameDelta::Text(text) => {
+                        client.send_event(&json!({"id": response.id, "text": text}))?;
+                    }
+                    FrameDelta::Thinking(think) => {
+                        client.send_event(&json!({"id": response.id, "thinking": think}))?;
+                    }
+                    FrameDelta::ToolCall(_) => return Err(Failure::Internal),
+                    FrameDelta::None => {}
+                }
+                if !reply.calls.is_empty() {
+                    return Err(Failure::Internal);
+                }
+                let summary = json!({
+                    "id": response.id,
+                    "finish_reason": reason,
+                    "prompt_tokens": g.prefill.prompt_tokens.0 + j.prefix.0,
+                    "completion_tokens": g.decode.generated_tokens.0,
+                    "prefill_ms": g.prefill.prefill_ms.0,
+                    "decode_tok_s": g.decode.decode_tok_s
+                });
+                client.send_event(&summary)?;
+                client.send_sse_raw(b"data: [DONE]\n\n")?;
+                client.finish_sse()
+            }
             Decoder::Buffered(ids) => {
                 if j.kind == Kind::Completion {
                     let text = tok.decode_lossy(&ids).map_err(|_| Failure::Internal)?;
-                    return client.json(
-                        "200 OK",
+                    return client.send_json(
+                        200,
+                        "OK",
                         &response.versioned(json!(text), Some(reason), false),
                     );
                 }
@@ -260,7 +310,7 @@ impl Output {
                       "prompt_tokens":g.prefill.prompt_tokens.0+j.prefix.0,
                       "completion_tokens":g.decode.generated_tokens.0,"prefill_ms":g.prefill.prefill_ms.0,
                       "decode_tok_s":g.decode.decode_tok_s});
-                    return client.json("200 OK", &v);
+                    return client.send_json(200, "OK", &v);
                 }
                 let calls = response.tool_calls(j, &reply)?;
                 if !calls.is_empty() {
@@ -270,25 +320,34 @@ impl Output {
                 if !calls.is_empty() {
                     message["tool_calls"] = Value::Array(calls);
                 }
-                client.json("200 OK", &response.versioned(message, Some(reason), false))
+                client.send_json(200, "OK", &response.versioned(message, Some(reason), false))
             }
         }
     }
 }
+fn emit_delta(client: &mut impl Responder, response: &Response, delta: StreamDelta) -> Http<()> {
+    let payload = match delta {
+        StreamDelta::ChatText(text) => response.versioned(json!({"content": text}), None, true),
+        StreamDelta::CompletionText(text) => response.versioned(json!(text), None, true),
+        StreamDelta::NativeText(text) => json!({"id": response.id, "text": text}),
+        StreamDelta::NativeThinking(think) => json!({"id": response.id, "thinking": think}),
+    };
+    client.send_event(&payload)
+}
 fn consume(
-    client: &mut Client,
+    client: &mut impl Responder,
     s: &Server,
     j: &Job,
     rx: mpsc::Receiver<Event>,
-    lease: &mut Lease<'_>,
+    lease: &mut Lease,
 ) -> Http<()> {
     let tok = &s.app.tokenizer;
     let response = Response::new(j.kind, &s.model);
     let mut out = Output::new(j.kind, j.stream, tok, &response.id)?;
     if j.stream {
-        client.begin()?;
+        client.begin_sse()?;
         if j.kind == Kind::Chat {
-            client.event(&response.versioned(json!({"role":"assistant"}), None, true))?
+            client.send_event(&response.versioned(json!({"role":"assistant"}), None, true))?
         }
     }
     let mut last_write = Instant::now();
@@ -297,13 +356,8 @@ fn consume(
         let mut wrote = false;
         match rx.recv_timeout(POLL) {
             Ok(Event::Token(id)) => {
-                if let Some(text) = out.push(tok, &j.tools, id, lease)? {
-                    let data = if j.kind == Kind::Chat {
-                        json!({"content": text})
-                    } else {
-                        json!(text)
-                    };
-                    client.event(&response.versioned(data, None, true))?;
+                if let Some(delta) = out.push(tok, &j.tools, id, lease)? {
+                    emit_delta(client, &response, delta)?;
                     wrote = true;
                     last_write = Instant::now();
                 }
@@ -328,12 +382,12 @@ fn consume(
             last_liveness = Instant::now();
         }
         if j.stream && last_write.elapsed().as_millis() >= u128::from(HTTP_SSE_KEEPALIVE_MS) {
-            client.write(b": keep-alive\n\n")?;
+            client.send_sse_raw(b": keep-alive\n\n")?;
             last_write = Instant::now();
         }
     }
 }
-pub fn respond(client: &mut Client, s: &Server, mut j: Job, lease: &mut Lease<'_>) -> Http<()> {
+pub fn respond(client: &mut impl Responder, s: &Server, mut j: Job, lease: &mut Lease) -> Http<()> {
     const OUTPUT_QUEUE_TOKENS: usize = 8;
     let cancel = AtomicBool::new(false);
     let active = j.active.take();
@@ -357,7 +411,7 @@ pub fn respond(client: &mut Client, s: &Server, mut j: Job, lease: &mut Lease<'_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admission::Gate;
+    use crate::{admission::Gate, http::Client};
     use major_metal_core::ports::MemoryPressureState as Pressure;
     use major_metal_runtime::{DecodeStepStats, PrefillStats, SamplingParams};
     use major_metal_text::Tool;
@@ -475,7 +529,7 @@ mod tests {
     #[test]
     fn streaming_chat_survives_max_tokens_truncation_mid_utf8_and_tool_call() {
         let tok = test_tokenizer();
-        let gate = Gate::new(1);
+        let gate = std::sync::Arc::new(Gate::new(1));
         gate.update(Pressure::Normal, true);
         let mut lease = gate.lease();
         lease.admit(|| true).unwrap();
@@ -514,7 +568,9 @@ mod tests {
             parameters: json!({}),
         }];
         for id in ids {
-            if let Some(chunk) = out.push(&tok, &tools, id, &mut lease).unwrap() {
+            if let Some(StreamDelta::ChatText(chunk)) =
+                out.push(&tok, &tools, id, &mut lease).unwrap()
+            {
                 streamed.push_str(&chunk);
             }
         }
@@ -544,7 +600,7 @@ mod tests {
     #[test]
     fn streaming_chat_rejects_undeclared_tool_call_immediately() {
         let tok = test_tokenizer();
-        let gate = Gate::new(1);
+        let gate = std::sync::Arc::new(Gate::new(1));
         gate.update(Pressure::Normal, true);
         let mut lease = gate.lease();
         lease.admit(|| true).unwrap();
@@ -583,7 +639,7 @@ mod tests {
     #[test]
     fn streaming_and_buffered_chat_emit_matching_text_and_tool_calls() {
         let tok = test_tokenizer();
-        let gate = Gate::new(2);
+        let gate = std::sync::Arc::new(Gate::new(2));
         gate.update(Pressure::Normal, true);
         let model = tok.control("<|message_model|>").unwrap();
         let think = tok.control("<|content_thinking|>").unwrap();
@@ -633,7 +689,9 @@ mod tests {
         let mut s_out = Output::new(Kind::Chat, true, &tok, &response.id).unwrap();
         let mut streamed_text = String::new();
         for &id in &ids {
-            if let Some(chunk) = s_out.push(&tok, &s_job.tools, id, &mut s_lease).unwrap() {
+            if let Some(StreamDelta::ChatText(chunk)) =
+                s_out.push(&tok, &s_job.tools, id, &mut s_lease).unwrap()
+            {
                 streamed_text.push_str(&chunk);
             }
         }
@@ -698,5 +756,84 @@ mod tests {
             parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             s_call_args
         );
+    }
+
+    #[test]
+    fn streaming_native_generate_emits_thinking_text_telemetry_and_done() {
+        let tok = test_tokenizer();
+        let gate = std::sync::Arc::new(Gate::new(1));
+        gate.update(Pressure::Normal, true);
+        let mut lease = gate.lease();
+        lease.admit(|| true).unwrap();
+
+        let model = tok.control("<|message_model|>").unwrap();
+        let think = tok.control("<|content_thinking|>").unwrap();
+        let text = tok.control("<|content_text|>").unwrap();
+        let end = tok.control("<|end_message|>").unwrap();
+
+        let mut ids = vec![model, think];
+        ids.extend(tok.encode("plan").unwrap());
+        ids.push(end);
+        ids.extend([model, text]);
+        ids.extend(tok.encode("ok 🦀").unwrap());
+        ids.push(end);
+
+        let response = Response {
+            kind: Kind::Native,
+            id: "gen_stream".into(),
+            model: "m".into(),
+            created: 1,
+        };
+        let mut out = Output::new(Kind::Native, true, &tok, &response.id).unwrap();
+        let (writer, mut reader) = socket_pair();
+        let mut client = Client::new(writer);
+        client.begin_sse().unwrap();
+        for id in ids {
+            if let Some(delta) = out.push(&tok, &[], id, &mut lease).unwrap() {
+                emit_delta(&mut client, &response, delta).unwrap();
+            }
+        }
+        out.flush_charge(&mut lease).unwrap();
+        let job = Job {
+            kind: Kind::Native,
+            stream: true,
+            mounted: false,
+            active: None,
+            prompt: vec![1],
+            sampling: SamplingParams::default(),
+            max: Tokens(32),
+            tools: vec![],
+            prefix: Tokens(4),
+        };
+        out.finish(&response, &mut client, &tok, &job, dummy_generation(true))
+            .unwrap();
+        drop(client);
+
+        let mut raw = String::new();
+        reader.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK\r\n"), "{raw}");
+        assert!(raw.ends_with("data: [DONE]\n\n"), "{raw}");
+        let events: Vec<Value> = raw
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: {"))
+            .map(|body| serde_json::from_str(&format!("{{{body}")).unwrap())
+            .collect();
+        let thinking: String = events
+            .iter()
+            .filter_map(|e| e.get("thinking").and_then(Value::as_str))
+            .collect();
+        let text_out: String = events
+            .iter()
+            .filter_map(|e| e.get("text").and_then(Value::as_str))
+            .collect();
+        assert_eq!(thinking, "plan");
+        assert_eq!(text_out, "ok 🦀");
+        let last = events.last().unwrap();
+        assert_eq!(last["id"], "gen_stream");
+        assert_eq!(last["finish_reason"], "stop");
+        assert_eq!(last["prompt_tokens"], 5);
+        assert_eq!(last["completion_tokens"], 1);
+        assert!(last["prefill_ms"].is_number());
+        assert!(last["decode_tok_s"].is_number());
     }
 }
