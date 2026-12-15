@@ -17,6 +17,12 @@ pub struct Cli {
 }
 #[derive(Subcommand)]
 pub enum CliSubcommand {
+    /// Choose a GGUF for this Mac and create a server config.
+    Init {
+        /// Write settings here instead of ~/.config/major-metal/config.toml.
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
+    },
     /// Serve the versioned completion APIs and diagnostics.
     #[command(
         override_usage = "major-metal serve [OPTIONS]",

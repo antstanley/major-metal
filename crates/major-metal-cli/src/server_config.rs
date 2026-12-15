@@ -41,6 +41,10 @@ pub fn parse(mut args: Vec<OsString>) -> Result<Cli, Error> {
     Cli::try_parse_from(args)
 }
 
+pub(crate) fn user_config(home: &Path) -> PathBuf {
+    home.join(".config/major-metal/config.toml")
+}
+
 fn default_config() -> PathBuf {
     let local = PathBuf::from("server.toml");
     // A broken project config must surface its error instead of silently switching models.
@@ -51,7 +55,7 @@ fn default_config() -> PathBuf {
     let Some(home) = std::env::var_os("HOME").filter(|p| Path::new(p).is_absolute()) else {
         return local;
     };
-    PathBuf::from(home).join(".config/major-metal/config.toml")
+    user_config(Path::new(&home))
 }
 
 fn read(path: &Path) -> Result<Document<String>, Error> {
