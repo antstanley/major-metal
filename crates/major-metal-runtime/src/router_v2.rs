@@ -8,6 +8,7 @@ use std::{
 };
 const SUFFIXES_MAX: usize = 16;
 const ROUTER_QUERY_BYTES_MAX: usize = 65536;
+const ROUTER_SUBTERMS_MAX: usize = 4 * ROUTER_QUERY_TERMS_MAX as usize;
 const STOP: &[&str] = &[
     "a", "the", "an", "in", "of", "on", "to", "by", "at", "as", "is", "it", "or", "and", "do",
     "for", "how", "what", "are", "that", "with", "from", "into", "this", "which", "does", "can",
@@ -33,10 +34,14 @@ fn terms(query: &str) -> Result<Vec<(&str, String)>> {
     assert!(terms.len() <= u128::BITS as usize);
     Ok(terms)
 }
-fn split(word: &str) -> Vec<String> {
+fn split(word: &str, max: usize) -> Vec<String> {
+    if max == 0 || word.is_empty() {
+        return Vec::new();
+    }
     let chars: Vec<_> = word.char_indices().collect();
     let mut start = 0;
     let mut out = Vec::new();
+    let mut seen = HashSet::new();
     for i in 1..chars.len() {
         let prev = chars[i - 1].1;
         let (at, c) = chars[i];
@@ -45,12 +50,23 @@ fn split(word: &str) -> Vec<String> {
         if (c.is_uppercase() && (prev.is_lowercase() || acronym))
             || prev.is_numeric() != c.is_numeric()
         {
-            out.push(word[start..at].to_lowercase());
+            let part = word[start..at].to_lowercase();
+            if seen.insert(part.clone()) {
+                out.push(part);
+                if out.len() == max {
+                    assert!(out.len() <= max);
+                    return out;
+                }
+            }
             start = at;
         }
     }
-    out.push(word[start..].to_lowercase());
+    let tail = word[start..].to_lowercase();
+    if seen.insert(tail.clone()) {
+        out.push(tail);
+    }
     assert!(!out.is_empty());
+    assert!(out.len() <= max);
     assert!(out.len() <= word.len());
     out
 }
@@ -111,7 +127,7 @@ impl IndexBuilder {
         })
     }
     pub fn add(&mut self, note: u32, text: &str) -> Result<()> {
-        if text.len() as u64 > CLI_PROMPT_FILE_BYTES_MAX || !self.added.insert(note) {
+        if text.len() as u64 > CLI_PROMPT_FILE_BYTES_MAX {
             return Err(Error::Limit);
         }
         let name = self
@@ -121,6 +137,9 @@ impl IndexBuilder {
             .ok_or(Error::InvalidConfig)?
             .filename
             .clone();
+        if self.added.contains(&note) {
+            return Err(Error::Limit);
+        }
         self.region(note, &name, None)?;
         let mut passage = String::new();
         let mut size = 0;
@@ -153,6 +172,8 @@ impl IndexBuilder {
         if size > 0 {
             self.region(note, &passage, None)?
         }
+        let inserted = self.added.insert(note);
+        assert!(inserted);
         assert!(size <= ROUTER_PASSAGE_CHARS_MAX);
         assert!(self.added.len() <= self.tables.notes.len());
         Ok(())
@@ -165,9 +186,10 @@ impl IndexBuilder {
             if word.len() > STRING_BYTES_MAX {
                 return Err(Error::Limit);
             }
-            let mut forms = split(word);
-            if forms.len() > 1 {
-                forms.push(word.to_lowercase())
+            let whole = word.to_lowercase();
+            let mut forms = split(word, STRING_BYTES_MAX);
+            if !forms.contains(&whole) {
+                forms.push(whole);
             }
             for term in forms {
                 if !STOP.contains(&term.as_str()) {
@@ -179,25 +201,31 @@ impl IndexBuilder {
             return Ok(());
         }
         let table = &mut self.tables;
-        self.total += tf.len();
-        if self.total > TOTAL_POSTINGS_MAX || table.regions.len() >= ITEMS_MAX {
+        let next_total = self.total.checked_add(tf.len()).ok_or(Error::Limit)?;
+        if next_total > TOTAL_POSTINGS_MAX || table.regions.len() >= ITEMS_MAX {
+            return Err(Error::Limit);
+        }
+        let mut new_terms = 0usize;
+        let mut next_term_bytes = self.term_bytes;
+        for term in tf.keys() {
+            if !table.postings.contains_key(term) {
+                // Reject oversized dictionaries before mutating postings or counters.
+                let bytes = term.len() as u64;
+                next_term_bytes = next_term_bytes.checked_add(bytes).ok_or(Error::Limit)?;
+                if next_term_bytes > IRX_BYTES_MAX || bytes > STRING_BYTES_MAX as u64 {
+                    return Err(Error::Limit);
+                }
+                new_terms += 1;
+            }
+        }
+        if table.postings.len().saturating_add(new_terms) > ITEMS_MAX {
             return Err(Error::Limit);
         }
         let id = u32::try_from(table.regions.len())?;
+        self.total = next_total;
+        self.term_bytes = next_term_bytes;
         for (term, n) in tf {
-            let entry = table.postings.entry(term);
-            if let std::collections::btree_map::Entry::Vacant(v) = &entry {
-                // Reject oversized dictionaries while building, before encoding a full index.
-                let bytes = v.key().len() as u64;
-                self.term_bytes = self.term_bytes.checked_add(bytes).ok_or(Error::Limit)?;
-                if self.term_bytes > IRX_BYTES_MAX || bytes > STRING_BYTES_MAX as u64 {
-                    return Err(Error::Limit);
-                }
-            }
-            entry.or_default().push((id, n))
-        }
-        if table.postings.len() > ITEMS_MAX {
-            return Err(Error::Limit);
+            table.postings.entry(term).or_default().push((id, n));
         }
         table.regions.push(Region {
             note,
@@ -356,11 +384,13 @@ impl Router {
     ) -> Result<(HashMap<u32, Score>, Vec<f64>)> {
         let mut regions = HashMap::<u32, Score>::new();
         let mut weights = Vec::new();
+        let mut subterms_remaining = ROUTER_SUBTERMS_MAX;
         for (w, whole) in terms {
-            let forms = split(w);
+            let forms = split(w, subterms_remaining);
             let mut partial = HashMap::new();
             let mut combined = 0.;
-            if forms.len() > 1 {
+            if forms.len() > 1 || (forms.len() == 1 && forms[0] != *whole) {
+                subterms_remaining = subterms_remaining.saturating_sub(forms.len());
                 for s in &forms {
                     if STOP.contains(&s.as_str()) {
                         continue;

@@ -141,6 +141,79 @@ fn summarize(data: &[u8], mode: KvMode, stream: usize, centroids: bool) -> Resul
     Ok(card)
 }
 
+#[derive(Clone)]
+pub(crate) struct LeaderCard {
+    codes: [u8; 256],
+    scales: [u8; 32],
+    means: [u8; 136],
+    points: Option<Box<[Vector; 8]>>,
+}
+/// Compact CPU summary for one `(slot, head)` stream of a 128-token page.
+#[derive(Clone)]
+pub(crate) enum StreamCard {
+    FollowerMeans([u8; 136]),
+    Leader(Box<LeaderCard>),
+}
+/// Precomputed summary cards for all 64 `(slot, head)` streams of a 128-token page.
+#[derive(Clone)]
+pub(crate) struct PageCardData {
+    streams: Box<[Option<StreamCard>; 64]>,
+    bytes: u64,
+}
+impl AsRef<PageCardData> for PageCardData {
+    fn as_ref(&self) -> &PageCardData {
+        self
+    }
+}
+impl PageCardData {
+    pub(crate) fn compute(bytes: &[u8], mode: KvMode, cfg: SparseIndexConfig) -> Result<Self> {
+        let mut streams = Vec::with_capacity(64);
+        let need_points = cfg.ivf_clusters.is_some();
+        let mut approx_bytes = 0u64;
+        for slot in 0..8usize {
+            let layer = LayerSlot(u8::try_from(slot)?);
+            let leader = cfg.leader_mode.leader(layer) == Some(layer);
+            if !leader && !cfg.use_centroids {
+                for _ in 0..8 {
+                    streams.push(None);
+                }
+                continue;
+            }
+            for head in 0..8usize {
+                let c = summarize(bytes, mode, slot * 16 + head, cfg.use_centroids)?;
+                if !leader {
+                    streams.push(Some(StreamCard::FollowerMeans(c.means)));
+                    approx_bytes += CENTROID_BYTES;
+                } else {
+                    let points = need_points.then(|| Box::new(c.points));
+                    approx_bytes += 256
+                        + 32
+                        + if cfg.use_centroids { CENTROID_BYTES } else { 0 }
+                        + if need_points { 8 * 128 * 4 } else { 0 };
+                    streams.push(Some(StreamCard::Leader(Box::new(LeaderCard {
+                        codes: c.codes,
+                        scales: c.scales,
+                        means: c.means,
+                        points,
+                    }))));
+                }
+            }
+        }
+        assert_eq!(streams.len(), 64);
+        let streams: Box<[Option<StreamCard>; 64]> = streams
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| Error::Corrupt)?;
+        Ok(Self {
+            streams,
+            bytes: approx_bytes.max(1),
+        })
+    }
+    pub(crate) fn byte_size(&self) -> u64 {
+        self.bytes
+    }
+}
+
 /// Split-SoA GPU planes are head-major within each scoring slot.
 pub(crate) struct Cards {
     pub data: Vec<Option<B>>,
@@ -206,41 +279,135 @@ impl Cards {
         assert!(rows > 0);
         region(data, offset, rows * CENTROID_BYTES)
     }
-    pub fn append(&mut self, w: &Weights, mode: KvMode, bytes: &[u8]) -> Result<()> {
-        if self.pages >= self.capacity {
+    /// Upload a batch of precomputed page cards, assembling contiguous planes per slot.
+    pub(crate) fn append_batch<P: AsRef<PageCardData>>(
+        &mut self,
+        w: &Weights,
+        pages: &[P],
+    ) -> Result<()> {
+        let count = pages.len() as u64;
+        if count == 0 {
+            return Ok(());
+        }
+        let next_pages = self.pages.checked_add(count).ok_or(Error::Limit)?;
+        if next_pages > self.capacity {
             return Err(Error::Limit);
         }
         let rows = self.capacity * 8;
+        let cap = usize::try_from(self.capacity)?;
+        let full_upload = self.pages == 0 && count == self.capacity;
+        let cbytes = usize::try_from(CENTROID_BYTES)?;
+        let ivf_plane_u64 = 288
+            + if self.cfg.use_centroids {
+                CENTROID_BYTES
+            } else {
+                0
+            };
+        let ivf_plane = usize::try_from(ivf_plane_u64)?;
+        let rows_u = usize::try_from(rows)?;
         for (slot, buf) in self.data.iter().enumerate() {
             let Some(b) = buf else { continue };
             let layer = LayerSlot(u8::try_from(slot)?);
             let leader = self.cfg.leader_mode.leader(layer) == Some(layer);
+            if full_upload {
+                let mut plane = vec![0u8; usize::try_from(b.extent_bytes.0)?];
+                for head in 0..8usize {
+                    let stream = slot * 8 + head;
+                    for (p, page) in pages.iter().enumerate() {
+                        let idx = head * cap + p;
+                        match &page.as_ref().streams[stream] {
+                            Some(StreamCard::FollowerMeans(means)) if !leader => {
+                                assert!(self.cfg.use_centroids);
+                                plane[idx * cbytes..(idx + 1) * cbytes].copy_from_slice(means);
+                            }
+                            Some(StreamCard::Leader(card)) if leader => {
+                                plane[idx * 256..(idx + 1) * 256].copy_from_slice(&card.codes);
+                                let s_off = rows_u * 256 + idx * 32;
+                                plane[s_off..s_off + 32].copy_from_slice(&card.scales);
+                                if self.cfg.use_centroids {
+                                    let m_off = rows_u * 288 + idx * cbytes;
+                                    plane[m_off..m_off + cbytes].copy_from_slice(&card.means);
+                                }
+                                if self.cfg.ivf_clusters.is_some() {
+                                    let pts = card.points.as_deref().ok_or(Error::Corrupt)?;
+                                    let labels = self.training[slot][head].add(pts)?;
+                                    let l_off = rows_u * ivf_plane + idx * 16;
+                                    plane[l_off..l_off + 16].copy_from_slice(&labels);
+                                }
+                            }
+                            _ => return Err(Error::Corrupt),
+                        }
+                    }
+                }
+                w.gpu.write_shared(&b.handle, Bytes(0), &plane)?;
+                continue;
+            }
+            let n = pages.len();
             let write = |at, data: &[u8]| w.gpu.write_shared(&b.handle, Bytes(at), data);
-            for head in 0..8 {
-                let index = head as u64 * self.capacity + self.pages;
-                let c = summarize(bytes, mode, slot * 16 + head, self.cfg.use_centroids)?;
+            for head in 0..8usize {
+                let stream = slot * 8 + head;
+                let base_idx = head as u64 * self.capacity + self.pages;
                 if !leader {
                     assert!(self.cfg.use_centroids);
-                    write(index * CENTROID_BYTES, &c.means)?;
+                    let mut means_buf = Vec::with_capacity(n * cbytes);
+                    for page in pages {
+                        let Some(StreamCard::FollowerMeans(means)) = &page.as_ref().streams[stream]
+                        else {
+                            return Err(Error::Corrupt);
+                        };
+                        means_buf.extend_from_slice(means);
+                    }
+                    write(base_idx * CENTROID_BYTES, &means_buf)?;
                     continue;
                 }
-                write(index * 256, &c.codes)?;
-                write(rows * 256 + index * 32, &c.scales)?;
-                let mut plane = 288;
+                let mut codes_buf = Vec::with_capacity(n * 256);
+                let mut scales_buf = Vec::with_capacity(n * 32);
+                let mut means_buf = if self.cfg.use_centroids {
+                    Vec::with_capacity(n * cbytes)
+                } else {
+                    Vec::new()
+                };
+                let mut labels_buf = if self.cfg.ivf_clusters.is_some() {
+                    Vec::with_capacity(n * 16)
+                } else {
+                    Vec::new()
+                };
+                for page in pages {
+                    let Some(StreamCard::Leader(card)) = &page.as_ref().streams[stream] else {
+                        return Err(Error::Corrupt);
+                    };
+                    codes_buf.extend_from_slice(&card.codes);
+                    scales_buf.extend_from_slice(&card.scales);
+                    if self.cfg.use_centroids {
+                        means_buf.extend_from_slice(&card.means);
+                    }
+                    if self.cfg.ivf_clusters.is_some() {
+                        let pts = card.points.as_deref().ok_or(Error::Corrupt)?;
+                        let labels = self.training[slot][head].add(pts)?;
+                        labels_buf.extend_from_slice(&labels);
+                    }
+                }
+                write(base_idx * 256, &codes_buf)?;
+                write(rows * 256 + base_idx * 32, &scales_buf)?;
                 if self.cfg.use_centroids {
-                    write(rows * plane + index * CENTROID_BYTES, &c.means)?;
-                    plane += CENTROID_BYTES;
+                    write(rows * 288 + base_idx * CENTROID_BYTES, &means_buf)?;
                 }
                 if self.cfg.ivf_clusters.is_some() {
-                    let labels = self.training[slot][head].add(&c.points)?;
-                    write(rows * plane + index * 16, &labels)?;
+                    write(rows * ivf_plane_u64 + base_idx * 16, &labels_buf)?;
                 }
             }
         }
-        self.pages += 1;
+        self.pages = next_pages;
         assert!(self.pages <= self.capacity);
         assert!(self.pages > 0);
         Ok(())
+    }
+    pub fn append(&mut self, w: &Weights, mode: KvMode, bytes: &[u8]) -> Result<()> {
+        if self.pages >= self.capacity {
+            return Err(Error::Limit);
+        }
+        let card = PageCardData::compute(bytes, mode, self.cfg)?;
+        self.append_batch(w, &[card])
     }
 }
 #[cfg(test)]
@@ -261,5 +428,198 @@ mod tests {
         points[..4].copy_from_slice(&[-2., -0.01, 0.01, 2.]);
         quantize(&points, &mut plane);
         assert_eq!(plane[0], 0b11100100);
+    }
+
+    #[test]
+    fn append_batch_matches_append_bit_for_bit() {
+        #![allow(clippy::unwrap_used)]
+        use crate::SparseLeaderMode;
+        use major_metal_core::ports::*;
+        use std::sync::{Arc, Mutex};
+
+        struct MemFile(Vec<u8>);
+        impl MappedFile for MemFile {
+            fn len_bytes(&self) -> Bytes {
+                Bytes(self.0.len() as u64)
+            }
+            fn as_slice(&self) -> &[u8] {
+                &self.0
+            }
+            fn page_size_bytes(&self) -> u32 {
+                4096
+            }
+        }
+        #[derive(Default)]
+        struct MemGpu;
+        impl ComputeBackend for MemGpu {
+            fn capability_tier(&self) -> MetalCapabilityTier {
+                MetalCapabilityTier::Metal3Simdgroup
+            }
+            fn alloc_shared(&self, len: Bytes) -> std::result::Result<BufferHandle, BackendError> {
+                Ok(BufferHandle(Arc::new(Mutex::new(vec![
+                    0u8;
+                    usize::try_from(
+                        len.0
+                    )
+                    .unwrap()
+                ]))))
+            }
+            fn read_shared(
+                &self,
+                h: &BufferHandle,
+                at: Bytes,
+                dst: &mut [u8],
+            ) -> std::result::Result<(), BackendError> {
+                let buf =
+                    h.0.downcast_ref::<Mutex<Vec<u8>>>()
+                        .unwrap()
+                        .lock()
+                        .unwrap();
+                let r = at
+                    .range(Bytes(dst.len() as u64), Bytes(buf.len() as u64))
+                    .map_err(|_| BackendError::Bounds)?;
+                dst.copy_from_slice(&buf[r]);
+                Ok(())
+            }
+            fn write_shared(
+                &self,
+                h: &BufferHandle,
+                at: Bytes,
+                src: &[u8],
+            ) -> std::result::Result<(), BackendError> {
+                let mut buf =
+                    h.0.downcast_ref::<Mutex<Vec<u8>>>()
+                        .unwrap()
+                        .lock()
+                        .unwrap();
+                let r = at
+                    .range(Bytes(src.len() as u64), Bytes(buf.len() as u64))
+                    .map_err(|_| BackendError::Bounds)?;
+                buf[r].copy_from_slice(src);
+                Ok(())
+            }
+            fn wrap_mmap_nocopy(
+                &self,
+                _: Arc<dyn MappedFile>,
+            ) -> std::result::Result<BufferHandle, BackendError> {
+                self.alloc_shared(Bytes(16))
+            }
+            fn begin_command_batch(&self) -> std::result::Result<CommandBatchId, BackendError> {
+                Err(BackendError::Command)
+            }
+            fn encode_dispatch(
+                &self,
+                _: CommandBatchId,
+                _: &KernelDispatchPlan,
+                _: &[BufferBinding],
+            ) -> std::result::Result<(), BackendError> {
+                Err(BackendError::Command)
+            }
+            fn encode_barrier(&self, _: CommandBatchId) -> std::result::Result<(), BackendError> {
+                Err(BackendError::Command)
+            }
+            fn commit_async(&self, _: CommandBatchId) -> std::result::Result<(), BackendError> {
+                Err(BackendError::Command)
+            }
+            fn wait_batch(
+                &self,
+                _: CommandBatchId,
+            ) -> std::result::Result<Milliseconds, BackendError> {
+                Err(BackendError::Command)
+            }
+            fn commit_and_wait(
+                &self,
+                _: CommandBatchId,
+            ) -> std::result::Result<Milliseconds, BackendError> {
+                Err(BackendError::Command)
+            }
+            fn discard_uncommitted(
+                &self,
+                _: CommandBatchId,
+            ) -> std::result::Result<(), BackendError> {
+                Err(BackendError::Command)
+            }
+        }
+
+        let gpu = Arc::new(MemGpu);
+        let file = Arc::new(MemFile(vec![b'a'; 16]));
+        let mut directory = major_metal_format::Directory::new();
+        directory.insert(
+            "t".into(),
+            major_metal_format::Tensor {
+                tag: 0,
+                dims: vec![4],
+                offset: 0,
+                length: 16,
+            },
+        );
+        let gguf = major_metal_format::Gguf {
+            manifest: ModelManifest {
+                id: ModelId::generate(&SystemIds),
+                file_path: "mem".into(),
+                file_size_bytes: Bytes(16),
+                weight_family: WeightFamily::BlockQuant,
+                bits_per_weight: 4.0,
+                trellis_tensors: Default::default(),
+                quant_tensors: Default::default(),
+            },
+            tokenizer: TokenizerData {
+                vocab: TokenizerVocab {
+                    id: TokenizerId::generate(&SystemIds),
+                    vocab_size: 1,
+                    bos_token_id: 0,
+                    eos_token_id: 0,
+                    eot_token_id: 0,
+                    think_start_token_id: 0,
+                    think_end_token_id: 0,
+                    merge_count: 0,
+                },
+                tokens: vec![std::str::from_utf8(file.as_slice()).unwrap()],
+                merges: vec![],
+            },
+            directory,
+            layers: std::array::from_fn(|_| Default::default()),
+        };
+        let w = Weights::bind(gpu.clone(), file.clone(), gguf).unwrap();
+        let cfg = SparseIndexConfig {
+            enabled: true,
+            leader_mode: SparseLeaderMode::CrossPass4,
+            use_centroids: true,
+            ivf_clusters: Some(8),
+            ivf_nprobe: Some(2),
+            ..Default::default()
+        };
+        let mut seq = Cards::new(&w, cfg, 3).unwrap();
+        let mut batched = Cards::new(&w, cfg, 3).unwrap();
+        let mut precomputed = Vec::new();
+        for p in 0..3u8 {
+            let mut page = vec![0u8; 128 * 128 * 128];
+            for (i, b) in page.iter_mut().enumerate() {
+                *b = u8::try_from((i.wrapping_mul(17) + usize::from(p) * 31) % 251).unwrap();
+            }
+            seq.append(&w, KvMode::Kv8, &page).unwrap();
+            precomputed.push(Arc::new(
+                PageCardData::compute(&page, KvMode::Kv8, cfg).unwrap(),
+            ));
+        }
+        batched.append_batch(&w, &precomputed).unwrap();
+        assert_eq!(seq.pages, batched.pages);
+        for slot in 0..8 {
+            let a = seq.data[slot].as_ref().unwrap();
+            let b = batched.data[slot].as_ref().unwrap();
+            assert_eq!(a.extent_bytes, b.extent_bytes);
+            let mut ba = vec![0u8; usize::try_from(a.extent_bytes.0).unwrap()];
+            let mut bb = vec![0u8; usize::try_from(b.extent_bytes.0).unwrap()];
+            gpu.read_shared(&a.handle, Bytes(0), &mut ba).unwrap();
+            gpu.read_shared(&b.handle, Bytes(0), &mut bb).unwrap();
+            assert_eq!(ba, bb);
+            assert_eq!(seq.training[slot].len(), batched.training[slot].len());
+            for (ea, eb) in seq.training[slot].iter().zip(&batched.training[slot]) {
+                let (mut ca, mut cb) = (Vec::new(), Vec::new());
+                ea.encode(&mut ca);
+                eb.encode(&mut cb);
+                assert_eq!(ca, cb);
+            }
+        }
     }
 }

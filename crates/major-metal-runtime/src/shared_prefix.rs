@@ -85,6 +85,9 @@ impl SharedPrefixMount {
 impl KvCache {
     /// Restore the three delayed convolution inputs relative to the stripped length.
     pub fn attach(&mut self, model: &Weights, p: &SharedPrefix) -> Result<()> {
+        if self.owner != model.manifest.id {
+            return Err(Error::Provenance);
+        }
         if self.config.kv_disk_spill
             || !self.is_empty()
             || self.sparse.is_some()
@@ -117,6 +120,9 @@ impl KvCache {
         label: &str,
         output: &mut (impl Write + Seek),
     ) -> Result<()> {
+        if self.owner != model.manifest.id {
+            return Err(Error::Provenance);
+        }
         if self.config.kv_disk_spill || self.prefix.is_some() || u64::from(strip) >= self.len() {
             return Err(Error::Context);
         }
