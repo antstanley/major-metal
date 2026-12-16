@@ -1490,7 +1490,7 @@
           "type": "boolean"
         },
         "stream": {
-          "const": false
+          "type": "boolean"
         }
       }
     },

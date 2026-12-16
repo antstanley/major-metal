@@ -30,7 +30,7 @@ Local one-off commands (`run`, `chat`, `bench`, `pack`, `check`) ignore server c
 - You can supply required settings (`model`, `ikv_dir`, `router_index`) in the file, on the command line, or split across both.
 
 ### How Relative Paths Are Resolved
-- **In a config file:** Relative paths (`model`, `ikv`, `ikv_dir`, `router_index`, `build_index`) are resolved relative to the **folder that holds the config file**. Absolute paths stay unchanged.
+- **In a config file:** Relative paths (`model`, `ikv`, `ikv_dir`, `router_index`, `build_index`, `tls_cert`, `tls_key`) are resolved relative to the **folder that holds the config file**. Absolute paths stay unchanged.
 - **On the command line:** Relative paths are resolved relative to your **current working directory**.
 - Empty or whitespace-only path values are rejected.
 
@@ -45,6 +45,8 @@ Local one-off commands (`run`, `chat`, `bench`, `pack`, `check`) ignore server c
 | `kv8 = true` | `--kv4` or `--kv-disk-spill` |
 | `kv_disk_spill = true` | `--kv4`, `--kv8`, or `--ikv` |
 | `ikv = "..."` | `--kv-disk-spill` |
+| `tls_cert = "..."` / `tls_key = "..."` | `--tls-self-signed` |
+| `tls_self_signed = true` | `--tls-cert` or `--tls-key` |
 
 To run uncompressed FP16 when your default config sets `kv4 = true`, either create a separate config without `kv4 = true` or pass `-m <MODEL>` without `--config`.
 
@@ -91,6 +93,11 @@ To run uncompressed FP16 when your default config sets `kv4 = true`, either crea
 | --- | --- | --- | --- | --- |
 | `bind` | String (`ip:port`) | `"127.0.0.1:8080"` | IPv4 or IPv6 socket address (for example, `"127.0.0.1:8080"` or `"[::1]:8080"`). Non-loopback addresses require `--allow-remote` on the CLI. | `--bind` |
 | `lanes` | Integer | `1` | `1..=16` concurrent inference lanes. | `--lanes` |
+| `http2` | Boolean | `false` | Enables HTTP/2 on `bind` (ALPN `h2` over TLS 1.3; cleartext `h2c` on plain TCP or loopback). | `--http2` |
+| `http3` | Boolean | `false` | Enables HTTP/3 over QUIC/UDP on `bind` alongside TCP. **Requires** `tls_cert` + `tls_key`, or `tls_self_signed = true` on loopback. | `--http3` |
+| `tls_cert` | String (path) | *(unset)* | PEM certificate chain (max 1 MiB) for TLS 1.3. **Requires** `tls_key`. Conflicts with `tls_self_signed`. | `--tls-cert` |
+| `tls_key` | String (path) | *(unset)* | PEM private key (max 1 MiB) matching `tls_cert`. **Requires** `tls_cert`. Conflicts with `tls_self_signed`. | `--tls-key` |
+| `tls_self_signed` | Boolean | `false` | Generates a temporary self-signed TLS 1.3 certificate for loopback testing. Rejected on non-loopback `bind`. Conflicts with `tls_cert` and `tls_key`. | `--tls-self-signed` |
 
 ### Cartridge Pool (`serve-pool` only)
 
@@ -185,4 +192,30 @@ Later launches (reuse `./router.idx`):
 
 ```sh
 mm serve-pool --config pool.toml
+```
+
+### 4. Local HTTP/2 and HTTP/3 with TLS (`tls.toml`)
+
+```toml
+model = "../models/Majorana-1-1.5bpw.gguf"
+context = 4096
+kv4 = true
+lanes = 2
+bind = "127.0.0.1:8443"
+http2 = true
+http3 = true
+tls_cert = "./certs/server.pem"
+tls_key = "./certs/server.key"
+```
+
+Start the server:
+
+```sh
+mm serve --config tls.toml
+```
+
+To test locally without creating certificate files first, override TLS on the command line:
+
+```sh
+mm serve --config tls.toml --tls-self-signed
 ```

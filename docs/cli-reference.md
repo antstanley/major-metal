@@ -12,7 +12,7 @@ mm <COMMAND> [OPTIONS]
 | Option | What It Does |
 | --- | --- |
 | `-h`, `--help` | Prints help for the CLI or any subcommand (for example, `mm serve --help`). |
-| `-V`, `--version` | Prints the installed version (for example, `major-metal 0.1.3`). |
+| `-V`, `--version` | Prints the installed version (for example, `major-metal 0.1.4`). |
 
 ## Environment Variables
 
@@ -29,8 +29,8 @@ mm <COMMAND> [OPTIONS]
 | [`init`](#init) | Check GPU memory, download a verified model, and save a server config file. |
 | [`run`](#run) | Generate one text continuation, or one chat reply when you pass `--effort`. |
 | [`chat`](#chat) | Chat interactively in your terminal across multiple turns. |
-| [`serve`](#serve) | Start the local HTTP/1.1 server (OpenAI-compatible API, `/generate`, and diagnostics). |
-| [`serve-pool`](#serve-pool) | Start the HTTP/1.1 server backed by a routed collection of precomputed prefix files (`.ikv` cartridges). |
+| [`serve`](#serve) | Start the local HTTP/1.1, HTTP/2, and HTTP/3 server (OpenAI-compatible API, `/generate`, and diagnostics). |
+| [`serve-pool`](#serve-pool) | Start the HTTP server backed by a routed collection of precomputed prefix files (`.ikv` cartridges). |
 | [`bench`](#bench) | Measure cold model load time, prompt processing speed, and generation speed across one or more lanes. |
 | [`pack`](#pack) | Precompute a document into a reusable, verified prefix file (`.ikv` cartridge). |
 | [`check`](#check) | Compare GPU logits against a reference CPU dump for numerical parity testing. |
@@ -102,6 +102,11 @@ Accepted by: `serve`, `serve-pool`.
 | `--bind <ADDR:PORT>` | IP address + port | `127.0.0.1:8080` | Network interface and port to listen on. |
 | `--allow-remote` | Switch | `false` | Required on the **command line** to bind to any non-loopback address (an address reachable from other machines, such as `0.0.0.0:8080`). Forbidden inside config files. |
 | `--lanes <N>` | Integer `1..=16` | `1` | Maximum concurrent requests decoded together in continuous batching. |
+| `--http2` | Switch | `false` | Enables HTTP/2 on `--bind` (ALPN `h2` over TLS 1.3, and cleartext prior-knowledge `h2c` on plain TCP or loopback). |
+| `--http3` | Switch | `false` | Enables HTTP/3 over QUIC/UDP on the same `--bind` port alongside TCP, and sends `Alt-Svc: h3=":<port>"; ma=86400` on TCP responses. **Requires** TLS (`--tls-cert` + `--tls-key`, or `--tls-self-signed` on loopback). |
+| `--tls-cert <FILE>` | Path (max 1 MiB) | *(none)* | PEM certificate chain for TLS 1.3 (HTTPS HTTP/1.1, HTTP/2, and HTTP/3). **Requires** `--tls-key`. **Conflicts with** `--tls-self-signed`. |
+| `--tls-key <FILE>` | Path (max 1 MiB) | *(none)* | PEM private key matching `--tls-cert`. **Requires** `--tls-cert`. **Conflicts with** `--tls-self-signed`. |
+| `--tls-self-signed` | Switch | `false` | Generates a temporary self-signed TLS 1.3 certificate for `localhost`, `127.0.0.1`, and `::1`, and prints its SHA-256 fingerprint. Allowed only on loopback binds. **Conflicts with** `--tls-cert` and `--tls-key`. |
 
 ---
 
@@ -183,7 +188,7 @@ mm chat -m "$MODEL" -c 4096 --kv4 --effort low --hide-thinking \
 
 ### `serve`
 
-Start the local HTTP/1.1 + SSE server with OpenAI-compatible routes and diagnostics.
+Start the local HTTP/1.1, HTTP/2, and HTTP/3 + SSE server with OpenAI-compatible routes and diagnostics.
 
 ```sh
 major-metal serve [MODEL/SPARSE OPTIONS] [NETWORK OPTIONS]
@@ -210,6 +215,9 @@ mm serve -m "$MODEL" -c 4096 --kv4 --ikv .local/chunks/survey.ikv
 
 # Listen on your LAN (unauthenticated — use only on a trusted network)
 mm serve --bind 0.0.0.0:8080 --allow-remote
+
+# Enable HTTP/2 and HTTP/3 locally with a temporary self-signed TLS certificate
+mm serve --http2 --http3 --tls-self-signed
 ```
 
 See [Configuration File Reference](config-reference.md) for all TOML keys and [Server & HTTP API](server-and-api.md) for all HTTP endpoints.
@@ -218,7 +226,7 @@ See [Configuration File Reference](config-reference.md) for all TOML keys and [S
 
 ### `serve-pool`
 
-Start the HTTP/1.1 server over a folder of `.ikv` cartridges. For each query, the built-in router selects the most relevant cartridges using an `IRX1` index and loads only needed pages into a bounded GPU slab cache. Sparse attention (`--sparse`) is turned on automatically.
+Start the HTTP/1.1, HTTP/2, and HTTP/3 server over a folder of `.ikv` cartridges. For each query, the built-in router selects the most relevant cartridges using an `IRX1` index and loads only needed pages into a bounded GPU slab cache. Sparse attention (`--sparse`) is turned on automatically.
 
 ```sh
 major-metal serve-pool [MODEL/SPARSE OPTIONS] [NETWORK OPTIONS] [POOL OPTIONS]

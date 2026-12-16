@@ -2,7 +2,7 @@
 
 Run Inkling and Majorana language models locally on your Apple Silicon Mac.
 
-`major-metal` runs models directly on Apple Metal GPU memory. You can chat in your terminal, run one-shot prompts, or start a local OpenAI-compatible HTTP server. You can also save long background documents as reusable prefix files so the server does not re-read them on every request.
+`major-metal` runs models directly on Apple Metal GPU memory. You can chat in your terminal, run one-shot prompts, or start a local OpenAI-compatible HTTP/1.1, HTTP/2, and HTTP/3 server with Server-Sent Events (SSE) streaming. You can also save long background documents as reusable prefix files so the server does not re-read them on every request.
 
 ## What You Need
 
@@ -70,7 +70,7 @@ curl -N "$URL/v1/chat/completions" \
   -d "{\"model\":\"$ID\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello!\"}],\"max_tokens\":64,\"stream\":true}"
 ```
 
-> **Security note:** The server has no login or TLS encryption. By default it listens only on your Mac (`127.0.0.1:8080`). To listen on another network address, pass `--allow-remote` on the command line and use a trusted network.
+> **Security note:** The server has no login. By default it uses plain HTTP/1.1 and listens only on your Mac (`127.0.0.1:8080`). Add `--http2`, `--http3`, and `--tls-cert`/`--tls-key` (or `--tls-self-signed` on loopback) for TLS 1.3 encryption and newer HTTP protocols. To listen on another network address, pass `--allow-remote` on the command line and use a trusted network.
 
 #### Or Use the CLI Directly
 

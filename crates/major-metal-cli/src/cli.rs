@@ -121,6 +121,31 @@ pub struct Network {
     pub allow_remote: bool,
     #[arg(long,default_value_t=1,value_parser=lanes())]
     pub lanes: u8,
+    /// Enable HTTP/2 on --bind (ALPN h2 over TLS, and cleartext h2c on loopback or plain TCP).
+    #[arg(long)]
+    pub http2: bool,
+    /// Enable HTTP/3 over QUIC/UDP on --bind alongside TCP. Requires TLS.
+    #[arg(long)]
+    pub http3: bool,
+    /// PEM certificate chain for TLS 1.3 (HTTPS HTTP/1.1, HTTP/2, and HTTP/3).
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_key",
+        conflicts_with = "tls_self_signed"
+    )]
+    pub tls_cert: Option<PathBuf>,
+    /// PEM private key matching --tls-cert.
+    #[arg(
+        long,
+        value_name = "FILE",
+        requires = "tls_cert",
+        conflicts_with = "tls_self_signed"
+    )]
+    pub tls_key: Option<PathBuf>,
+    /// Generate an ephemeral self-signed TLS 1.3 certificate for loopback testing.
+    #[arg(long, conflicts_with_all = ["tls_cert", "tls_key"])]
+    pub tls_self_signed: bool,
 }
 #[derive(Args)]
 pub struct Pool {

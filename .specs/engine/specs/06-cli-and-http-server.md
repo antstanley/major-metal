@@ -13,7 +13,7 @@ This page defines the `major-metal-cli` composition root (`#![forbid(unsafe_code
 ## Responsibilities
 
 1. Parse and validate CLI subcommands (`CliSubcommand`: `run`, `chat`, `bench`, `pack`, `check`, `serve`, `serve_pool`) and map flags to typed core configuration structs.
-2. Expose a bounded HTTP/1.1 + SSE server compatible with OpenAI chat/completion clients and `major-metal` diagnostic probes.
+2. Expose a bounded HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) server with optional TLS 1.3 and SSE streaming compatible with OpenAI chat/completion clients and `major-metal` diagnostic probes.
 3. Translate crate errors into stable shared `ErrorEnvelope` records with `code` and `message`. Include `details` only when safe for clients.
 4. Subscribe to macOS memory-pressure events (`MemoryPressureState`) via the `MemoryPressureObserver` port implemented in `major-metal-metal`, shedding cold RAM chunks on `warning` and returning `503` backpressure on `critical`.
 
@@ -29,7 +29,7 @@ This component does **not** own: tokenization ([`02-gguf-and-tokenizer.md`](02-g
 |---|---|---|
 | `HTTP_HEADER_BYTES_MAX` | `65_536` (`64 KiB`) | Maximum HTTP request header block size |
 | `HTTP_BODY_BYTES_MAX` | `16_777_216` (`16 MiB`) | Maximum HTTP JSON request body (`413 Payload Too Large` above cap) |
-| `HTTP_CONNS_MAX` | `64` | Maximum concurrent open TCP connections (`503` above cap) |
+| `HTTP_CONNS_MAX` | `64` | Maximum concurrent open TCP and QUIC connections. Above the cap, a plain-TCP-only listener answers `503`, a TLS-enabled TCP listener drops the connection, and QUIC refuses it |
 | `HTTP_QUEUE_DEPTH_MAX` | `32` | Maximum queued inference requests awaiting a free batch lane (`429` above cap) |
 | `HTTP_READ_TIMEOUT_MS` | `30_000` | Socket header/body read timeout |
 | `HTTP_SSE_KEEPALIVE_MS` | `15_000` | SSE comment heartbeat interval during long prefills |
@@ -40,6 +40,10 @@ This component does **not** own: tokenization ([`02-gguf-and-tokenizer.md`](02-g
 | `HTTP_JSON_DEPTH_MAX` | `64` | Maximum JSON nesting depth |
 | `HTTP_TOOL_COUNT_MAX` | `128` | Maximum function definitions per request |
 | `HTTP_OUTPUT_BYTES_MAX` | `16_777_216` | Maximum buffered JSON response or individual SSE event |
+| `HTTP2_MAX_CONCURRENT_STREAMS` | `8` | Maximum concurrent HTTP/2 request streams per TCP connection |
+| `HTTP3_MAX_CONCURRENT_STREAMS` | `8` | Maximum concurrent bidirectional HTTP/3 request streams per QUIC connection |
+| `HTTP3_IDLE_TIMEOUT_MS` | `30_000` | QUIC transport idle timeout and maximum time an HTTP/3 connection may stay open with no active request (`HTTP_READ_TIMEOUT_MS`). The server sends QUIC keep-alive pings every third of this value |
+| `TLS_PEM_BYTES_MAX` | `1_048_576` (`1 MiB`) | Maximum TLS PEM certificate or private key file size |
 
 Charge live bodies, parsed data, queued requests and output buffers to the host budget as they grow. Reject work before exceeding the aggregate budget even when a per-request limit allows it. Admission checks the connection cap first, then headers, body size, JSON, model, sampling options and total context including any mounted prefix. Queue only validated work. A peer disconnect or timeout cancels queued work and drains active buffers before reuse.
 
@@ -55,7 +59,7 @@ Charge live bodies, parsed data, queued requests and output buffers to the host 
 | `serve` | Single-model or `SharedPrefix` OpenAI-compatible HTTP/SSE server | `-m`, `--bind`, `--lanes`, `--ikv`, `--kv4`, `--sparse` |
 | `serve_pool` (`serve-pool`) | Stacked `Router v2` + Paged-KV Macro-RAG server over chunked `.ikv` pool | `-m`, `--ikv-dir`, `--router-index`, `--ram-budget-gib`, `--slab-pages`, `--far-v-u3`, `--sparse-leaders` |
 
-The command spelling `serve-pool` maps to `CliSubcommand.serve_pool`. Both servers accept `--bind`, `--allow-remote` and `--lanes`. Reject conflicting KV modes, a nonpositive context, lane counts outside `1..=16` and simultaneous file and inline prompts. Map `--sparse-leaders 8` to `full_8`, `4` to `basin_4` and `cross_pass_4` to the cross-pass schedule. A parity override may tighten the required KL threshold.
+The command spelling `serve-pool` maps to `CliSubcommand.serve_pool`. Both servers accept `--bind`, `--allow-remote`, `--lanes`, `--http2`, `--http3`, `--tls-cert`, `--tls-key`, and `--tls-self-signed`. Reject conflicting KV modes, conflicting TLS modes (`--tls-self-signed` with `--tls-cert`/`--tls-key`), `--http3` without TLS, `--tls-self-signed` on non-loopback binds, a nonpositive context, lane counts outside `1..=16` and simultaneous file and inline prompts. Map `--sparse-leaders 8` to `full_8`, `4` to `basin_4` and `cross_pass_4` to the cross-pass schedule. A parity override may tighten the required KL threshold.
 
 ### Boundary port and response IDs
 
@@ -78,7 +82,7 @@ The `MemoryPressureObserver` port belongs to `major-metal-core`. Subscription at
 |---|---|---|---|
 | `POST` | `/v1/chat/completions` | `ChatCompletionRequest` → `ChatCompletionResponse` or SSE `ChatCompletionChunk` | Text chat and function calls |
 | `POST` | `/v1/completions` | `CompletionRequest` → `CompletionResponse` or SSE `CompletionChunk` | Single text prompt |
-| `POST` | `/generate` | `GenerateRequest` → `GenerateResponse` | Native JSON with token counts and throughput |
+| `POST` | `/generate` | `GenerateRequest` → `GenerateResponse` or SSE events | Native JSON or SSE stream with thinking, text, and telemetry |
 | `GET` | `/v1/models` | `ModelList` | Loaded model and weight family |
 | `GET` | `/info` | `ServerInfo` | Device name, selected tier, model and budget summary |
 | `GET` | `/health` | `ServerHealth` | Readiness, active lanes, queue depth and pressure |
@@ -93,11 +97,20 @@ Chat JSON uses `choices[0].message`. Chat SSE uses `choices[0].delta`, including
 
 Stream UTF-8 `text/event-stream` events as `data: <JSON>` followed by a blank line. Intermediate choices have null `finish_reason`. Emit one terminal choice, then `data: [DONE]` and a blank line. Heartbeats are SSE comments.
 
-Before committing headers, use `400` for invalid inputs, `413` for oversized bodies, `431` for oversized headers, `429` for a full or expired queue, `503` for unavailable capacity and `500` for internal errors. Native endpoints return `ErrorEnvelope` directly. Versioned endpoints wrap it as `ApiError.error`. After streaming starts, report failures in a final `ApiError` data event when writable, then close without a success marker.
+Before committing headers, use `400` for invalid inputs, `413` for oversized bodies, `431` for oversized headers, `429` for a full or expired queue, `503` for unavailable capacity and `500` for internal errors. Native endpoints return `ErrorEnvelope` directly. Versioned endpoints wrap it as `ApiError.error`. After streaming starts, report failures in a final data event matching the route's error shape (`ApiError` for `/v1/*`, `ErrorEnvelope` for `/generate`) when writable, then close without a success marker.
 
-`/generate` requires a nonempty prompt, `temperature` and `max_tokens`. It returns JSON only and rejects `stream: true`. The `prompt_tokens`, `completion_tokens`, `prefill_ms` and `decode_tok_s` fields are top-level telemetry. `ServerInfo` omits local paths and tensor descriptors. `ServerHealth` requires `active_lanes <= max_lanes`. Readiness remains observable during overload.
+`/generate` requires a nonempty prompt, `temperature` and `max_tokens`. It returns JSON by default and supports SSE streaming when `stream: true`. Native SSE streams emit `{"id","thinking"}` and `{"id","text"}` delta events, one terminal telemetry event (`id`, `finish_reason`, `prompt_tokens`, `completion_tokens`, `prefill_ms`, `decode_tok_s`), and `data: [DONE]`. `ServerInfo` omits local paths and tensor descriptors. `ServerHealth` requires `active_lanes <= max_lanes`. Readiness remains observable during overload.
 
 Default bind address is `127.0.0.1:8080`. Binding to non-loopback addresses (`0.0.0.0`) logs an explicit security notice and requires `--allow-remote`.
+
+### Transport protocols and TLS 1.3
+
+- **HTTP/1.1 (default):** Runs over plain TCP on `--bind`. When TLS is configured, also serves HTTPS HTTP/1.1 via ALPN `http/1.1`.
+- **HTTP/2 (`--http2`):** Served over TLS 1.3 via ALPN `h2` when TLS is configured, and via cleartext prior-knowledge `h2c` on plain TCP or loopback binds. Bounded by `HTTP2_MAX_CONCURRENT_STREAMS` (`8`) and `HTTP_HEADER_BYTES_MAX` (`64 KiB`).
+- **HTTP/3 (`--http3`):** Served over QUIC/UDP on the exact same resolved `--bind` port alongside TCP. Requires TLS 1.3 (`--tls-cert` + `--tls-key`, or `--tls-self-signed` on loopback). Advertises `Alt-Svc: h3=":<port>"; ma=86400` on HTTP/1.1 and HTTP/2 responses. Bounded by `HTTP3_MAX_CONCURRENT_STREAMS` (`8`), `HTTP3_IDLE_TIMEOUT_MS` (`30_000`), and `HTTP_HEADER_BYTES_MAX`.
+- **Connection lifetime:** A queued or generating request keeps its connection open even when no bytes flow. QUIC keep-alive pings prevent a transport idle timeout during silent generations. HTTP/2 and HTTP/3 connections close after one full idle period (`HTTP_READ_TIMEOUT_MS` / `HTTP3_IDLE_TIMEOUT_MS`) with no active or just-finished request, so keep-alive pings cannot pin an `HTTP_CONNS_MAX` slot.
+- **Disconnect detection:** HTTP/1.1 treats TCP EOF and, over TLS, a `close_notify` alert as a peer disconnect. HTTP/2 treats `RST_STREAM` or connection loss as a disconnect. HTTP/3 treats connection loss as a disconnect. A single HTTP/3 stream cancellation (`STOP_SENDING`) is observed only at the next response write, because `h3` does not expose it earlier, so a cancelled non-streaming HTTP/3 request runs to completion.
+- **TLS 1.3 security:** Disables 0-RTT early data (`max_early_data_size = 0`) to prevent POST replay. On non-loopback binds with TLS configured, TCP drops cleartext connections. On loopback binds, TCP multiplexes TLS and cleartext so local HTTP/1.1, `h2c`, HTTPS HTTP/1.1, HTTPS HTTP/2, and HTTP/3 share one port cleanly. `--tls-self-signed` is rejected on non-loopback binds and logs its leaf certificate SHA-256 hex fingerprint.
 
 ---
 
@@ -121,7 +134,7 @@ normal <--> warning
 
 ```text
 crates/major-metal-core/src/ports.rs
-crates/major-metal-cli/src/{main.rs, cli.rs, http.rs, sse.rs, handlers.rs, telemetry.rs}
+crates/major-metal-cli/src/{main.rs, cli.rs, http.rs, http2.rs, http3.rs, tls.rs, sse.rs, handlers.rs, telemetry.rs}
 crates/major-metal-metal/src/{pressure.rs}
 ```
 

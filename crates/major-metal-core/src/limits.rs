@@ -102,7 +102,7 @@ pub const ROUTER_POSTINGS_MAX: u32 = 1_048_576;
 pub const HTTP_HEADER_BYTES_MAX: u64 = 65_536;
 /// Maximum HTTP JSON request body.
 pub const HTTP_BODY_BYTES_MAX: u64 = 16_777_216;
-/// Maximum concurrent open TCP connections.
+/// Maximum concurrent open TCP and QUIC connections.
 pub const HTTP_CONNS_MAX: u32 = 64;
 /// Maximum queued inference requests awaiting a free batch lane.
 pub const HTTP_QUEUE_DEPTH_MAX: u32 = 32;
@@ -124,6 +124,15 @@ pub const HTTP_JSON_DEPTH_MAX: u32 = 64;
 pub const HTTP_TOOL_COUNT_MAX: u32 = 128;
 /// Maximum buffered JSON response or individual SSE event.
 pub const HTTP_OUTPUT_BYTES_MAX: u64 = 16_777_216;
+/// Maximum concurrent HTTP/2 request streams per TCP connection.
+pub const HTTP2_MAX_CONCURRENT_STREAMS: u32 = 8;
+/// Maximum concurrent bidirectional HTTP/3 request streams per QUIC connection.
+pub const HTTP3_MAX_CONCURRENT_STREAMS: u32 = 8;
+/// QUIC transport idle timeout and maximum time an HTTP/3 connection may stay open with no
+/// active request. Keep-alive pings are sent every third of this value.
+pub const HTTP3_IDLE_TIMEOUT_MS: u64 = HTTP_READ_TIMEOUT_MS;
+/// Maximum TLS PEM certificate or private key file size.
+pub const TLS_PEM_BYTES_MAX: u64 = 1_048_576;
 
 pub const SLAB_PAGES_MAX: u32 = 1024;
 /// Two pinned pages and up to nine local pages, including a partial last page.

@@ -14,7 +14,7 @@ Before making design, architectural, or code changes, read the canonical specifi
   - **Jujutsu (`jj`)** version-control workflow, Conventional Commits, named bookmarks, and Definition of Done.
 - **[`.specs/architecture-principles.md`](.specs/architecture-principles.md)** — Hexagonal crate layout, strict downward dependency graph, `#![forbid(unsafe_code)]` quarantine (only `major-metal-metal` may contain `unsafe`), Apple Silicon Metal 3 / Metal 4 tiering policy, and the clean-room Apache-2.0 OR MIT licensing boundary.
 - **[`.specs/canonical-types.schema.json`](.specs/canonical-types.schema.json)** — Shared JSON Schema (Draft 2020-12) for UUIDv7 IDs, UTC timestamps, unit newtypes (`Bytes`, `Tokens`, `Milliseconds`), `Blake3Hex`, and `ErrorEnvelope`.
-- **Design guidelines**: This repository is currently a CLI and HTTP/1.1 inference engine without a graphical frontend; interface, wire, and interaction design contracts live in the engine specs below (especially [`06-cli-and-http-server.md`](.specs/engine/specs/06-cli-and-http-server.md)). If a repo-wide `.specs/design-guidelines.md` is added for UI/UX surfaces, follow it alongside the global specs above.
+- **Design guidelines**: This repository is currently a CLI and HTTP/1.1, HTTP/2, and HTTP/3 inference engine without a graphical frontend; interface, wire, and interaction design contracts live in the engine specs below (especially [`06-cli-and-http-server.md`](.specs/engine/specs/06-cli-and-http-server.md)). If a repo-wide `.specs/design-guidelines.md` is added for UI/UX surfaces, follow it alongside the global specs above.
 
 ### Engine Design Specifications (`.specs/engine/`)
 - **[`.specs/engine/README.md`](.specs/engine/README.md)** — Engine specification index and scope summary.
@@ -24,7 +24,7 @@ Before making design, architectural, or code changes, read the canonical specifi
 - **[`03-metal-trellis-runtime.md`](.specs/engine/specs/03-metal-trellis-runtime.md)** — Metal 3 / Metal 4 backend, Trellis & `Q4_K` compute kernels, 48-step `inkling2_loop` schedule, sampler, and parity harness.
 - **[`04-kv-sparse-and-ikv.md`](.specs/engine/specs/04-kv-sparse-and-ikv.md)** — `WHT-KV4` / `KV8` / `FP16` caches, sparse page selection (`KvPageWht2`, `e-means` IVF), disk spill, and `IKV1` cartridges.
 - **[`05-macro-rag-and-router.md`](.specs/engine/specs/05-macro-rag-and-router.md)** — `IRX1` binary index, `Router v2` retrieval, `CartridgePool`, and paged GPU LRU slab execution.
-- **[`06-cli-and-http-server.md`](.specs/engine/specs/06-cli-and-http-server.md)** — CLI subcommands, TOML configuration, OpenAI-compatible HTTP/1.1 + SSE server, and macOS memory-pressure guards.
+- **[`06-cli-and-http-server.md`](.specs/engine/specs/06-cli-and-http-server.md)** — CLI subcommands, TOML configuration, OpenAI-compatible HTTP/1.1, HTTP/2, and HTTP/3 + SSE server, and macOS memory-pressure guards.
 - **[`canonical-types.schema.json`](.specs/engine/specs/canonical-types.schema.json)** — Engine entity JSON Schema for pages `01`–`06`.
 
 ## Non-Negotiable Rules

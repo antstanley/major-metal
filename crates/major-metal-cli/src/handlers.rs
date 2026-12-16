@@ -211,10 +211,8 @@ fn sampling(v: &Value, kind: Kind, model: &str) -> Http<SamplingParams> {
                     "stream",
                 ],
             )?;
-            if flag(v, "stream", false)?
-                || !v["max_tokens"].is_u64()
-                || !v["temperature"].is_number()
-            {
+            let _ = flag(v, "stream", false)?;
+            if !v["max_tokens"].is_u64() || !v["temperature"].is_number() {
                 return Err(Failure::Bad);
             }
         }
@@ -322,7 +320,7 @@ fn argument_cost(v: &Value) -> Http<u64> {
     }
     Ok(total)
 }
-pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Http<PreparedJob> {
+pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease) -> Http<PreparedJob> {
     s.gate.check_ready()?;
     let parse_cost = json_cost(body)?;
     lease.charge(parse_cost)?;
@@ -401,7 +399,7 @@ pub fn prepare(s: &Server, kind: Kind, body: &[u8], lease: &mut Lease<'_>) -> Ht
         tools,
     })
 }
-pub fn finalize(s: &Server, job: PreparedJob, lease: &mut Lease<'_>) -> Http<Job> {
+pub fn finalize(s: &Server, job: PreparedJob, lease: &mut Lease) -> Http<Job> {
     let n = job.prompt.len() as u64;
     let requested = Tokens(n + job.requested_max.unwrap_or(1));
     let mut remaining = s
@@ -519,10 +517,11 @@ mod tests {
         assert_eq!(p.temperature, 1.);
         assert_eq!(p.top_p, 1.);
         assert!(sampling(&ok, Kind::Chat, "other").is_err());
+        let native_stream = json!({"prompt":"x","max_tokens":1,"temperature":0,"stream":true});
+        assert!(sampling(&native_stream, Kind::Native, "m").is_ok());
         for v in [
             json!({"prompt":"x"}),
-            json!({"prompt":"x","max_tokens":1,"temperature":0,
-     "stream":true}),
+            json!({"prompt":"x","max_tokens":1,"temperature":0,"stream":"yes"}),
             json!({"prompt":"x","top_k":1025,"max_tokens":1,"temperature":1}),
             json!({"prompt":"x","max_tokens":1,"temperature":0,"top_p":1.00000001}),
         ] {

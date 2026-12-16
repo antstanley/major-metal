@@ -46,7 +46,7 @@ Confirm the binary works:
 mm --version
 ```
 
-Expected output looks like `major-metal 0.1.3`.
+Expected output looks like `major-metal 0.1.4`.
 
 ### Option B: Build from Source
 

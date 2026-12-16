@@ -137,6 +137,8 @@ fn conflicts_with_cli(key: &str, explicit: impl Fn(&str) -> bool) -> bool {
         "kv8" => explicit("kv4") || explicit("kv_disk_spill"),
         "kv_disk_spill" => explicit("kv4") || explicit("kv8") || explicit("ikv"),
         "ikv" => explicit("kv_disk_spill"),
+        "tls_cert" | "tls_key" => explicit("tls_self_signed"),
+        "tls_self_signed" => explicit("tls_cert") || explicit("tls_key"),
         _ => false,
     }
 }
