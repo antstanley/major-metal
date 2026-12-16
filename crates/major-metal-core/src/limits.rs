@@ -133,6 +133,14 @@ pub const HTTP3_MAX_CONCURRENT_STREAMS: u32 = 8;
 pub const HTTP3_IDLE_TIMEOUT_MS: u64 = HTTP_READ_TIMEOUT_MS;
 /// Maximum TLS PEM certificate or private key file size.
 pub const TLS_PEM_BYTES_MAX: u64 = 1_048_576;
+/// Maximum GitHub release metadata JSON payload read by `update`.
+pub const UPDATE_METADATA_BYTES_MAX: u64 = 1_048_576;
+/// Maximum BLAKE3 checksum file size read by `update`.
+pub const UPDATE_CHECKSUM_BYTES_MAX: u64 = 4_096;
+/// Maximum release binary size downloaded by `update`.
+pub const UPDATE_BINARY_BYTES_MAX: u64 = 134_217_728;
+/// Maximum release assets scanned in one GitHub release response.
+pub const UPDATE_ASSETS_MAX: u32 = 64;
 
 pub const SLAB_PAGES_MAX: u32 = 1024;
 /// Two pinned pages and up to nine local pages, including a partial last page.

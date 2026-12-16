@@ -9,12 +9,14 @@ pub enum CliError {
     Runtime(Error),
     Text(major_metal_text::Error),
     Io(std::io::ErrorKind),
+    Update(&'static str),
 }
 impl CliError {
     pub fn envelope(&self) -> Value {
         let (code, message) = match self {
             Self::Input(message) => ("invalid_argument", message.to_string()),
             Self::Io(kind) => ("io_error", format!("I/O failed ({kind:?})")),
+            Self::Update(message) => ("update_failed", (*message).to_string()),
             Self::Text(reason) => ("invalid_text", reason.to_string()),
             Self::Runtime(Error::Budget(BudgetError::ExceedsWiredCap {
                 required_bytes,
@@ -87,6 +89,11 @@ impl From<tempfile::PersistError> for CliError {
         Self::Io(e.error.kind())
     }
 }
+impl From<tempfile::PathPersistError> for CliError {
+    fn from(e: tempfile::PathPersistError) -> Self {
+        Self::Io(e.error.kind())
+    }
+}
 impl From<&'static str> for CliError {
     fn from(s: &'static str) -> Self {
         Self::Input(s)
@@ -105,6 +112,9 @@ fn redaction_and_budget_advice() {
     let body = CliError::from(error).envelope();
     assert_eq!(body["code"], "io_error");
     assert!(!body.to_string().contains("private"));
+    let update = CliError::Update("BLAKE3 mismatch").envelope();
+    assert_eq!(update["code"], "update_failed");
+    assert_eq!(update["message"], "BLAKE3 mismatch");
     for hint in [None, Some(6656)] {
         let e = BudgetError::ExceedsWiredCap {
             required_bytes: Bytes(20),

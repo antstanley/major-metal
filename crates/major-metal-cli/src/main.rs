@@ -15,6 +15,7 @@ mod server_config;
 mod sse;
 mod telemetry;
 mod tls;
+mod update;
 use cli::{Cli, CliSubcommand::*};
 use load::App;
 use major_metal_core::{limits::*, *};
@@ -35,6 +36,7 @@ fn main() -> std::process::ExitCode {
 fn execute(cli: Cli) -> Result<()> {
     match cli.command {
         Init { config } => init::run(config),
+        Update { check, yes } => update::run(check, yes),
         Serve { model, network } => http::serve(model, network, None),
         ServePool {
             model,

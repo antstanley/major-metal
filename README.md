@@ -33,6 +33,14 @@ When setup finishes, open a new terminal, or activate `PATH` in your current `zs
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+Later, update to the latest GitHub release any time with:
+
+```sh
+mm update
+```
+
+You can also run `mm upgrade`, `mm update --check` to check without installing, or `mm update --yes` to skip the confirmation prompt.
+
 ### Step 2: Pick a Model
 
 Setup runs automatically at the end of installation. You can run it again any time to switch models or change settings:

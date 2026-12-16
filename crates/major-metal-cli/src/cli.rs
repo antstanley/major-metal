@@ -23,6 +23,16 @@ pub enum CliSubcommand {
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
     },
+    /// Check GitHub Releases and update the major-metal binary.
+    #[command(visible_alias = "upgrade")]
+    Update {
+        /// Check for a newer release without downloading or installing it.
+        #[arg(long, conflicts_with = "yes")]
+        check: bool,
+        /// Skip the confirmation prompt and install if a newer release exists.
+        #[arg(short = 'y', long, conflicts_with = "check")]
+        yes: bool,
+    },
     /// Serve the versioned completion APIs and diagnostics.
     #[command(
         override_usage = "major-metal serve [OPTIONS]",
@@ -344,5 +354,11 @@ mod tests {
             );
         }
         assert!(Cli::try_parse_from(["mm", "run", "-m", "x", "-p", "hi", "--greedy"]).is_ok());
+        assert!(Cli::try_parse_from(["mm", "update"]).is_ok());
+        assert!(Cli::try_parse_from(["mm", "upgrade"]).is_ok());
+        assert!(Cli::try_parse_from(["mm", "update", "--check"]).is_ok());
+        assert!(Cli::try_parse_from(["mm", "upgrade", "--yes"]).is_ok());
+        assert!(Cli::try_parse_from(["mm", "upgrade", "-y"]).is_ok());
+        assert!(Cli::try_parse_from(["mm", "update", "--check", "--yes"]).is_err());
     }
 }

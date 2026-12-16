@@ -12,7 +12,7 @@ mm <COMMAND> [OPTIONS]
 | Option | What It Does |
 | --- | --- |
 | `-h`, `--help` | Prints help for the CLI or any subcommand (for example, `mm serve --help`). |
-| `-V`, `--version` | Prints the installed version (for example, `major-metal 0.1.4`). |
+| `-V`, `--version` | Prints the installed version (for example, `major-metal 0.1.5`). |
 
 ## Environment Variables
 
@@ -27,6 +27,7 @@ mm <COMMAND> [OPTIONS]
 | Command | Use It To… |
 | --- | --- |
 | [`init`](#init) | Check GPU memory, download a verified model, and save a server config file. |
+| [`update` (`upgrade`)](#update) | Check GitHub Releases and update the `major-metal` binary in place. |
 | [`run`](#run) | Generate one text continuation, or one chat reply when you pass `--effort`. |
 | [`chat`](#chat) | Chat interactively in your terminal across multiple turns. |
 | [`serve`](#serve) | Start the local HTTP/1.1, HTTP/2, and HTTP/3 server (OpenAI-compatible API, `/generate`, and diagnostics). |
@@ -133,6 +134,43 @@ mm init
 # Save a separate profile for another model or port
 mm init --config work.toml
 mm serve --config work.toml
+```
+
+---
+
+### `update`
+
+Check GitHub Releases for a newer Apple Silicon release of `major-metal` and replace the installed binary in place. You can also spell this command `upgrade`.
+
+```sh
+major-metal update [--check | -y | --yes]
+major-metal upgrade [--check | -y | --yes]
+```
+
+| Flag | Default | What It Does |
+| --- | --- | --- |
+| `--check` | `false` | Checks GitHub Releases and prints whether a newer version is available without downloading or modifying your binary. Conflicts with `--yes`. |
+| `-y`, `--yes` | `false` | Skips the confirmation prompt and installs the latest release immediately if it is newer. Conflicts with `--check`. |
+
+Before replacing your binary, `update`:
+1. Fetches the latest stable release from `antstanley/major-metal` over HTTPS and rejects draft or prerelease builds.
+2. Compares the release version against your installed version and exits cleanly if you are already up to date.
+3. Resolves symlinks (such as `~/.local/bin/mm -> major-metal`) so it updates the real binary and keeps your `mm` shortcut intact.
+4. Prompts you to confirm unless you pass `-y` or `--yes`.
+5. Downloads the release binary to a temporary file beside the installed binary, verifies its size and BLAKE3 checksum (a cryptographic fingerprint that detects tampered or incomplete downloads), and checks its `--version` output before swapping it into place. If any check fails, your existing binary stays untouched.
+
+**Examples:**
+
+```sh
+# Check for an update and confirm before installing
+mm update
+mm upgrade
+
+# Check only without installing
+mm update --check
+
+# Update without an interactive prompt
+mm update --yes
 ```
 
 ---
@@ -348,3 +386,4 @@ When a CLI command fails, `major-metal` prints a JSON error object with a stable
 | `metal_compile` | Runtime Metal shader compilation failed. | Retry with `MAJOR_METAL_TIER=metal3`. |
 | `capacity` | GPU allocation or concurrency capacity is temporarily full. | Retry shortly or lower `--lanes`. |
 | `io_error` | File or network I/O failed (details redacted to `ErrorKind`). | Check file permissions, disk space, and bind port availability. |
+| `update_failed` | Self-update could not check GitHub Releases, verify the download, or write the binary directory. | Check your internet connection and directory permissions, or pass `--yes` in non-interactive shells. Your existing binary is left unchanged. |

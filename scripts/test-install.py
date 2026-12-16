@@ -240,5 +240,9 @@ class InstallTest(unittest.TestCase):
         self.assertIn("context = 8192\nlanes = 2\nkv8 = true", updated)
         self.assertEqual(self.config.read_bytes(), original)
 
+    def test_packaged_blake3_sidecar_exists_and_matches_format(self):
+        sidecar = (DIST / f"{ASSET}.blake3").read_text()
+        self.assertRegex(sidecar, rf"\A[0-9a-f]{{64}}  {ASSET}\n\Z")
+
 if __name__ == "__main__":
     unittest.main()

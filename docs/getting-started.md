@@ -46,7 +46,9 @@ Confirm the binary works:
 mm --version
 ```
 
-Expected output looks like `major-metal 0.1.4`.
+Expected output looks like `major-metal 0.1.5`.
+
+To update `major-metal` later, run `mm update` (or `mm upgrade`). It checks GitHub Releases, asks for confirmation, verifies the BLAKE3 checksum (a cryptographic file fingerprint), and replaces the binary in place while keeping your `mm` shortcut and config files intact. Pass `--check` to check without installing.
 
 ### Option B: Build from Source
 
