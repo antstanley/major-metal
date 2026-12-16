@@ -1427,6 +1427,8 @@
     "CliSubcommand": {
       "type": "string",
       "enum": [
+        "init",
+        "update",
         "run",
         "chat",
         "bench",

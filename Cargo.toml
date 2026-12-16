@@ -16,6 +16,7 @@ major-metal-metal = { path = "crates/major-metal-metal" }
 major-metal-text = { path = "crates/major-metal-text" }
 proptest = "1.11"
 serde_json = "1"
+blake3 = "1.8"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -2,7 +2,7 @@
 
 **Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
 
-**Implementation:** The CLI provides all seven commands. The loopback integration test exercises the six HTTP routes. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
+**Implementation:** The CLI provides all nine commands (`init`, `update`/`upgrade`, `run`, `chat`, `bench`, `pack`, `check`, `serve`, `serve-pool`). The loopback integration test exercises the six HTTP routes. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
 **Read first:** Global rules live in [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Domain entities live in [`01-domain-model.md`](01-domain-model.md), Metal runtime in [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md), and Macro-RAG pool in [`05-macro-rag-and-router.md`](05-macro-rag-and-router.md).
 
@@ -12,7 +12,7 @@ This page defines the `major-metal-cli` composition root (`#![forbid(unsafe_code
 
 ## Responsibilities
 
-1. Parse and validate CLI subcommands (`CliSubcommand`: `run`, `chat`, `bench`, `pack`, `check`, `serve`, `serve_pool`) and map flags to typed core configuration structs.
+1. Parse and validate CLI subcommands (`CliSubcommand`: `init`, `update`, `run`, `chat`, `bench`, `pack`, `check`, `serve`, `serve_pool`) and map flags to typed core configuration structs.
 2. Expose a bounded HTTP/1.1, HTTP/2, and HTTP/3 (QUIC) server with optional TLS 1.3 and SSE streaming compatible with OpenAI chat/completion clients and `major-metal` diagnostic probes.
 3. Translate crate errors into stable shared `ErrorEnvelope` records with `code` and `message`. Include `details` only when safe for clients.
 4. Subscribe to macOS memory-pressure events (`MemoryPressureState`) via the `MemoryPressureObserver` port implemented in `major-metal-metal`, shedding cold RAM chunks on `warning` and returning `503` backpressure on `critical`.
@@ -44,6 +44,10 @@ This component does **not** own: tokenization ([`02-gguf-and-tokenizer.md`](02-g
 | `HTTP3_MAX_CONCURRENT_STREAMS` | `8` | Maximum concurrent bidirectional HTTP/3 request streams per QUIC connection |
 | `HTTP3_IDLE_TIMEOUT_MS` | `30_000` | QUIC transport idle timeout and maximum time an HTTP/3 connection may stay open with no active request (`HTTP_READ_TIMEOUT_MS`). The server sends QUIC keep-alive pings every third of this value |
 | `TLS_PEM_BYTES_MAX` | `1_048_576` (`1 MiB`) | Maximum TLS PEM certificate or private key file size |
+| `UPDATE_METADATA_BYTES_MAX` | `1_048_576` (`1 MiB`) | Maximum GitHub release metadata JSON payload read by `update` |
+| `UPDATE_CHECKSUM_BYTES_MAX` | `4_096` (`4 KiB`) | Maximum BLAKE3 checksum sidecar file size read by `update` |
+| `UPDATE_BINARY_BYTES_MAX` | `134_217_728` (`128 MiB`) | Maximum release binary size downloaded by `update` |
+| `UPDATE_ASSETS_MAX` | `64` | Maximum release assets scanned in one GitHub release response |
 
 Charge live bodies, parsed data, queued requests and output buffers to the host budget as they grow. Reject work before exceeding the aggregate budget even when a per-request limit allows it. Admission checks the connection cap first, then headers, body size, JSON, model, sampling options and total context including any mounted prefix. Queue only validated work. A peer disconnect or timeout cancels queued work and drains active buffers before reuse.
 
@@ -51,6 +55,8 @@ Charge live bodies, parsed data, queued requests and output buffers to the host 
 
 | Subcommand | Purpose | Key flags |
 |---|---|---|
+| `init` | Interactive memory check, verified model download, and server config setup | `--config` |
+| `update` (`upgrade`) | Check GitHub Releases and replace the Apple Silicon binary after confirmation | `--check`, `-y`/`--yes` |
 | `run` | Single-shot generation from `-p` or `-f` | `-m`, `--kv4`, `--kv8`, `--sparse`, `--effort`, `--greedy`, `--temp`, `--loopcd` |
 | `chat` | Interactive multi-turn REPL preserving KV cache | `-m`, `-c`, `--kv4`, `--system`, `--hide-thinking` |
 | `bench` | Cold load, prefill, single-stream, and multi-lane throughput benchmark | `-m`, `-n`, `--lanes`, `--kv4`, `--sparse`, `--json` |
@@ -59,7 +65,9 @@ Charge live bodies, parsed data, queued requests and output buffers to the host 
 | `serve` | Single-model or `SharedPrefix` OpenAI-compatible HTTP/SSE server | `-m`, `--bind`, `--lanes`, `--ikv`, `--kv4`, `--sparse` |
 | `serve_pool` (`serve-pool`) | Stacked `Router v2` + Paged-KV Macro-RAG server over chunked `.ikv` pool | `-m`, `--ikv-dir`, `--router-index`, `--ram-budget-gib`, `--slab-pages`, `--far-v-u3`, `--sparse-leaders` |
 
-The command spelling `serve-pool` maps to `CliSubcommand.serve_pool`. Both servers accept `--bind`, `--allow-remote`, `--lanes`, `--http2`, `--http3`, `--tls-cert`, `--tls-key`, and `--tls-self-signed`. Reject conflicting KV modes, conflicting TLS modes (`--tls-self-signed` with `--tls-cert`/`--tls-key`), `--http3` without TLS, `--tls-self-signed` on non-loopback binds, a nonpositive context, lane counts outside `1..=16` and simultaneous file and inline prompts. Map `--sparse-leaders 8` to `full_8`, `4` to `basin_4` and `cross_pass_4` to the cross-pass schedule. A parity override may tighten the required KL threshold.
+The command spelling `serve-pool` maps to `CliSubcommand.serve_pool`, and `upgrade` is a visible alias for `update`. Both servers accept `--bind`, `--allow-remote`, `--lanes`, `--http2`, `--http3`, `--tls-cert`, `--tls-key`, and `--tls-self-signed`. Reject conflicting KV modes, conflicting TLS modes (`--tls-self-signed` with `--tls-cert`/`--tls-key`), `--http3` without TLS, `--tls-self-signed` on non-loopback binds, a nonpositive context, lane counts outside `1..=16` and simultaneous file and inline prompts. Map `--sparse-leaders 8` to `full_8`, `4` to `basin_4` and `cross_pass_4` to the cross-pass schedule. A parity override may tighten the required KL threshold.
+
+`update` rejects `--check` combined with `-y`/`--yes`. It queries the official GitHub Releases API over HTTPS only, rejects draft or prerelease tags, validates that asset URLs belong to `antstanley/major-metal` for the resolved tag, prompts for confirmation unless `--yes` is passed, stages the download beside the canonicalized executable path (preserving symlinks such as `mm -> major-metal`), verifies size, BLAKE3 digest (`.blake3` sidecar), and `--version` output before atomically replacing the binary, and maps failures to `ErrorEnvelope` code `update_failed`. Releases also continue publishing `.sha256` for the shell `install.sh` script.
 
 ### Boundary port and response IDs
 
@@ -134,7 +142,7 @@ normal <--> warning
 
 ```text
 crates/major-metal-core/src/ports.rs
-crates/major-metal-cli/src/{main.rs, cli.rs, http.rs, http2.rs, http3.rs, tls.rs, sse.rs, handlers.rs, telemetry.rs}
+crates/major-metal-cli/src/{main.rs, cli.rs, init.rs, init/, update.rs, update/, http.rs, http2.rs, http3.rs, tls.rs, sse.rs, handlers.rs, telemetry.rs}
 crates/major-metal-metal/src/{pressure.rs}
 ```
 

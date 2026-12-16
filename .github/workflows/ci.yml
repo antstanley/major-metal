@@ -74,6 +74,8 @@ jobs:
         run: |
           asset=major-metal-aarch64-apple-darwin
           sha256sum -c "$asset.sha256"
+          test "$(wc -l < "$asset.blake3")" -eq 1
+          grep -Eq "^[0-9a-f]{64}  $asset\$" "$asset.blake3"
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "major-metal $GITHUB_REF_NAME" --generate-notes \
-            "$asset" "$asset.sha256" install.sh
+            "$asset" "$asset.blake3" "$asset.sha256" install.sh
