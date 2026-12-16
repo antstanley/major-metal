@@ -13,3 +13,6 @@ router.idx
 
 # macOS metadata
 .DS_Store
+
+# Local CodeGraph index
+/.codegraph/
