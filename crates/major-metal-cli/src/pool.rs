@@ -57,12 +57,12 @@ impl Setup {
         &mut self,
         device: &AppleSiliconDevice,
         manifest: &ModelManifest,
-        model: &[u8],
+        fingerprint: impl FnOnce() -> [u8; 32],
     ) -> Result<()> {
         if let Some(dir) = &self.options.build_index {
             // The builder is gone before the GPU, cache and HTTP listener are created.
             MemoryBudget::plan(device, manifest, &build_reservations())?;
-            let source = ikv::digest(model);
+            let source = fingerprint();
             self.source = Some(source);
             build(&self.options, dir, source)?;
         }

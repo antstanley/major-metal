@@ -20,8 +20,8 @@ Schema consumers enable `date-time` format validation and preserve unsigned inte
 
 ## Change Specs
 
-A proposed design delta is a single document under `changes/`, indexed here until it is merged into the canonical pages.
+A proposed design delta is a single document under `changes/`, indexed here until it is merged into the canonical pages. A merged change spec moves to `changes/merged/`, where it stays as dated history.
 
 | Change spec | Status | Summary |
 |---|---|---|
-| [`2026-12-25-add_neutrino_2_support.md`](changes/2026-12-25-add_neutrino_2_support.md) | Proposed | Load and run Neutrino-2 from `neutrino-2-mac.weights` through a new `fv51` weight family |
+| [`2026-12-25-add_neutrino_2_support.md`](changes/merged/2026-12-25-add_neutrino_2_support.md) | Merged | Load and run Neutrino-2 from `neutrino-2-mac.weights` through the `fv51` weight family |

@@ -229,6 +229,7 @@ fn family(app: &App) -> &'static str {
     match app.weights.manifest.weight_family {
         WeightFamily::Trellis => "trellis",
         WeightFamily::BlockQuant => "block_quant",
+        WeightFamily::Fv51 => "fv51",
     }
 }
 

@@ -1,6 +1,6 @@
 # Architecture Principles
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** antstanley · **Scope:** Repo-wide
 
 This page defines repository policy for crate ownership, dependency direction, device tiers and clean-room development. The rules below specify requirements for code changes. [Development guidelines](development-guidelines.md) cover coding and test discipline.
 
@@ -17,8 +17,8 @@ Only `major-metal-metal` may contain Objective-C or Metal FFI, `mmap`, `madvise`
 | Concern | Layer | `unsafe` policy |
 |---|---|---|
 | Domain entities, typed IDs, explicit limits, unit newtypes, `MemoryBudget` | Core (`major-metal-core`) | `#![forbid(unsafe_code)]` |
-| GGUF v3, `IKV1`, and `IRX1` binary decoders and encoders (slice-based, bounds-checked) | Core (`major-metal-format`) | `#![forbid(unsafe_code)]` |
-| GPT-4o byte-level BPE tokenizer, Unicode tables, Inkling chat and tool codec | Core (`major-metal-text`) | `#![forbid(unsafe_code)]` |
+| GGUF v3, `FV51MAC1`, `IKV1`, and `IRX1` binary decoders and encoders (slice-based, bounds-checked) | Core (`major-metal-format`) | `#![forbid(unsafe_code)]` |
+| GPT-4o byte-level BPE tokenizer, `tokenizer.json` loader, Unicode tables, Inkling and Neutrino-2 chat and tool codec | Core (`major-metal-text`) | `#![forbid(unsafe_code)]` |
 | Inference scheduler, looped `inkling2_loop` graph builder, KV/sparse/slab planner, sampler, Router v2 | Core (`major-metal-runtime`) | `#![forbid(unsafe_code)]` |
 | Apple Metal compute device, runtime MSL compiler, zero-copy `mmap` buffer wrapper, `sysctl` memory probes | GPU & OS Adapter (`major-metal-metal`) | Isolated `unsafe` with `// SAFETY:` proofs |
 | In-memory deterministic CPU mock GPU adapter for unit and property tests | Test Adapter (`major-metal-runtime` dev-deps) | `#![forbid(unsafe_code)]` |
@@ -36,8 +36,8 @@ major-metal/
 ├── Cargo.toml                  (workspace manifest)
 ├── crates/
 │   ├── major-metal-core/       (entities, ports, units, limits, errors)
-│   ├── major-metal-format/     (GGUF v3, trellis metadata, IKV1, IRX1, BLAKE3)
-│   ├── major-metal-text/       (BPE tokenizer, Unicode tables, Inkling chat/tool codec)
+│   ├── major-metal-format/     (GGUF v3, trellis metadata, FV51MAC1, IKV1, IRX1, BLAKE3)
+│   ├── major-metal-text/       (BPE tokenizer, Unicode tables, Inkling and Neutrino-2 chat/tool codec)
 │   ├── major-metal-runtime/    (inkling2_loop engine, KV/sparse/slab planner, Router v2, sampler)
 │   ├── major-metal-metal/      (objc2-metal FFI, mmap zero-copy buffers, MSL shaders)
 │   └── major-metal-cli/        (binary composition root: CLI + OpenAI HTTP/SSE server)
@@ -47,8 +47,8 @@ major-metal/
 ### Crate roles
 
 - **`major-metal-core`** — Owns domain types, unit newtypes (`Bytes`, `Tokens`, `Pages`, `LayerSlot`), named limits, errors and domain ports. These include `ComputeBackend`, `MappedFile`, `CartridgeStore`, `SystemMemoryProbe` and `MemoryPressureObserver`. Only `std` is allowed as a production dependency.
-- **`major-metal-format`** — Parses and validates GGUF v3 headers, bitshift-trellis tensor descriptors, `IKV1` KV cartridges, and `IRX1` BLAKE3-verified router indexes from immutable byte slices without raw pointer casts.
-- **`major-metal-text`** — Implements the byte-level BPE tokenizer, GPT-4o regex/Unicode pre-tokenizer, and Inkling chat/reasoning/tool-call wire codec.
+- **`major-metal-format`** — Parses and validates GGUF v3 headers, bitshift-trellis tensor descriptors, `FV51MAC1` containers, `IKV1` KV cartridges, and `IRX1` BLAKE3-verified router indexes from immutable byte slices without raw pointer casts. May use `serde_json` for the `FV51MAC1` header.
+- **`major-metal-text`** — Implements the byte-level BPE tokenizer, GPT-4o regex/Unicode pre-tokenizer, the bounded `tokenizer.json` loader, and the Inkling and Neutrino-2 chat/reasoning/tool-call wire codec. May use `serde` for typed deserialization.
 - **`major-metal-runtime`** — Drives the 24-physical / 48-executed `inkling2_loop` forward schedule, continuous batching lanes, `WHT-KV4` / `KvPageWht2` / `e-means` IVF / paged LRU slab planning, Router v2 retrieval, and token sampling through `ComputeBackend`.
 - **`major-metal-metal`** — Sole crate permitted to use `unsafe`. Wraps `objc2-metal` (`MTLDevice`, `MTLCommandQueue`, `MTLLibrary`, `MTLComputePipelineState`, `MTLBuffer`), compiles embedded MSL shaders at runtime via `newLibraryWithSource` (requiring zero Xcode `MetalToolchain` CLI), detects Metal 3 vs. Metal 4 capabilities, and exposes safe RAII handles over page-aligned `mmap` no-copy buffers.
 - **`major-metal-cli`** — Composition root. Parses CLI flags, builds the `MemoryBudget`, wires `major-metal-metal` into `major-metal-runtime`, and hosts the OpenAI-compatible HTTP/SSE server. Contains zero inference or routing math.
@@ -99,6 +99,7 @@ Rules:
 
 - Authors must derive Rust and MSL implementations from published specifications, mathematical descriptions and black-box numerical tests. This covers GGUF, trellis transforms, looped inference, KV compression, sparse retrieval, cartridges, indexes and paged slabs.
 - Zero source files, shader kernels, or code fragments are copied from GPL-licensed repositories (`Eriskii/erisinky`, `antstanley/inky-lambda`).
+- The FV51 layout was derived from the published file and numerical comparison with the Apache-2.0 Inkling-2-Mini weights. No Fermion Research source or compiled package was read or run. The repository contains no Neutrino-2 weights, lookup tables or template text beyond the interface strings that the codec must emit. Tests generate their own lookup tables.
 - Claim binary compatibility with `GGUF v3`, `IKV1` or `IRX1` only after verifying documented layouts against independent reference artifacts.
 
 ---
@@ -127,7 +128,7 @@ Per-package specifications layer under `.specs/<package>/specs/` (indexed in [`.
 **Assumptions**
 
 - Target hosts run macOS on Apple Silicon (`aarch64-apple-darwin`) with the system `Metal.framework` and `Foundation.framework` available at runtime.
-- Model files (`Majorana-1.gguf`, `Majorana-1-1.5bpw.gguf`, `Inkling-2-Mini-Q4_K_M.gguf`) and optional `.ikv` cartridges reside on local APFS/NVMe storage.
+- Model files (`Majorana-1.gguf`, `Majorana-1-1.5bpw.gguf`, `Inkling-2-Mini-Q4_K_M.gguf`, and `neutrino-2-mac.weights` with its `tokenizer.json`) and optional `.ikv` cartridges reside on local APFS/NVMe storage.
 - `objc2` and `objc2-metal` provide sound Objective-C reference-counting bindings on stable Rust (`1.100+`).
 
 **Decisions**

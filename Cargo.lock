@@ -667,6 +667,7 @@ dependencies = [
  "blake3",
  "major-metal-core",
  "proptest",
+ "serde_json",
 ]
 
 [[package]]
@@ -701,6 +702,7 @@ dependencies = [
  "major-metal-core",
  "proptest",
  "regex-automata",
+ "serde",
  "serde_json",
 ]
 

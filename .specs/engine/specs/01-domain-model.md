@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** antstanley · **Scope:** crates/*
 
 **Implementation:** Domain types, ports and lifecycle checks live in `major-metal-core`. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
@@ -57,24 +57,24 @@ Carries:
 
 ### `ModelManifest` (`mdl_`)
 
-Validated, immutable description of a loaded `inkling2_loop` GGUF v3 file.
+Validated, immutable description of a loaded `inkling2_loop` model file (GGUF v3 or `FV51MAC1`).
 
 Carries:
 - `id` — `mdl_<uuid7>`
 - `file_path` — validated filesystem path (`NonEmptyString`)
 - `file_size_bytes` — total file length (`Bytes`)
-- `gguf_version` — must equal `3`
+- `gguf_version` — always `3` for the GGUF families; absent for `fv51`
 - `architecture` — must equal `inkling2_loop`
-- `weight_family` — `trellis` (`Majorana-1` / `Majorana-1S`) or `block_quant` (`Q4_K_M` / `Q6_K`)
-- `bits_per_weight` — effective average weight bit rate (for example, `1.716`, `1.500`, `4.850`)
+- `weight_family` — `trellis` (`Majorana-1` / `Majorana-1S`), `block_quant` (`Q4_K_M` / `Q6_K`) or `fv51` (`Neutrino-2`)
+- `bits_per_weight` — effective average weight bit rate (for example, `1.716`, `1.500`, `4.850`). For `fv51`, file bytes × 8 / 26,070,742,528, the same formula as `block_quant` (`1.486` for the published file)
 - `block_count` — physical layer count (`24`)
 - `loop_start` / `loop_end` / `loop_count` — loop execution range (`6`, `18`, `3`, producing `48` layer executions)
 - `embedding_dim` — hidden size (`2304`)
 - `head_count` / `kv_head_count` / `head_dim` — attention geometry (`24`, `8`, `128`)
 - `expert_count` / `expert_used_count` / `expert_ffn_dim` — MoE geometry (`128`, `8`, `1152`)
 - `vocab_size_padded` / `vocab_size_unpadded` — vocabulary bounds (`201024`, `200058`)
-- `trellis_tensors` — array of `TrellisTensorDesc` (`201` entries for `Majorana-1`/`1S`; empty for `block_quant`)
-- `quant_tensors` — one or more `QuantTensorDesc` records for standard tensors, including floating-point controls
+- `trellis_tensors` — array of `TrellisTensorDesc` (`201` entries for `Majorana-1`/`1S`; empty for `block_quant` and `fv51`)
+- `quant_tensors` — one or more `QuantTensorDesc` records for standard tensors, including floating-point controls. For `fv51`, these are the 510 `F32` and `F16` control tensors under their canonical names. Packed payloads are addressed through the tensor directory only.
 
 ### `TrellisTensorDesc` (embedded value object)
 
@@ -93,18 +93,18 @@ Carries:
 
 ### `QuantTensorDesc` (embedded value object)
 
-Bounds-checked metadata for one non-trellis GGUF tensor (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`).
+Bounds-checked metadata for one non-trellis tensor (`F32`, `BF16`, `F16`, `Q4_K`, `Q6_K`, `Q8_0`, `Q5_0`).
 
 Carries:
-- `name` — GGUF tensor name
+- `name` — GGUF tensor name. An `fv51` control uses the GGUF name that it maps to.
 - `ggml_type` — validated GGML dtype enum (`f32`, `f16`, `bf16`, `q4_k`, `q6_k`, `q8_0`, `q5_0`)
 - `dims` — 1 to 4 positive `u64` dimensions
-- `data_offset_bytes` — 64-bit byte offset relative to file start (`u64`)
+- `data_offset_bytes` — 64-bit byte offset relative to file start (`u64`). For a converted `fv51` control, this is the offset of its source tensor in the file.
 - `byte_length` — exact checked payload size (`Bytes`)
 
 ### `TokenizerVocab` (`tok_`)
 
-Immutable byte-level BPE vocabulary and merge table extracted from GGUF metadata.
+Immutable byte-level BPE vocabulary and merge table extracted from GGUF metadata or from `tokenizer.json`.
 
 Carries:
 - `id` — `tok_<uuid7>`
@@ -116,7 +116,7 @@ Carries:
 
 ### `ChatTurn` (embedded value object)
 
-Single structured turn in an Inkling chat or tool-use conversation.
+Single structured turn in a chat or tool-use conversation.
 
 Carries:
 - `role` — `system`, `user`, `assistant`, or `tool`
@@ -190,7 +190,7 @@ any live phase   --close, cancel and drain--> closed
 
 **Assumptions**
 - A successful host probe supplies a supported page size and positive device limits.
-- `inkling2_loop` layer geometry (`24` physical -> `48` executed, `40` SWA + `8` global) is invariant across `Majorana-1`, `Majorana-1S`, and `Inkling-2-Mini Q4_K_M`.
+- `inkling2_loop` layer geometry (`24` physical -> `48` executed, `40` SWA + `8` global) is invariant across `Majorana-1`, `Majorana-1S`, `Inkling-2-Mini Q4_K_M` and `Neutrino-2`.
 
 **Decisions**
 - *Typed ID prefixes.* **Five stable 3-letter prefixes (`dev_`, `bud_`, `mdl_`, `tok_`, `ses_`) paired with UUIDv7.** Prevents cross-entity ID swaps and provides time-ordered diagnostics.

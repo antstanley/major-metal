@@ -2,7 +2,11 @@
 mod catalog;
 mod download;
 
-use crate::{Result, server_config};
+use crate::{
+    Result, server_config,
+    source::{VOCABULARY_FILE, VOCABULARY_HINT},
+};
+use catalog::{LOCAL_CHOICE, SETTINGS_CHOICE};
 use major_metal_core::{KvMode, Tokens, limits::*};
 use major_metal_runtime::KvCacheConfig;
 use std::{
@@ -117,8 +121,8 @@ fn regular_file(path: &Path) -> Result<bool> {
 }
 
 fn local_model(home: &Path, dir: &Path) -> Result<PathBuf> {
-    let default = dir.join(catalog::MODELS[0].file);
-    let input = ask(&format!("GGUF path [{}]", default.display()))?;
+    let default = dir.join(catalog::MODELS[0].weights().name);
+    let input = ask(&format!("Model path [{}]", default.display()))?;
     let path = if input.is_empty() {
         fs::create_dir_all(dir)?;
         default
@@ -129,30 +133,51 @@ fn local_model(home: &Path, dir: &Path) -> Result<PathBuf> {
     };
     match fs::metadata(&path) {
         Ok(meta) if meta.is_file() => {}
-        Ok(_) => return Err("Choose a regular GGUF file.".into()),
+        Ok(_) => return Err("Choose a regular model file.".into()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            println!("Before starting, place your GGUF at {}", path.display());
+            println!("Before starting, place your model at {}", path.display());
         }
         Err(e) => return Err(e.into()),
     }
+    let separate = path.extension().is_some_and(|x| x == "weights");
+    if separate && !path.with_file_name(VOCABULARY_FILE).try_exists()? {
+        println!("{VOCABULARY_HINT}");
+    }
     Ok(path)
+}
+
+/// Show the terms of a restricted model. The default answer declines them.
+fn accept(model: &catalog::Model) -> Result<bool> {
+    let Some(terms) = model.terms else {
+        return Ok(true);
+    };
+    println!("{terms}");
+    confirm("Do you accept this license and want to download the model?")
 }
 
 fn choose_model(home: &Path, settings: &mut Settings) -> Result<PathBuf> {
     let dir = home.join(".local/share/major-metal/models");
     let mut estimates = catalog::menu(settings.cache, settings.lanes)?;
+    let prompt = format!(
+        "Choose a download (1-{}), local file ({LOCAL_CHOICE}) or new settings \
+         ({SETTINGS_CHOICE}) [{LOCAL_CHOICE}]",
+        LOCAL_CHOICE - 1
+    );
     for _ in 0..ATTEMPTS {
-        let choice = ask("Choose a download (1-3), local file (4) or new settings (5) [4]")?;
-        let index = match choice.as_str() {
-            "1" => 0,
-            "2" => 1,
-            "3" => 2,
-            "4" | "" => return local_model(home, &dir),
-            "5" => {
+        let input = ask(&prompt)?;
+        let choice = if input.is_empty() {
+            LOCAL_CHOICE
+        } else {
+            input.parse().unwrap_or(0)
+        };
+        let index = match choice {
+            LOCAL_CHOICE => return local_model(home, &dir),
+            SETTINGS_CHOICE => {
                 *settings = Settings::prompt()?;
                 estimates = catalog::menu(settings.cache, settings.lanes)?;
                 continue;
             }
+            1..LOCAL_CHOICE => choice - 1,
             _ => continue,
         };
         if estimates[index].fits() == Some(false)
@@ -160,7 +185,10 @@ fn choose_model(home: &Path, settings: &mut Settings) -> Result<PathBuf> {
         {
             continue;
         }
-        return download::install(&dir, &catalog::MODELS[index]);
+        let model = &catalog::MODELS[index];
+        if let Some(path) = download::install(&dir, model, || accept(model))? {
+            return Ok(path);
+        }
     }
     Err("Too many invalid answers.".into())
 }
@@ -256,7 +284,7 @@ pub fn run(config: Option<PathBuf>) -> Result<()> {
     let mut settings = Settings::prompt()?;
     let model = choose_model(&home, &mut settings)?;
     if same_path(&path, &model)? {
-        return Err("Choose separate paths for the config and GGUF.".into());
+        return Err("Choose separate paths for the config and model.".into());
     }
     let doc = settings.document(&model)?;
     let dir = path

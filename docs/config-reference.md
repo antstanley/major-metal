@@ -69,12 +69,12 @@ To run uncompressed FP16 when your default config sets `kv4 = true`, either crea
 
 | Key | TOML Type | Default | Valid Values & Rules | CLI Flag |
 | --- | --- | --- | --- | --- |
-| `model` | String (path) | *(required)* | Path to a GGUF v3 file on a writable APFS drive. | `-m`, `--model` |
+| `model` | String (path) | *(required)* | Path to a GGUF v3 file or to `neutrino-2-mac.weights`, on a writable APFS drive. Neutrino-2 also needs `tokenizer.json` in the same directory. | `-m`, `--model` |
 | `context` | Integer | `1024` | `1..=1048576` tokens. For `serve`, includes prompt + reply + any `ikv` prefix. For `serve-pool`, limits live tokens. | `-c`, `--context` |
 | `kv4` | Boolean | `false` | Enables 4-bit compressed KV cache (`WHT-KV4`). Conflicts with `kv8` and `kv_disk_spill`. | `--kv4` |
 | `kv8` | Boolean | `false` | Enables 8-bit compressed KV cache. Conflicts with `kv4` and `kv_disk_spill`. | `--kv8` |
 | `kv_disk_spill` | Boolean | `false` | Spills complete FP16 global pages to a lane-private temp file. **Requires** `sparse = true`. Conflicts with `kv4`, `kv8`, and `ikv`. | `--kv-disk-spill` |
-| `ikv` | String (path) | *(unset)* | Path to one verified `.ikv` prefix cartridge matching the same GGUF and KV mode. Conflicts with `kv_disk_spill`. | `--ikv` |
+| `ikv` | String (path) | *(unset)* | Path to one verified `.ikv` prefix cartridge matching the same model files and KV mode. Conflicts with `kv_disk_spill`. | `--ikv` |
 
 ### Sparse Attention (`serve` and `serve-pool`)
 

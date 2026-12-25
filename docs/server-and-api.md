@@ -99,7 +99,7 @@ curl -fsS http://127.0.0.1:8080/health
 
 ### `GET /info`
 
-Inspect your Apple Silicon GPU name, active Metal tier (`metal3_simdgroup` or `metal4_tensor_ops`), loaded model ID, weight format (`trellis` or `block_quant`), wired memory cap, and remaining headroom:
+Inspect your Apple Silicon GPU name, active Metal tier (`metal3_simdgroup` or `metal4_tensor_ops`), loaded model ID, weight format (`trellis`, `block_quant` or `fv51`), wired memory cap, and remaining headroom:
 
 ```sh
 curl -fsS http://127.0.0.1:8080/info
@@ -139,7 +139,7 @@ Rules shared by all `POST` endpoints:
 
 ### `POST /v1/chat/completions`
 
-OpenAI-compatible chat endpoint supporting SSE streaming and function tool calling.
+OpenAI-compatible chat endpoint supporting SSE streaming and function tool calling. It always uses the default [reasoning effort](cli-reference.md#reasoning-effort) of the loaded model. Neutrino-2 also receives [its identity](cli-reference.md#reasoning-effort) before your first system message.
 
 | Field | Required | Default | Description |
 | --- | --- | --- | --- |
@@ -221,7 +221,7 @@ Native endpoint that returns `text`, a separate `thinking` trace, and timing met
 | `temperature` | Yes | — | Sampling temperature (`>= 0.0`). |
 | `top_p` | No | `1.0` | Nucleus sampling threshold (`(0.0, 1.0]`). |
 | `top_k` | No | `0` | Top-K candidate cutoff (`0..=1024`; `0` disables). |
-| `effort` | No | `"high"` | Inkling reasoning effort (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`). |
+| `effort` | No | `"medium"` for Neutrino-2, `"high"` for other models | [Reasoning effort](cli-reference.md#reasoning-effort) (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, or `"xhigh"`). |
 | `use_prefix` | No | `true` | Uses the mounted `--ikv` or routed `serve-pool` prefix when `true`. |
 | `stream` | No | `false` | When `true`, streams SSE `data: {...}` events for `thinking`, `text`, and final telemetry, ending with `data: [DONE]`. |
 

@@ -1,6 +1,7 @@
 use crate::{Error, Result, Tokenizer, Utf8Stream};
 use major_metal_core::{ChatTurn, FunctionCall, Role, limits::*, replies};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 const MODEL: &str = "<|message_model|>";
 const SYSTEM: &str = "<|message_system|>";
@@ -9,15 +10,15 @@ const THINKING: &str = "<|content_thinking|>";
 const CALL: &str = "<|content_invoke_tool_json|>";
 const END: &str = "<|end_message|>";
 const EOS: &str = "<|content_model_end_sampling|>";
+const NEUTRINO_IDENTITY: &str = "You are Neutrino-2, an AI assistant by Fermion Research.";
 
 /// Model effort setting. String literals avoid locale and float formatting drift.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effort {
     None,
     Minimal,
     Low,
     Medium,
-    #[default]
     High,
     Xhigh,
 }
@@ -35,16 +36,43 @@ impl std::str::FromStr for Effort {
         }
     }
 }
-impl Effort {
-    fn level(self) -> &'static str {
+/// Published chat template of the loaded model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatProfile {
+    Inkling,
+    Neutrino2,
+}
+impl ChatProfile {
+    /// Effort used when the caller does not choose one.
+    #[must_use]
+    pub fn default_effort(self) -> Effort {
         match self {
-            Self::None => "0",
-            Self::Minimal => "0.1",
-            Self::Low => "0.2",
-            Self::Medium => "0.7",
-            Self::High => "0.9",
-            Self::Xhigh => "0.99",
+            Self::Inkling => Effort::High,
+            Self::Neutrino2 => Effort::Medium,
         }
+    }
+    fn level(self, effort: Effort) -> &'static str {
+        match (effort, self) {
+            (Effort::None, Self::Inkling | Self::Neutrino2) => "0",
+            (Effort::Minimal, Self::Inkling | Self::Neutrino2) => "0.1",
+            (Effort::Low, Self::Inkling | Self::Neutrino2) => "0.2",
+            (Effort::Medium, Self::Inkling) => "0.7",
+            (Effort::Medium, Self::Neutrino2) => "0.45",
+            (Effort::High, Self::Inkling) => "0.9",
+            (Effort::High, Self::Neutrino2) => "0.8",
+            (Effort::Xhigh, Self::Inkling) => "0.99",
+            (Effort::Xhigh, Self::Neutrino2) => "0.95",
+        }
+    }
+}
+/// Name the model in the first system frame, unless the caller already does.
+fn identified(content: &str) -> Cow<'_, str> {
+    if content.trim().is_empty() {
+        Cow::Borrowed(NEUTRINO_IDENTITY)
+    } else if content.to_lowercase().contains("neutrino") {
+        Cow::Borrowed(content)
+    } else {
+        Cow::Owned(format!("{NEUTRINO_IDENTITY}\n\n{content}"))
     }
 }
 /// Function schema, never executed by the engine.
@@ -124,7 +152,25 @@ impl Writer<'_> {
             SYSTEM,
             "",
             TEXT,
-            &format!("Thinking effort level: {}", level.level()),
+            &format!("Thinking effort level: {}", self.tok.profile.level(level)),
+        )
+    }
+    fn declare(&mut self, tools: &[Tool]) -> Result<()> {
+        let mut specs = Vec::with_capacity(tools.len());
+        for tool in tools {
+            if !valid_name(&tool.name) || !tool.parameters.is_object() {
+                return Err(Error::Tool);
+            }
+            specs.push(json!({"type":"function","description":tool.description,
+      "name":tool.name,"parameters":tool.parameters}));
+        }
+        assert!(!specs.is_empty());
+        assert!(specs.len() <= HTTP_TOOL_COUNT_MAX as usize);
+        self.frame(
+            SYSTEM,
+            "tool_declare",
+            "<|content_xml|>",
+            &Value::Array(specs).to_string(),
         )
     }
     fn assistant(
@@ -149,6 +195,11 @@ impl Writer<'_> {
 }
 
 impl Tokenizer {
+    /// Effort used when the caller does not choose one.
+    #[must_use]
+    pub fn default_effort(&self) -> Effort {
+        self.profile.default_effort()
+    }
     /// Encode complete turns with trusted control IDs. User text cannot inject delimiters.
     pub fn chat(&self, turns: &[ChatTurn], effort: Effort, tools: &[Tool]) -> Result<Vec<u32>> {
         let cap = usize::try_from(CLI_PROMPT_FILE_BYTES_MAX).unwrap_or(usize::MAX);
@@ -172,20 +223,12 @@ impl Tokenizer {
             max_tokens,
         };
         if !tools.is_empty() {
-            let mut specs = Vec::new();
-            for tool in tools {
-                if !valid_name(&tool.name) || !tool.parameters.is_object() {
-                    return Err(Error::Tool);
-                }
-                specs.push(json!({"type":"function","description":tool.description,
-      "name":tool.name,"parameters":tool.parameters}));
-            }
-            w.frame(
-                SYSTEM,
-                "tool_declare",
-                "<|content_xml|>",
-                &Value::Array(specs).to_string(),
-            )?;
+            w.declare(tools)?;
+        }
+        let neutrino = self.profile == ChatProfile::Neutrino2;
+        let mut unnamed = neutrino;
+        if neutrino && !turns.iter().any(|t| t.role == Role::System) {
+            w.frame(SYSTEM, "", TEXT, NEUTRINO_IDENTITY)?;
         }
         let mut pending = true;
         for t in turns {
@@ -194,6 +237,9 @@ impl Tokenizer {
                 pending = false;
             }
             match &t.role {
+                Role::System if std::mem::take(&mut unnamed) => {
+                    w.frame(SYSTEM, "", TEXT, &identified(&t.content))?;
+                }
                 Role::System => w.frame(SYSTEM, "", TEXT, &t.content)?,
                 Role::User => w.frame("<|message_user|>", "", TEXT, &t.content)?,
                 Role::Assistant {
@@ -210,6 +256,12 @@ impl Tokenizer {
         }
         if pending {
             w.effort(effort)?;
+        }
+        let answered = matches!(turns.last(), Some(t) if matches!(t.role, Role::Assistant { .. }));
+        if neutrino && effort == Effort::None && !answered {
+            // Open the answer frame, so that the model cannot start with a thinking frame.
+            w.push_control(MODEL)?;
+            w.push_control(TEXT)?;
         }
         assert!(!w.ids.is_empty());
         assert!(w.ids.len() <= max_tokens);
@@ -556,7 +608,7 @@ mod tests {
         }
     }
 
-    fn build_tokenizer() -> Tokenizer {
+    fn build_tokenizer(profile: ChatProfile) -> Tokenizer {
         let mut next = 256u32;
         let mut tokens = Vec::with_capacity(270);
         for b in 0..=u8::MAX {
@@ -586,7 +638,7 @@ mod tests {
         for c in controls {
             tokens.push(c.to_string());
         }
-        Tokenizer::from_gguf(&TokenizerData {
+        let data = TokenizerData {
             tokens: tokens.iter().map(String::as_str).collect(),
             merges: vec![],
             vocab: TokenizerVocab {
@@ -599,11 +651,13 @@ mod tests {
                 think_start_token_id: 262,
                 think_end_token_id: 265,
             },
-        })
-        .unwrap()
+        };
+        Tokenizer::build(&data, profile, false).unwrap()
     }
 
-    static TOK: LazyLock<Tokenizer> = LazyLock::new(build_tokenizer);
+    static TOK: LazyLock<Tokenizer> = LazyLock::new(|| build_tokenizer(ChatProfile::Inkling));
+    static NEUTRINO: LazyLock<Tokenizer> =
+        LazyLock::new(|| build_tokenizer(ChatProfile::Neutrino2));
 
     fn stream_decode(ids: &[u32], prefix: &str, allow_truncated: bool) -> Result<Reply> {
         let mut dec = FrameDecoder::new(&TOK, prefix, allow_truncated)?;
@@ -750,5 +804,123 @@ mod tests {
                 .err(),
             Some(Error::Limit)
         );
+    }
+
+    fn turn(role: Role, content: &str) -> ChatTurn {
+        ChatTurn {
+            role,
+            content: content.into(),
+        }
+    }
+    fn assistant() -> Role {
+        Role::Assistant {
+            thinking: None,
+            tool_calls: vec![],
+        }
+    }
+    fn render(tok: &Tokenizer, turns: &[ChatTurn], effort: Effort, tools: &[Tool]) -> String {
+        tok.decode(&tok.chat(turns, effort, tools).unwrap())
+            .unwrap()
+    }
+    fn system(text: &str) -> String {
+        format!("<|message_system|><|content_text|>{text}<|end_message|>")
+    }
+
+    #[test]
+    fn profiles_publish_their_own_effort() {
+        assert_eq!(TOK.default_effort(), Effort::High);
+        assert_eq!(NEUTRINO.default_effort(), Effort::Medium);
+        for (effort, inkling, neutrino) in [
+            (Effort::None, "0", "0"),
+            (Effort::Minimal, "0.1", "0.1"),
+            (Effort::Low, "0.2", "0.2"),
+            (Effort::Medium, "0.7", "0.45"),
+            (Effort::High, "0.9", "0.8"),
+            (Effort::Xhigh, "0.99", "0.95"),
+        ] {
+            assert_eq!(ChatProfile::Inkling.level(effort), inkling);
+            assert_eq!(ChatProfile::Neutrino2.level(effort), neutrino);
+        }
+    }
+    #[test]
+    fn neutrino_names_itself_in_the_first_system_frame() {
+        let level = system("Thinking effort level: 0.45");
+        let user = "<|message_user|><|content_text|>hi<|end_message|>";
+        let id = NEUTRINO_IDENTITY;
+        let say = |systems: &[&str]| {
+            let mut turns: Vec<_> = systems.iter().map(|s| turn(Role::System, s)).collect();
+            turns.push(turn(Role::User, "hi"));
+            render(&NEUTRINO, &turns, Effort::Medium, &[])
+        };
+        assert_eq!(say(&[]), format!("{}{level}{user}", system(id)));
+        assert_eq!(say(&[" \n"]), format!("{}{level}{user}", system(id)));
+        let named = system("You are NEUTRINO.");
+        assert_eq!(say(&["You are NEUTRINO."]), format!("{named}{level}{user}"));
+        let both = system(&format!("{id}\n\n Be brief. "));
+        assert_eq!(say(&[" Be brief. "]), format!("{both}{level}{user}"));
+        let second = system("Second.");
+        let expected = format!("{both}{second}{level}{user}");
+        assert_eq!(say(&[" Be brief. ", "Second."]), expected);
+        // The other profile leaves the same turns alone.
+        let turns = [turn(Role::System, " "), turn(Role::User, "hi")];
+        let plain = format!(
+            "{}{}{user}",
+            system(" "),
+            system("Thinking effort level: 0.9")
+        );
+        assert_eq!(render(&TOK, &turns, Effort::High, &[]), plain);
+    }
+    #[test]
+    fn neutrino_identity_follows_the_tool_declaration() {
+        let tools = [Tool {
+            name: "look".into(),
+            description: String::new(),
+            parameters: json!({}),
+        }];
+        let text = render(&NEUTRINO, &[turn(Role::User, "hi")], Effort::High, &tools);
+        let declared = concat!(
+            "<|message_system|>tool_declare<|content_xml|>",
+            r#"[{"description":"","name":"look","parameters":{},"type":"function"}]"#,
+            "<|end_message|>"
+        );
+        let rest = format!(
+            "{declared}{}{}",
+            system(NEUTRINO_IDENTITY),
+            system("Thinking effort level: 0.8")
+        );
+        assert!(text.starts_with(&rest), "{text}");
+    }
+    #[test]
+    fn neutrino_opens_the_answer_when_thinking_is_off() {
+        let open = "<|message_model|><|content_text|>";
+        let ask = [turn(Role::User, "hi")];
+        assert!(render(&NEUTRINO, &ask, Effort::None, &[]).ends_with(open));
+        assert!(!render(&NEUTRINO, &ask, Effort::Minimal, &[]).ends_with(open));
+        assert!(!render(&TOK, &ask, Effort::None, &[]).ends_with(open));
+        let only = [turn(Role::System, "x")];
+        assert!(render(&NEUTRINO, &only, Effort::None, &[]).ends_with(open));
+        let done = [turn(Role::User, "hi"), turn(assistant(), "yo")];
+        assert!(render(&NEUTRINO, &done, Effort::None, &[]).ends_with(EOS));
+        let call = FunctionCall {
+            id: "c".into(),
+            name: "look".into(),
+            arguments: "{}".into(),
+        };
+        let used = Role::Assistant {
+            thinking: None,
+            tool_calls: vec![call],
+        };
+        let tool = Role::Tool {
+            tool_call_id: "c".into(),
+        };
+        let turns = [turn(Role::User, "hi"), turn(used, ""), turn(tool, "ok")];
+        assert!(render(&NEUTRINO, &turns, Effort::None, &[]).ends_with(open));
+        // The opening counts against the caller's limit.
+        let full = NEUTRINO.chat(&ask, Effort::None, &[]).unwrap().len();
+        let short = NEUTRINO.chat_bounded(&ask, Effort::None, &[], full - 1);
+        assert_eq!(short, Err(Error::Limit));
+        // Leading plain tokens decode as answer text.
+        let reply = Reply::parse(&NEUTRINO, &NEUTRINO.encode("fine").unwrap()).unwrap();
+        assert_eq!((reply.text.as_str(), reply.thinking.as_str()), ("fine", ""));
     }
 }

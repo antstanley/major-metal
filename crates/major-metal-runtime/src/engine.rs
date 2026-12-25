@@ -216,16 +216,7 @@ impl Commands<'_> {
             self.quant_resolved(lw.ffn_gate_inp.as_ref().ok_or(Error::Missing)?, x, x, 1)?;
         let bias = lw.exp_probs_b.as_ref().ok_or(Error::Missing)?.clone();
         let ids = self.op("k_situ_moe_route", args(), &[logits, bias])?;
-        let height = if self.model.manifest.weight_family == WeightFamily::Trellis {
-            16
-        } else {
-            8
-        };
-        let copies = self.op(
-            "k_expand",
-            Args { height, ..args() },
-            std::slice::from_ref(x),
-        )?;
+        let copies = self.expert_inputs(x, 1)?;
         let gate = self.project_resolved(
             lw.ffn_gate_up_exps.as_ref().ok_or(Error::Missing)?,
             &copies,
@@ -306,6 +297,7 @@ impl Commands<'_> {
                 parts.push(head[2].clone());
                 self.op("k_trellis_head_gather", args(), &parts)
             }
+            WeightFamily::Fv51 => self.fv51_head(&x),
         }
     }
     fn record(
@@ -325,6 +317,7 @@ impl Commands<'_> {
                 let token = self.upload(&id.to_le_bytes())?;
                 self.embed(&token)?
             }
+            WeightFamily::Fv51 => self.fv51_embed(&[id])?,
         };
         let emb_norm = self
             .model

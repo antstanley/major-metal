@@ -49,13 +49,13 @@ A **KV cache** stores the model's key/value memory of earlier tokens so the GPU 
 
 | Flag | Type / Range | Default | Details & Conflicts |
 | --- | --- | --- | --- |
-| `-m`, `--model <MODEL>` | Path | *(required)* | Path to a GGUF v3 model file on a writable APFS drive. `serve` and `serve-pool` can read this from a config file instead. |
+| `-m`, `--model <MODEL>` | Path | *(required)* | Path to a GGUF v3 model file or to `neutrino-2-mac.weights`, on a writable APFS drive. Keep `tokenizer.json` in the same directory as `neutrino-2-mac.weights`. `serve` and `serve-pool` can read this from a config file instead. |
 | `-c`, `--context <CONTEXT>` | Integer `1..=1048576` | `1024` | Maximum token budget. For `serve` and CLI commands, this covers your prompt, generated reply, and any mounted `--ikv` prefix. For `serve-pool`, `-c` limits live tokens while `--max-active-tokens` bounds live + routed prefix tokens. |
 | `--kv4` | Switch | `false` | Uses 4-bit compressed KV cache (`WHT-KV4`, ~4× smaller than FP16). Conflicts with `--kv8` and `--kv-disk-spill`. |
 | `--kv8` | Switch | `false` | Uses 8-bit compressed KV cache (~2× smaller than FP16). Conflicts with `--kv4` and `--kv-disk-spill`. |
 | *(neither `--kv4` nor `--kv8`)* | — | FP16 | Uses uncompressed 16-bit floating-point KV cache. |
 | `--kv-disk-spill` | Switch | `false` | Moves completed FP16 global pages into a private temporary file on disk (~32 KiB per token per lane). **Requires** `--sparse`. **Conflicts with** `--kv4`, `--kv8`, and `--ikv`. |
-| `--ikv <IKV>` | Path | *(none)* | Mounts one precomputed `.ikv` prefix cartridge created with the exact same GGUF model and KV mode. Conflicts with `--kv-disk-spill`. |
+| `--ikv <IKV>` | Path | *(none)* | Mounts one precomputed `.ikv` prefix cartridge created with the exact same model files and KV mode. Conflicts with `--kv-disk-spill`. |
 
 ### Sparse Attention Options
 Accepted by: `run`, `chat`, `bench`, `pack`, `check`, `serve`, `serve-pool`.
@@ -125,6 +125,17 @@ major-metal init [--config <FILE>]
 | --- | --- | --- |
 | `--config <FILE>` | `~/.config/major-metal/config.toml` | Saves settings to `FILE` instead of the default user config. Prompts before replacing an existing file. |
 
+The menu has these choices:
+
+| Choice | What It Does |
+| --- | --- |
+| `1`–`3` | Downloads and verifies a GGUF model. |
+| `4` | Downloads and verifies both Neutrino-2 files. You must accept the license terms first. The default answer is no. |
+| `5` *(default)* | Uses a local GGUF or `neutrino-2-mac.weights`, or skips the download. |
+| `6` | Changes the settings and recalculates the memory estimates. |
+
+`init` marks the largest model that fits as `Recommended`. It never recommends a model with license terms. If a Neutrino-2 download stops, run `init` again. It keeps the file that it already verified and fetches the other one.
+
 **Examples:**
 
 ```sh
@@ -185,7 +196,7 @@ major-metal run -m <MODEL> (-p <PROMPT> | -f <FILE>) [MODEL/SPARSE/SAMPLING OPTI
 
 | Additional Flag | Values | Default | What It Does |
 | --- | --- | --- | --- |
-| `--effort <LEVEL>` | `none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` | *(unset)* | Formats your prompt as an Inkling chat turn with the chosen reasoning effort. Omit `--effort` for raw text continuation. |
+| `--effort <LEVEL>` | `none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` | *(unset)* | Formats your prompt as a chat turn with the chosen [reasoning effort](#reasoning-effort). Omit `--effort` for raw text continuation. |
 
 **Examples:**
 
@@ -211,7 +222,7 @@ major-metal chat -m <MODEL> [MODEL/SPARSE/SAMPLING OPTIONS] [--system <TEXT>] [-
 | --- | --- | --- | --- |
 | `--system <TEXT>` | UTF-8 text | *(none)* | Sets a system instruction at the start of the chat. |
 | `--hide-thinking` | Switch | `false` | Hides the model's reasoning trace and prints only the final reply. |
-| `--effort <LEVEL>` | `none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` | `high` | Sets the model's reasoning effort level. |
+| `--effort <LEVEL>` | `none` \| `minimal` \| `low` \| `medium` \| `high` \| `xhigh` | `medium` for Neutrino-2, `high` for other models | Sets the model's [reasoning effort](#reasoning-effort) level. |
 
 Type `/exit` on a new line (or press **Ctrl-D**) to quit.
 
@@ -356,7 +367,7 @@ mm pack -m "$MODEL" -c 512 --kv4 -f notes/survey.md -o chunks/survey.ikv
 
 ### `check`
 
-Compare teacher-forced Metal logits against a reference CPU dump to verify numerical accuracy.
+Compare teacher-forced Metal logits against a reference CPU dump to verify numerical accuracy. `check` works with GGUF models only, because Neutrino-2 has no reference engine.
 
 ```sh
 major-metal check -m <MODEL> --ref <REFERENCE> [MODEL/SPARSE OPTIONS] [--max-kl <FLOAT>]
@@ -371,6 +382,26 @@ See [Validation & Parity](validation.md) for instructions on producing reference
 
 ---
 
+## Reasoning Effort
+
+The effort level tells the model how much to reason before it answers. Each model family has its own scale:
+
+| Level | Value sent to Inkling and Majorana | Value sent to Neutrino-2 |
+| --- | ---: | ---: |
+| `none` | 0 | 0 |
+| `minimal` | 0.1 | 0.1 |
+| `low` | 0.2 | 0.2 |
+| `medium` | 0.7 | 0.45 *(default)* |
+| `high` | 0.9 *(default)* | 0.8 |
+| `xhigh` | 0.99 | 0.95 |
+
+Neutrino-2 also has these chat rules:
+
+- **Identity:** `major-metal` tells the model that it is Neutrino-2, as its publisher's template does. Your first system message follows that sentence. If your message already contains the word "Neutrino", it is sent unchanged.
+- **No reasoning:** With `none`, the reply starts directly with the answer.
+
+---
+
 ## CLI Error Codes
 
 When a CLI command fails, `major-metal` prints a JSON error object with a stable `code` and a safe `message`:
@@ -380,9 +411,9 @@ When a CLI command fails, `major-metal` prints a JSON error object with a stable
 | `memory_budget` | The model, KV cache, and scratch buffers exceed your Mac's GPU memory limit. | Enable `--kv4`, lower `-c`, lower `--lanes`, or switch to a smaller model. |
 | `mapping_failed` | The file is missing, empty, or on a drive that does not support APFS copy-on-write cloning. | Check the file path and move the file onto a writable APFS drive. |
 | `context_limit` | Your prompt, requested `-n`, and any mounted prefix exceed `-c`. | Increase `-c` (or `--max-active-tokens`) or shorten the prompt. |
-| `invalid_argument` | Two flags conflict, a number is out of range, or a TOML config entry is invalid. | Check the error message against the tables above or run `mm <cmd> --help`. |
-| `invalid_format` | A GGUF, `.ikv`, or `.idx` file is corrupt, unsupported, or built for a different model/KV mode. | Re-verify the model or rebuild the `.ikv` / `.idx` with the matching model and KV flags. |
-| `invalid_text` | Input is invalid UTF-8, exceeds tokenizer limits, or has an invalid chat/tool structure. | Save input as valid UTF-8 and check message/tool fields. |
+| `invalid_argument` | Two flags conflict, a number is out of range, a TOML config entry is invalid, or `tokenizer.json` is missing beside the Neutrino-2 weights. | Check the error message against the tables above or run `mm <cmd> --help`. |
+| `invalid_format` | A model, `.ikv`, or `.idx` file is corrupt, unsupported, or built for a different model/KV mode. | Re-verify the model. For Neutrino-2, use `neutrino-2-mac.weights`, not the server file. Rebuild the `.ikv` / `.idx` with the matching model and KV flags. |
+| `invalid_text` | `tokenizer.json` is not the published file, or input is invalid UTF-8, exceeds tokenizer limits, or has an invalid chat/tool structure. | Save input as valid UTF-8 and check message/tool fields. |
 | `metal_compile` | Runtime Metal shader compilation failed. | Retry with `MAJOR_METAL_TIER=metal3`. |
 | `capacity` | GPU allocation or concurrency capacity is temporarily full. | Retry shortly or lower `--lanes`. |
 | `io_error` | File or network I/O failed (details redacted to `ErrorKind`). | Check file permissions, disk space, and bind port availability. |

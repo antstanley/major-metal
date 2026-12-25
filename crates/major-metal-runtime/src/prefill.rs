@@ -372,20 +372,7 @@ impl Commands<'_> {
             },
             &[logits, bias],
         )?;
-        let height = if self.model.manifest.weight_family == WeightFamily::Trellis {
-            16
-        } else {
-            8
-        };
-        let stacked = self.op(
-            "k_expand",
-            Args {
-                height,
-                batch: count,
-                ..one()
-            },
-            &[x_norm],
-        )?;
+        let stacked = self.expert_inputs(&x_norm, count)?;
         let mut ids = Vec::with_capacity(b.h.len());
         for i in 0..b.h.len() {
             ids.push(region(&routes, i as u64 * 64, 32)?);
@@ -479,6 +466,7 @@ impl Commands<'_> {
                 let ids = self.upload_u32s(tokens)?;
                 self.embed_many(&ids, u32::try_from(n)?)?
             }
+            WeightFamily::Fv51 => self.fv51_embed(tokens)?,
         };
         let emb_norm = self
             .model

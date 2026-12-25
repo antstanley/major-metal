@@ -16,6 +16,24 @@ const FNV_PRIME: u64 = 1099511628211;
 pub fn digest(bytes: &[u8]) -> [u8; 32] {
     *blake3::hash(bytes).as_bytes()
 }
+/// Domain label of a fingerprint that covers two files.
+const PAIR_LABEL: &[u8; 19] = b"major-metal/fv51/1\0";
+/// Identify the vocabulary and weights of a model. A GGUF holds both, so its own digest is
+/// enough. Otherwise `vocabulary` is the digest of the separate vocabulary file.
+#[must_use]
+pub fn source_digest(weights: &[u8], vocabulary: Option<&[u8; 32]>) -> [u8; 32] {
+    let weights = digest(weights);
+    let Some(vocabulary) = vocabulary else {
+        return weights;
+    };
+    let mut pair = [0; 83];
+    pair[..19].copy_from_slice(PAIR_LABEL);
+    pair[19..51].copy_from_slice(&weights);
+    pair[51..].copy_from_slice(vocabulary);
+    assert_eq!(pair[18], 0);
+    assert_ne!(weights, [0; 32]);
+    digest(&pair)
+}
 fn fnv(mut state: u64, bytes: &[u8]) -> u64 {
     for &x in bytes {
         state = (state ^ u64::from(x)).wrapping_mul(FNV_PRIME)
@@ -383,5 +401,23 @@ impl IkvVerifier {
         assert!(self.at > IKV_HEADER_BYTES);
         assert_eq!(self.hash, self.layout.header.content_hash_u64);
         Ok((self.layout, hash))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_digest_covers_a_separate_vocabulary() {
+        assert_eq!(source_digest(b"weights", None), digest(b"weights"));
+        let (a, b) = (digest(b"vocabulary"), digest(b"other"));
+        let pair = source_digest(b"weights", Some(&a));
+        assert_ne!(pair, digest(b"weights"));
+        assert_ne!(pair, source_digest(b"weights", Some(&b)));
+        assert_ne!(pair, source_digest(b"changed", Some(&a)));
+        let joined = [PAIR_LABEL.as_slice(), &digest(b"weights"), &a].concat();
+        assert_eq!(joined.len(), 83);
+        assert_eq!(pair, digest(&joined));
     }
 }

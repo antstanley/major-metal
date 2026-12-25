@@ -1,4 +1,4 @@
-use crate::{Directory, Error, Gguf, Result};
+use crate::{Directory, Error, Fv51, Gguf, Result};
 use major_metal_core::{abi::*, limits::*, ports::*, *};
 use std::sync::Arc;
 
@@ -31,6 +31,7 @@ pub(crate) struct TrellisWeight {
 pub(crate) enum ProjWeight {
     Trellis(Box<TrellisWeight>),
     Quant(QuantWeight),
+    Fv51(Box<crate::fv51_ops::Fv51Weight>),
 }
 
 #[derive(Default)]
@@ -71,23 +72,25 @@ pub(crate) struct ResolvedWeights {
     pub output_quant: Option<QuantWeight>,
     pub output_trellis_groups: [Option<TrellisWeight>; 3],
     pub output_trellis_head: Option<[BufferBinding; 3]>,
+    pub fv51: Option<crate::fv51_ops::Fv51Globals>,
 }
 
 impl ResolvedWeights {
     fn resolve(model: &Weights) -> Self {
-        let proj = |stem: &str| match model.manifest.weight_family {
-            WeightFamily::Trellis => model
-                .resolve_trellis(stem, None)
-                .ok()
-                .map(|w| ProjWeight::Trellis(Box::new(w))),
-            WeightFamily::BlockQuant => model
-                .resolve_quant(&format!("{stem}.weight"))
-                .ok()
-                .map(ProjWeight::Quant),
-        };
         let mut layers = Vec::with_capacity(LAYERS as usize);
         for i in 0..LAYERS {
             let p = format!("blk.{i}");
+            let proj = |name: &str| match model.manifest.weight_family {
+                WeightFamily::Trellis => model
+                    .resolve_trellis(&format!("{p}.{name}"), None)
+                    .ok()
+                    .map(|w| ProjWeight::Trellis(Box::new(w))),
+                WeightFamily::BlockQuant => model
+                    .resolve_quant(&format!("{p}.{name}.weight"))
+                    .ok()
+                    .map(ProjWeight::Quant),
+                WeightFamily::Fv51 => model.resolve_fv51(i, name).ok(),
+            };
             let axes = ["q", "k", "v", "ffn"];
             let slots = ["down", "forget", "gain"];
             let loop_ctrl = std::array::from_fn(|a| {
@@ -119,16 +122,16 @@ impl ResolvedWeights {
                     .resolve_quant(&format!("{p}.ffn_gate_inp.weight"))
                     .ok(),
                 loop_ctrl,
-                attn_q: proj(&format!("{p}.attn_q")),
-                attn_k: proj(&format!("{p}.attn_k")),
-                attn_v: proj(&format!("{p}.attn_v")),
-                attn_gate: proj(&format!("{p}.attn_gate")),
-                attn_rel: proj(&format!("{p}.attn_rel")),
-                attn_output: proj(&format!("{p}.attn_output")),
-                attn_k_conv_proj: proj(&format!("{p}.attn_k_conv_proj")),
-                attn_v_conv_proj: proj(&format!("{p}.attn_v_conv_proj")),
-                ffn_gate_up_exps: proj(&format!("{p}.ffn_gate_up_exps")),
-                ffn_down_exps: proj(&format!("{p}.ffn_down_exps")),
+                attn_q: proj("attn_q"),
+                attn_k: proj("attn_k"),
+                attn_v: proj("attn_v"),
+                attn_gate: proj("attn_gate"),
+                attn_rel: proj("attn_rel"),
+                attn_output: proj("attn_output"),
+                attn_k_conv_proj: proj("attn_k_conv_proj"),
+                attn_v_conv_proj: proj("attn_v_conv_proj"),
+                ffn_gate_up_exps: proj("ffn_gate_up_exps"),
+                ffn_down_exps: proj("ffn_down_exps"),
             });
         }
         let token_embd_trellis = (|| -> Result<[BufferBinding; 6]> {
@@ -164,8 +167,18 @@ impl ResolvedWeights {
                 model.resolve_trellis("output", Some(2)).ok(),
             ],
             output_trellis_head,
+            fv51: model.resolve_fv51_globals().ok(),
         }
     }
+}
+
+/// State that only a model without embedded metadata has.
+pub(crate) struct Companion {
+    /// Controls that were reordered at load, and their offsets in that buffer.
+    pub converted: BufferHandle,
+    pub directory: Directory,
+    /// BLAKE3 digest of the separate vocabulary file.
+    pub vocabulary: [u8; 32],
 }
 
 /// Resident model. A mapped weight handle belongs to exactly one device.
@@ -175,6 +188,7 @@ pub struct Weights {
     pub(crate) batcher: crate::batching::Batcher,
     pub(crate) resolved: ResolvedWeights,
     file: Arc<dyn MappedFile>,
+    companion: Option<Companion>,
     source: std::sync::OnceLock<[u8; 32]>,
     submit_guard: std::sync::Mutex<()>,
     pub directory: Directory,
@@ -183,9 +197,10 @@ pub struct Weights {
 impl Weights {
     /// Fingerprint includes the tokenizer and all weights. Cache only for this immutable mapping.
     pub fn fingerprint(&self) -> [u8; 32] {
-        *self
-            .source
-            .get_or_init(|| major_metal_format::ikv::digest(self.file.as_slice()))
+        let vocabulary = self.companion.as_ref().map(|c| &c.vocabulary);
+        *self.source.get_or_init(|| {
+            major_metal_format::ikv::source_digest(self.file.as_slice(), vocabulary)
+        })
     }
     /// Bind a complete mapping. Verify that metadata was borrowed from this exact instance.
     pub fn bind(
@@ -198,21 +213,54 @@ impl Weights {
         if !span.contains(&token.as_ptr()) || model.manifest.file_size_bytes != file.len_bytes() {
             return Err(Error::Provenance);
         }
-        let mut starts: Vec<_> = model.directory.values().map(|t| t.offset).collect();
+        Self::map(gpu, file, model.directory, model.manifest, None)
+    }
+    /// Bind a Neutrino-2 mapping. `vocabulary` is the BLAKE3 digest of its `tokenizer.json`.
+    pub fn bind_fv51(
+        gpu: Arc<dyn ComputeBackend>,
+        file: Arc<dyn MappedFile>,
+        model: Fv51<'_>,
+        vocabulary: [u8; 32],
+    ) -> Result<Self> {
+        if !std::ptr::eq(model.bytes, file.as_slice())
+            || model.manifest.file_size_bytes != file.len_bytes()
+        {
+            return Err(Error::Provenance);
+        }
+        let converted = gpu.alloc_shared(Bytes(FV51_CONVERTED_BYTES))?;
+        gpu.write_shared(&converted, Bytes(0), &model.converted)?;
+        assert_eq!(model.converted.len() as u64, FV51_CONVERTED_BYTES);
+        assert_eq!(model.manifest.weight_family, WeightFamily::Fv51);
+        let companion = Companion {
+            converted,
+            directory: model.converted_directory,
+            vocabulary,
+        };
+        Self::map(gpu, file, model.directory, model.manifest, Some(companion))
+    }
+    fn map(
+        gpu: Arc<dyn ComputeBackend>,
+        file: Arc<dyn MappedFile>,
+        directory: Directory,
+        manifest: ModelManifest,
+        companion: Option<Companion>,
+    ) -> Result<Self> {
+        let mut starts: Vec<_> = directory.values().map(|t| t.offset).collect();
         starts.sort_unstable();
         let handle = gpu.wrap_mmap_tensors(file.clone(), &starts)?;
-        assert!(!model.directory.is_empty());
-        assert!(model.manifest.file_size_bytes.0 > 0);
+        assert!(!directory.is_empty());
+        assert!(manifest.file_size_bytes.0 > 0);
         let mut weights = Self {
             gpu,
             handle,
             file,
+            companion,
             batcher: Default::default(),
             resolved: ResolvedWeights::default(),
             source: Default::default(),
             submit_guard: std::sync::Mutex::new(()),
-            directory: model.directory,
-            manifest: model.manifest,
+            directory,
+            manifest,
         };
         weights.resolved = ResolvedWeights::resolve(&weights);
         assert_eq!(weights.resolved.layers.len(), LAYERS as usize);
@@ -225,14 +273,23 @@ impl Weights {
             .ok_or(Error::Missing)
     }
     pub(crate) fn tensor(&self, name: &str) -> Result<BufferBinding> {
-        let t = self.directory.get(name).ok_or(Error::Missing)?;
+        let (handle, t, limit) = self.locate(name)?;
         assert!(t.length > 0);
-        assert!(t.offset <= self.manifest.file_size_bytes.0);
+        assert!(t.offset <= limit);
         Ok(BufferBinding {
-            handle: self.handle.clone(),
+            handle: handle.clone(),
             offset_bytes: Bytes(t.offset),
             extent_bytes: Bytes(t.length),
         })
+    }
+    /// Find the buffer that holds a tensor: the file mapping or the converted controls.
+    pub(crate) fn locate(&self, name: &str) -> Result<(&BufferHandle, &crate::Tensor, u64)> {
+        if let Some(t) = self.directory.get(name) {
+            return Ok((&self.handle, t, self.manifest.file_size_bytes.0));
+        }
+        let companion = self.companion.as_ref().ok_or(Error::Missing)?;
+        let t = companion.directory.get(name).ok_or(Error::Missing)?;
+        Ok((&companion.converted, t, FV51_CONVERTED_BYTES))
     }
 }
 /// Commands share one bounded arena, one CPU upload and one uniform array.

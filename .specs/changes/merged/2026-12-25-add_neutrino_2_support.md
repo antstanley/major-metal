@@ -1,8 +1,8 @@
 # Change: Support Neutrino-2 (`fermion_v51_mac_v1` weights)
 
-**Status:** Proposed · **Date:** 2026-12-25 · **Owner:** antstanley · **Target:** crates/*, shaders/, docs/
+**Status:** Merged · **Date:** 2026-12-25 · **Merged:** 2026-12-25 · **Owner:** antstanley · **Target:** crates/*, shaders/, docs/
 
-`major-metal` will load and run [Neutrino-2](https://www.fermionresearch.com/research/neutrino-2/), Fermion Research's low-bit derivative of Inkling-2-Mini, directly from its published Apple silicon file `neutrino-2-mac.weights`. The model has the same `inkling2_loop` topology that the engine runs today, so the change adds a third weight family, `fv51`, below the existing scheduler: a container parser, five Metal kernels, a tokenizer loader for `tokenizer.json`, and the Neutrino-2 chat profile. Every existing command, KV mode, cartridge feature and server route will work with it, except `check`, which has no reference engine for this family.
+`major-metal` will load and run [Neutrino-2](https://www.fermionresearch.com/research/neutrino-2/), Fermion Research's low-bit derivative of Inkling-2-Mini, directly from its published Apple silicon file `neutrino-2-mac.weights`. The model has the same `inkling2_loop` topology that the engine runs today, so the change adds a third weight family, `fv51`, below the existing scheduler: a container parser, six Metal kernels, a tokenizer loader for `tokenizer.json`, and the Neutrino-2 chat profile. Every existing command, KV mode, cartridge feature and server route will work with it, except `check`, which has no reference engine for this family.
 
 ---
 
@@ -18,16 +18,16 @@ Conversion does not solve this. The `trellis` family has a different codebook an
 
 | Canonical page | Nature of change |
 |---|---|
-| [`00-overview.md`](../engine/specs/00-overview.md) | Add Neutrino-2 to the problem statement, scope table and assumptions |
-| [`01-domain-model.md`](../engine/specs/01-domain-model.md) | Add the `fv51` weight family to `ModelManifest`, `QuantTensorDesc`, `TokenizerVocab` and the assumptions |
-| [`02-gguf-and-tokenizer.md`](../engine/specs/02-gguf-and-tokenizer.md) | Add the `FV51MAC1` container contract, `tokenizer.json` loader, limits and chat profiles |
-| [`03-metal-trellis-runtime.md`](../engine/specs/03-metal-trellis-runtime.md) | Add the FV51 weight mathematics, payload layouts and `shaders/fv51.metal` kernels |
-| [`04-kv-sparse-and-ikv.md`](../engine/specs/04-kv-sparse-and-ikv.md) | Define the source fingerprint for a model with a separate tokenizer file |
-| [`06-cli-and-http-server.md`](../engine/specs/06-cli-and-http-server.md) | Add the catalog entry, licence confirmation, effort default and `check` behaviour |
-| [`canonical-types.schema.json`](../engine/specs/canonical-types.schema.json) | Add `fv51` to three `weight_family` enums; make `gguf_version` conditional |
-| [`engine/README.md`](../engine/README.md) | Add the FV51 container to the description of page 02 |
-| [`architecture-principles.md`](../architecture-principles.md) | Widen the `major-metal-format` role; add the model files; record how the FV51 format was derived |
-| [`development-guidelines.md`](../development-guidelines.md) | Add `FV51MAC1` and `tokenizer.json` to the disk boundary, and the FV51 rate range to the GPU boundary |
+| [`00-overview.md`](../../engine/specs/00-overview.md) | Add Neutrino-2 to the problem statement, scope table and assumptions |
+| [`01-domain-model.md`](../../engine/specs/01-domain-model.md) | Add the `fv51` weight family to `ModelManifest`, `QuantTensorDesc`, `TokenizerVocab` and the assumptions |
+| [`02-gguf-and-tokenizer.md`](../../engine/specs/02-gguf-and-tokenizer.md) | Add the `FV51MAC1` container contract, `tokenizer.json` loader, limits and chat profiles |
+| [`03-metal-trellis-runtime.md`](../../engine/specs/03-metal-trellis-runtime.md) | Add the FV51 weight mathematics, payload layouts and `shaders/fv51.metal` kernels |
+| [`04-kv-sparse-and-ikv.md`](../../engine/specs/04-kv-sparse-and-ikv.md) | Define the source fingerprint for a model with a separate tokenizer file |
+| [`06-cli-and-http-server.md`](../../engine/specs/06-cli-and-http-server.md) | Add the catalog entry, licence confirmation, effort default and `check` behaviour |
+| [`canonical-types.schema.json`](../../engine/specs/canonical-types.schema.json) | Add `fv51` to three `weight_family` enums; make `gguf_version` conditional |
+| [`engine/README.md`](../../engine/README.md) | Add the FV51 container to the description of page 02 |
+| [`architecture-principles.md`](../../architecture-principles.md) | Widen the `major-metal-format` role; add the model files; record how the FV51 format was derived |
+| [`development-guidelines.md`](../../development-guidelines.md) | Add `FV51MAC1` and `tokenizer.json` to the disk boundary, and the FV51 rate range to the GPU boundary |
 
 User documentation changes in the same pull request: `README.md`, `docs/getting-started.md`, `docs/cli-reference.md`, `docs/config-reference.md`, `docs/server-and-api.md`, `docs/memory-and-cartridges.md` and `docs/validation.md`.
 
@@ -285,9 +285,11 @@ User documentation changes in the same pull request: `README.md`, `docs/getting-
 
 > | Shader file | Kernel entry points | Purpose |
 > |---|---|---|
-> | `shaders/fv51.metal` | `k_fv51_rot`, `k_fv51_mm`, `k_fv51_moe`, `k_fv51_embed`, `k_fv51_gather` | Neutrino-2 input rotation, dense scalar and output-tail projection, routed trellis experts, tiered embedding, and output gather with softcap |
+> | `shaders/fv51.metal` | `k_fv51_rot`, `k_fv51_mm_b1`, `k_fv51_mm_tiled`, `k_fv51_moe`, `k_fv51_embed`, `k_fv51_gather` | Neutrino-2 input rotation, dense scalar and output-tail projection, routed trellis experts, tiered embedding, and output gather with softcap |
 >
-> `k_fv51_mm` and `k_fv51_moe` use one SIMD group for each output row and up to eight input rows. They decode each weight once and accumulate every input row in FP32 with the same lane and reduction order as a single row, so a projection gives bit-identical results at every batch size. A tile of more than eight rows uses more groups. The router elects one group for each eight occurrences of an expert, as in the tiled trellis kernel.
+> In `k_fv51_mm_*` and `k_fv51_moe`, one SIMD group owns a tile of 32 output rows, and each lane owns one row. This matches the payload tiling, so a group reads one contiguous range. Each lane adds its columns in ascending order in FP32. The order does not depend on the batch, so a projection gives bit-identical results at every batch size.
+>
+> `k_fv51_mm_b1` serves one input row. `k_fv51_mm_tiled` decodes each weight once for up to eight input rows, and larger batches use more groups. They are separate pipelines, because one pipeline for both cases lowers the SIMD occupancy. `k_fv51_moe` decodes each routed slot on its own. Its rate can differ between experts.
 >
 > The eight `gu` slots of a token share one rotated input, so `fv51` does not dispatch `k_expand`. Each slot writes 1152 gate values and then 1152 up values, the input layout of `k_situ`. Each `dn` slot has its own rotated input.
 >
@@ -433,7 +435,7 @@ User documentation changes in the same pull request: `README.md`, `docs/getting-
 | Format unit tests | A generated minimal container and one negative case for each row of the error table and each value check, plus a truncation property test. The converted buffer matches a hand-written transpose and tap reversal |
 | Text unit tests | `from_json` acceptance and each rejection, including a deeply nested and an oversized file; whole-piece lookup with `ignore_merges` true and false; golden token sequences for both profiles, covering no system turn, a blank one, one with and one without `NEUTRINO`, two system turns, tools, and effort `none` with each kind of last turn |
 | ABI unit tests | Footprints at, below and above each bound |
-| GPU vectors | Each `k_fv51_*` kernel against an FP64 Rust reference: scalar widths, rates 4–8, block wrap-around, all embedding tiers, shared experts, invalid IDs, and bit-identical results for batches of 1, 2, 8, 9 and 16. Low-rank and control projections are also bit-identical at 16 rows |
+| GPU vectors | Each `k_fv51_*` kernel against an FP64 Rust reference: scalar widths, rates 4–8, block wrap-around, all embedding tiers, repeated experts, invalid IDs, and bit-identical dense projections for batches of 1, 2, 8, 9 and 16. Low-rank and control projections are also bit-identical at 16 rows |
 | CLI tests | Menu numbering, licence refusal, recommendation never on Neutrino-2, two-file verification and resume, missing `tokenizer.json`, server-file message, `check` rejection with an absent reference file, cartridge rejection after a `tokenizer.json` change |
 | Live tests (`#[ignore]`) | Published file parses; `from_json` gives the vocabulary and merges of the Majorana-1S GGUF; 16-row prefill and scalar decoding give the same greedy tokens and logits within 0.05; a fixed public-domain passage of at least 512 tokens, scored with the same KV mode, has a mean negative log-likelihood within 0.15 nats per token of Majorana-1S; greedy answers to at least five factual questions listed in the test |
 
@@ -456,7 +458,7 @@ The implementing pull request performs the merge, because repository policy requ
 
 **Assumptions**
 
-- The Hugging Face repository name, the pinned revision, the licence name and its terms come from the publisher's pages and were not checked against a local copy. The implementer confirms them, and that the two SHA-256 values belong to that revision, before release.
+- The Hugging Face API reports both sizes and SHA-256 values for the pinned revision, and the licence summary follows `LICENSE.md` at that revision. This was checked on 2026-12-25.
 - The publisher keeps revision `8b242b071c7ff77d34a57c42deb4450d36ce7c27` available. A later revision with the same `format` value has the same layout.
 - `tokenizer.json` matches the Majorana-1S GGUF vocabulary and merges entry for entry. This was checked on the downloaded files.
 
@@ -465,14 +467,15 @@ The implementing pull request performs the merge, because repository policy requ
 - *Native loading.* **Read the published container instead of converting it.** No existing family can hold these codes without loss or a much larger file.
 - *Separate tokenizer file.* **Require `tokenizer.json` beside the weights.** Embedding a vocabulary would add a large file to the binary, and borrowing one from another model would hide a mismatch.
 - *Whole-piece lookup.* **Follow `ignore_merges` for `tokenizer.json` only.** The published setting asks for it. Changing the GGUF path would alter existing token sequences and needs its own check.
-- *One projection path for each kind.* **Share decoded weights across rows in FP32 instead of adding half-precision tile kernels.** Batch and scalar execution then agree exactly, and the shader stays small.
+- *FP32 projections.* **Share decoded weights across rows in FP32 instead of adding half-precision tile kernels.** Batch and scalar execution then agree exactly.
+- *Expert slots.* **Decode each slot, without grouping equal experts first.** On the M2, a version that elected one group for each expert was slower with realistic routing, because few of the 128 slots in a tile share an expert.
 - *Lookup tables.* **Read them from the user's file.** They are part of the licensed materials.
 - *Menu position.* **List Neutrino-2 last and never recommend it automatically.** Its licence limits commercial use, so the user must choose it knowingly.
 - *Catalog context.* **Keep the engine context limit.** The publisher states support for 131,072 tokens, while the file header declares 1,048,576. The documentation gives the tested value.
 
 **Open questions**
 
-- *Trellis scale constant.* Is the divisor 36 right for the experts and the output tail? It reproduces the embedding tail: the fitted gain is 1.0000 with a row spread below 0.0002. For the other two, the codes were fitted with feedback, so a comparison with the base weights cannot settle it. The mean best-fit gain is 0.78–0.95 for the experts, rising with the rate, and 0.89 for the output tail. The main alternative is a divisor that gives each table unit RMS: 37.00 for `exp_lut_i8` and 36.13 for `vocab_lut_i8`. A likelihood sweep that covers 35 to 38 for each table must confirm the value before acceptance.
+- *Trellis scale constant.* Is the divisor 36 right for the experts and the output tail? It reproduces the embedding tail: the fitted gain is 1.0000 with a row spread below 0.0002. For the other two, the codes were fitted with feedback, so a comparison with the base weights cannot settle it. The mean best-fit gain is 0.78–0.95 for the experts, rising with the rate, and 0.89 for the output tail. The main alternative is a divisor that gives each table unit RMS: 37.00 for `exp_lut_i8` and 36.13 for `vocab_lut_i8`. A likelihood sweep over 35 to 38 was run on 2026-12-25. It cannot separate 36 from 37: the change to 37 lowers the expert score by 0.005 nats on one text, and the same relative change moves Majorana-1S, whose scale is known, by 0.014 to 0.019 nats in either direction. The implementation keeps 36, and page 03 carries the question forward.
 - *Whole-piece lookup for GGUF.* Should the GGUF path also match whole pieces before merges? The same 337 tokens are affected there, and `llama-tokenize` is the reference.
 - *Independent logits.* Which independent reference can provide logits for a `check` gate on this family?
 - *Draft head.* Should `Neutrino-2-Draft` be covered with DSpark in a later change?

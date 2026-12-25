@@ -149,6 +149,7 @@ fn weights(gpu: Arc<Mock>) -> Weights {
         handle: gpu.alloc_shared(Bytes(1)).unwrap(),
         gpu,
         file: Arc::new(File(vec![1])),
+        companion: None,
         batcher: Default::default(),
         resolved: Default::default(),
         source: Default::default(),
@@ -164,6 +165,87 @@ fn weights(gpu: Arc<Mock>) -> Weights {
             quant_tensors: Default::default(),
         },
     }
+}
+fn control(tag: u32, dims: [u64; 2], offset: u64) -> crate::Tensor {
+    let width = if tag == 1 { 2 } else { 4 };
+    crate::Tensor {
+        tag,
+        dims: dims.to_vec(),
+        offset,
+        length: dims[0] * dims[1] * width,
+    }
+}
+fn neutrino(gpu: Arc<Mock>, vocabulary: [u8; 32]) -> Weights {
+    let mut w = weights(gpu.clone());
+    w.manifest.weight_family = WeightFamily::Fv51;
+    w.manifest.file_size_bytes = Bytes(MIB);
+    w.handle = gpu.alloc_shared(Bytes(MIB)).unwrap();
+    w.directory
+        .insert("mapped".into(), control(1, [2304, 128], 16));
+    w.companion = Some(Companion {
+        converted: gpu.alloc_shared(Bytes(FV51_CONVERTED_BYTES)).unwrap(),
+        directory: [("moved".to_string(), control(0, [16, 1024], 65_536))].into(),
+        vocabulary,
+    });
+    w
+}
+#[test]
+fn companion_tensors_use_their_own_buffer_and_bound() {
+    let w = neutrino(Arc::default(), [1; 32]);
+    let mapped = w.tensor("mapped").unwrap();
+    let moved = w.tensor("moved").unwrap();
+    let converted = &w.companion.as_ref().unwrap().converted;
+    assert!(Arc::ptr_eq(&mapped.handle.0, &w.handle.0));
+    assert!(Arc::ptr_eq(&moved.handle.0, &converted.0));
+    assert_eq!(
+        (moved.offset_bytes.0, moved.extent_bytes.0),
+        (65_536, 65_536)
+    );
+    assert_eq!(w.tensor("absent").err(), Some(Error::Missing));
+    // A cartridge records this value, so another vocabulary cannot mount it.
+    let other = neutrino(Arc::default(), [2; 32]);
+    assert_ne!(w.fingerprint(), other.fingerprint());
+    assert_eq!(
+        w.fingerprint(),
+        major_metal_format::ikv::source_digest(&[1], Some(&[1; 32]))
+    );
+}
+#[test]
+fn neutrino_controls_never_use_the_half_precision_tile() {
+    let gpu = Arc::new(Mock::default());
+    for family in [WeightFamily::Fv51, WeightFamily::BlockQuant] {
+        let mut w = neutrino(gpu.clone(), [0; 32]);
+        w.manifest.weight_family = family;
+        let mut c = Commands::new(&w).unwrap();
+        let x = c.scratch(4 * 2304 * 16).unwrap();
+        c.quant("mapped", &x, &x, 16).unwrap();
+        let kernel = c.ops.last().unwrap().0.kernel_name.clone();
+        let exact = kernel == "k_q4k_mm_dec";
+        assert_eq!(exact, family == WeightFamily::Fv51, "{kernel}");
+    }
+}
+#[test]
+fn neutrino_binding_requires_the_parsed_mapping() {
+    let gpu = Arc::new(Mock::default());
+    let file = Arc::new(File(vec![3; 64]));
+    let copy = file.0.clone();
+    let bind = |bytes: &[u8]| {
+        let mut manifest = weights(gpu.clone()).manifest;
+        manifest.weight_family = WeightFamily::Fv51;
+        manifest.file_size_bytes = Bytes(64);
+        let model = Fv51 {
+            bytes,
+            manifest,
+            directory: [("t".to_string(), control(0, [4, 4], 0))].into(),
+            converted: vec![0; usize::try_from(FV51_CONVERTED_BYTES).unwrap()],
+            converted_directory: Default::default(),
+        };
+        Weights::bind_fv51(gpu.clone(), file.clone(), model, [0; 32]).err()
+    };
+    assert_eq!(bind(&copy), Some(Error::Provenance));
+    assert_eq!(bind(&file.0[..32]), Some(Error::Provenance));
+    // The exact slice passes the check. This mock cannot map files.
+    assert_eq!(bind(&file.0), Some(Error::Backend(BackendError::Mapping)));
 }
 #[test]
 fn failed_second_commit_drains_first() {

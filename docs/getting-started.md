@@ -7,7 +7,7 @@ Use this guide to install `major-metal` on an Apple Silicon Mac, download a veri
 Check that your Mac meets these three requirements:
 
 - **Apple Silicon Mac (`arm64` macOS):** Run commands in a native macOS terminal, not under Rosetta.
-- **Writable APFS drive:** Store your model files (GGUF files — single-file bundles containing model weights and tokenizer data) on an APFS volume. Before loading weights onto the GPU, `major-metal` makes a private copy-on-write clone (an instant APFS snapshot that shares disk blocks) and unlinks it so changes to the original file cannot interrupt the GPU.
+- **Writable APFS drive:** Store your model files on an APFS volume. Most models are GGUF files (single-file bundles that contain model weights and tokenizer data). Neutrino-2 has two files: `neutrino-2-mac.weights` and `tokenizer.json`. Before loading weights onto the GPU, `major-metal` makes a private copy-on-write clone (an instant APFS snapshot that shares disk blocks) and unlinks it so changes to the original file cannot interrupt the GPU.
 - **Available unified memory:** Apple Silicon shares RAM between macOS, apps, and Metal GPU buffers. `major-metal` checks available memory before starting and tells you if a model or context size will not fit.
 
 ---
@@ -73,21 +73,35 @@ mm init
 
 Follow the prompts:
 1. Review the default settings (`127.0.0.1:8080`, 4,096-token context, 1 concurrent lane, and compressed 4-bit KV cache `--kv4`).
-2. Pick a model from the menu. `mm init` probes your Mac's GPU budget and highlights the largest model that fits:
+2. Pick a model from the menu. `mm init` probes your Mac's GPU budget and highlights the largest unrestricted model that fits:
    - **1. Majorana-1S (1.5 bpw):** 5.01 GB download (~4.89 GiB peak GPU memory).
    - **2. Majorana-1 (1.716 bpw):** 5.71 GB download (~5.54 GiB peak GPU memory).
    - **3. Inkling 2 Mini (Q4_K_M):** 17.48 GB download (~16.50 GiB peak GPU memory).
-   - **4. Local GGUF:** Use a GGUF file you already have on disk.
-   - **5. Change settings:** Edit the address, context length, KV cache mode, or lane count and recalculate fit.
+   - **4. Neutrino-2 (1.49 bpw):** 4.87 GB download (~4.73 GiB peak GPU memory). `mm init` shows the license terms and downloads the model only if you accept them.
+   - **5. Local model:** Use a GGUF file or `neutrino-2-mac.weights` that you already have on disk.
+   - **6. Change settings:** Edit the address, context length, KV cache mode, or lane count and recalculate fit.
 3. Confirm saving your config to `~/.config/major-metal/config.toml` (or pass `--config work.toml` to keep a separate profile).
 
 Downloaded models are verified by exact file size and SHA-256 checksum and saved in `~/.local/share/major-metal/models/`. If a verified file is already there, `mm init` reuses it without downloading again.
+
+### Use Neutrino-2
+
+Neutrino-2 has its own license, the [Fermion Community License 1.1](https://huggingface.co/FermionResearch/Neutrino-2/blob/8b242b071c7ff77d34a57c42deb4450d36ce7c27/LICENSE.md). It is free for personal non-commercial use, research and education. Read the [license summary](../README.md#check-the-neutrino-2-license-first) before you use it for work.
+
+Keep both files in the same directory. `major-metal` reads the vocabulary from `tokenizer.json`, because the weights file does not contain one. `mm init` saves them in `~/.local/share/major-metal/models/Neutrino-2/`. To use the model in the terminal, set `MODEL` to the weights file:
+
+```sh
+MODEL="$HOME/.local/share/major-metal/models/Neutrino-2/neutrino-2-mac.weights"
+mm chat -m "$MODEL" -c 4096 --kv4
+```
+
+If you download the files yourself, choose `neutrino-2-mac.weights`. The `neutrino-2-server.weights` file is for NVIDIA GPUs and does not work here.
 
 ---
 
 ## 3. Run Your First Prompt in the Terminal
 
-`chat` and `run` load a GGUF file directly and do not use your server config. Set `MODEL` to your downloaded file:
+`chat` and `run` load a model file directly and do not use your server config. Set `MODEL` to your downloaded file:
 
 ```sh
 MODEL="$HOME/.local/share/major-metal/models/Majorana-1-1.5bpw.gguf"

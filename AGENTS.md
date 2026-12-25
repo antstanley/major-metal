@@ -20,8 +20,8 @@ Before making design, architectural, or code changes, read the canonical specifi
 - **[`.specs/engine/README.md`](.specs/engine/README.md)** — Engine specification index and scope summary.
 - **[`00-overview.md`](.specs/engine/specs/00-overview.md)** — System shape, goals, and implementation status.
 - **[`01-domain-model.md`](.specs/engine/specs/01-domain-model.md)** — Domain entities, typed IDs, and session lifecycle.
-- **[`02-gguf-and-tokenizer.md`](.specs/engine/specs/02-gguf-and-tokenizer.md)** — GGUF v3 / Trellis metadata loader, `MemoryBudget` planner, GPT-4o byte-level BPE tokenizer, and Inkling chat/tool codec.
-- **[`03-metal-trellis-runtime.md`](.specs/engine/specs/03-metal-trellis-runtime.md)** — Metal 3 / Metal 4 backend, Trellis & `Q4_K` compute kernels, 48-step `inkling2_loop` schedule, sampler, and parity harness.
+- **[`02-gguf-and-tokenizer.md`](.specs/engine/specs/02-gguf-and-tokenizer.md)** — GGUF v3 / Trellis metadata and `FV51MAC1` loaders, `MemoryBudget` planner, GPT-4o byte-level BPE tokenizer, and Inkling and Neutrino-2 chat/tool codec.
+- **[`03-metal-trellis-runtime.md`](.specs/engine/specs/03-metal-trellis-runtime.md)** — Metal 3 / Metal 4 backend, Trellis, `Q4_K` & FV51 compute kernels, 48-step `inkling2_loop` schedule, sampler, and parity harness.
 - **[`04-kv-sparse-and-ikv.md`](.specs/engine/specs/04-kv-sparse-and-ikv.md)** — `WHT-KV4` / `KV8` / `FP16` caches, sparse page selection (`KvPageWht2`, `e-means` IVF), disk spill, and `IKV1` cartridges.
 - **[`05-macro-rag-and-router.md`](.specs/engine/specs/05-macro-rag-and-router.md)** — `IRX1` binary index, `Router v2` retrieval, `CartridgePool`, and paged GPU LRU slab execution.
 - **[`06-cli-and-http-server.md`](.specs/engine/specs/06-cli-and-http-server.md)** — CLI subcommands, TOML configuration, OpenAI-compatible HTTP/1.1, HTTP/2, and HTTP/3 + SSE server, and macOS memory-pressure guards.

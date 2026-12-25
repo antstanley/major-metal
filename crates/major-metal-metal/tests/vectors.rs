@@ -5,6 +5,8 @@ use major_metal_metal::Metal;
 
 #[path = "vectors/attention.rs"]
 mod attention;
+#[path = "vectors/fv51.rs"]
+mod fv51;
 #[path = "vectors/routing.rs"]
 mod routing;
 #[path = "vectors/trellis.rs"]

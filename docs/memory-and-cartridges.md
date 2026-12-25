@@ -23,7 +23,7 @@ A **KV cache** stores the model's attention state for past tokens. Choosing a sm
 1. Turn on `--kv4` (already enabled by `mm init` and `server.toml`).
 2. Lower `-c` (context length). Remember `-c` covers your prompt, reply, and any mounted `--ikv` prefix.
 3. Lower `--lanes` (each lane reserves its own KV cache).
-4. Run `mm init` and choose option **5** to preview peak GPU memory across different settings before starting the server.
+4. Run `mm init` and choose option **6** to preview peak GPU memory across different settings before starting the server.
 
 ---
 
@@ -56,7 +56,7 @@ mm run -m "$MODEL" -c 16384 --sparse --kv-disk-spill -f long_doc.txt -n 128
 
 When many requests share the same long system prompt or reference document, precompute its KV cache once into an immutable `.ikv` file (**cartridge**). The server mounts the cartridge and skips re-processing that document on every request.
 
-> **Important:** Always use the **exact same GGUF model and KV mode** (`--kv4`, `--kv8`, or FP16) for `pack` and `serve`. Cartridges store whole-file fingerprints and fail closed if the model or KV format differs.
+> **Important:** Always use the **exact same model files and KV mode** (`--kv4`, `--kv8`, or FP16) for `pack` and `serve`. Cartridges store whole-file fingerprints and fail closed if the model or KV format differs. For Neutrino-2, the fingerprint covers both the weights file and `tokenizer.json`.
 
 ### Step 1: Pack Your Document
 
@@ -129,8 +129,8 @@ mm serve-pool -m "$MODEL" -c 256 --kv4 \
 
 | Problem or Error | Likely Cause | How to Fix It |
 | --- | --- | --- |
-| `memory_budget`: `Need ... bytes, cap is ... bytes` | Model + KV + scratch exceeds your Mac's GPU budget. | Add `--kv4`, lower `-c` or `--lanes`, or switch to Majorana-1S (`1.5 bpw`). |
-| `mapping_failed`: `Check the file and writable APFS parent directory` | File is missing, empty, or stored on a non-APFS drive (such as exFAT, FAT32, or SMB). | Move the GGUF or `.ikv` file onto a writable APFS drive. |
+| `memory_budget`: `Need ... bytes, cap is ... bytes` | Model + KV + scratch exceeds your Mac's GPU budget. | Add `--kv4`, lower `-c` or `--lanes`, or switch to a smaller model such as Majorana-1S (`1.5 bpw`). |
+| `mapping_failed`: `Check the file and writable APFS parent directory` | File is missing, empty, or stored on a non-APFS drive (such as exFAT, FAT32, or SMB). | Move the model or `.ikv` file onto a writable APFS drive. |
 | `context_limit`: `Increase -c or shorten input` | Prompt + `max_tokens` + mounted prefix exceeds `-c`. | Raise `-c` (or `--max-active-tokens`), shorten the prompt, or lower `max_tokens`. |
 | `503 memory_pressure_critical` | macOS signaled critical RAM pressure; the server shed caches and paused new requests. | Close memory-heavy apps and wait until `GET /health` returns `"ready"`, or restart with smaller `-c`. |
 | `metal_compile` or Metal 4 errors on M5+ | Metal 4 pipeline probe failed on this OS/device. | Run with `MAJOR_METAL_TIER=metal3` to use the universal Metal 3 path. |

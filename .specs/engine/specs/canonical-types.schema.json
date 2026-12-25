@@ -289,7 +289,6 @@
         "id",
         "file_path",
         "file_size_bytes",
-        "gguf_version",
         "architecture",
         "weight_family",
         "bits_per_weight",
@@ -334,7 +333,8 @@
           "type": "string",
           "enum": [
             "trellis",
-            "block_quant"
+            "block_quant",
+            "fv51"
           ]
         },
         "bits_per_weight": {
@@ -427,7 +427,30 @@
             "maxItems": 0
           }
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "weight_family": {
+                "const": "fv51"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "gguf_version"
+              ]
+            }
+          },
+          "else": {
+            "required": [
+              "gguf_version"
+            ]
+          }
+        }
+      ]
     },
     "TokenizerVocab": {
       "type": "object",
@@ -2188,7 +2211,8 @@
               "weight_family": {
                 "enum": [
                   "trellis",
-                  "block_quant"
+                  "block_quant",
+                  "fv51"
                 ]
               }
             }
@@ -2224,7 +2248,8 @@
         "weight_family": {
           "enum": [
             "trellis",
-            "block_quant"
+            "block_quant",
+            "fv51"
           ]
         },
         "effective_wired_cap_bytes": {
