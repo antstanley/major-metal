@@ -49,17 +49,18 @@ impl App {
             .transpose()
             .map_err(rt::Error::from)?;
         let mut cfg = reservations(args, lanes, sparse, &device, &prefix, serve)?;
-        let family = Source::family(file.as_slice());
+        let family = Source::family(file.as_slice())?;
         cfg.params_bytes.0 += device.rounded(converted_bytes(family))?.0;
         MemoryBudget::admit(&device, file.len_bytes(), family, &cfg, &SystemIds)?;
         let model = Source::parse(file.as_slice(), &args.model)?;
+        // Validate the vocabulary before the pool builds an index from this model.
+        let tokenizer = model.tokenizer()?;
         if let Some(setup) = pool {
             let fingerprint = || model.fingerprint(file.as_slice());
             setup.prepare(&device, model.manifest(), fingerprint)?;
             setup.reserve(&mut cfg, &device, args, lanes)?;
         }
         let budget = MemoryBudget::plan(&device, model.manifest(), &cfg)?;
-        let tokenizer = model.tokenizer()?;
         let gpu = Arc::new(Metal::new(budget.effective_wired_cap_bytes).map_err(rt::Error::from)?);
         let weights = model.bind(gpu.clone(), file.clone())?;
         let mount = prefix

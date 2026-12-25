@@ -413,7 +413,7 @@ When a CLI command fails, `major-metal` prints a JSON error object with a stable
 | `context_limit` | Your prompt, requested `-n`, and any mounted prefix exceed `-c`. | Increase `-c` (or `--max-active-tokens`) or shorten the prompt. |
 | `invalid_argument` | Two flags conflict, a number is out of range, a TOML config entry is invalid, or `tokenizer.json` is missing beside the Neutrino-2 weights. | Check the error message against the tables above or run `mm <cmd> --help`. |
 | `invalid_format` | A model, `.ikv`, or `.idx` file is corrupt, unsupported, or built for a different model/KV mode. | Re-verify the model. For Neutrino-2, use `neutrino-2-mac.weights`, not the server file. Rebuild the `.ikv` / `.idx` with the matching model and KV flags. |
-| `invalid_text` | `tokenizer.json` is not the published file, or input is invalid UTF-8, exceeds tokenizer limits, or has an invalid chat/tool structure. | Save input as valid UTF-8 and check message/tool fields. |
+| `invalid_text` | `tokenizer.json` is not the published file, or input is invalid UTF-8, exceeds tokenizer limits, or has an invalid chat/tool structure. | Save input as valid UTF-8 and check message/tool fields. For Neutrino-2, download the published `tokenizer.json` again. |
 | `metal_compile` | Runtime Metal shader compilation failed. | Retry with `MAJOR_METAL_TIER=metal3`. |
 | `capacity` | GPU allocation or concurrency capacity is temporarily full. | Retry shortly or lower `--lanes`. |
 | `io_error` | File or network I/O failed (details redacted to `ErrorKind`). | Check file permissions, disk space, and bind port availability. |

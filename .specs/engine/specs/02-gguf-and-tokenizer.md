@@ -108,7 +108,7 @@ The loader records each tensor with reversed dimensions, so that the contiguous 
 
 Local layers are those with `N % 6 != 5`; the others are global. Two kinds of tensor are stored in another order and are converted once at load into one `FV51_CONVERTED_BYTES` buffer. In row-major terms, `relative_position_bias.proj` is transposed to `[1024,16]`. `sconv.static_weight` is transposed to `[1024,4]` and its four taps are reversed, so that `out[c][t] = in[3-t][c]`. The local `conv1d` kernels already have this tap order (oldest input first) and are not converted.
 
-The converted buffer holds the 24 `attn_rel_bias` tensors in layer order (65,536 bytes each), then `attn_k_conv` and `attn_v_conv` for layers 5, 11, 17 and 23 (16,384 bytes each). Each directory entry records its region, `file` or `converted`, and an offset within that region.
+The converted buffer holds 32 tensors in layer order: `attn_rel_bias` for each layer (65,536 bytes), and before it `attn_k_conv` and `attn_v_conv` in layers 5, 11, 17 and 23 (16,384 bytes each). The loader returns two directories. One holds offsets in the file, and the other holds offsets in the converted buffer.
 
 Packed tensors keep their source names. Page 03 defines their contents.
 
@@ -143,7 +143,7 @@ The loader does not scan the other floating-point values. As for GGUF, a non-fin
 
 | Condition | `major-metal-format::Error` |
 |---|---|
-| Server magic `FERMV510` | `Unsupported` (new variant) |
+| Server magic `FERMV510` | `Unsupported` |
 | Header or tensor range past the end of the file | `Truncated` |
 | Header length, entry count or name length outside its limit | `Limit` |
 | Header is not UTF-8 JSON, or a value has the wrong JSON type | `Encoding` |
@@ -156,7 +156,7 @@ The loader does not scan the other floating-point values. As for GGUF, a non-fin
 | Rate outside `FV51_RATE_MIN..=FV51_RATE_MAX` | `Rate` |
 | Bad expert offset, tier, row, permutation, sign or mixing matrix | `Integrity` |
 
-The CLI reports `Unsupported` as `invalid_format` with the message `This is the Neutrino-2 server file. Download neutrino-2-mac.weights instead.`
+The CLI reports `Unsupported` as `invalid_format` with the message `This is the Neutrino-2 server file. Download neutrino-2-mac.weights instead.` This check comes before memory admission, so it does not depend on the file size.
 
 ### Tokenizer sources
 
@@ -164,13 +164,13 @@ A GGUF holds its own vocabulary. The `fv51` container does not. For `fv51`, `App
 
 `Tokenizer::from_json` accepts a file of `1..=TOKENIZER_JSON_BYTES_MAX` bytes that meets all of these rules:
 
-- `model.type` is `BPE`, and `model.unk_token` and `normalizer` are null.
+- `model.type` is `BPE`, and `model.dropout`, `model.unk_token`, `model.continuing_subword_prefix`, `model.end_of_word_suffix` and `normalizer` are null.
 - `pre_tokenizer` is a `Sequence` of a `Split` with the exact GPT-4o expression (`behavior` `Isolated`, `invert` false) and a `ByteLevel` with `add_prefix_space` false and `use_regex` false.
 - `model.vocab` and `added_tokens` together give each ID in `0..200058` exactly once, with no duplicate text. A token has `1..=BPE_TOKEN_BYTES_MAX` bytes.
 - `added_tokens` holds exactly the tokens of the form `<|…|>`.
 - `model.merges` has `1..=GGUF_ARRAY_ITEMS_MAX` entries, each a pair of strings or one string with a single space. Array order is merge rank.
 
-The parser deserializes into typed collections and stops at the first limit. It does not build a JSON value tree, because a hostile 64 MiB file could then exceed the 512 MiB host reservation. It releases the mapping after construction.
+The loader checks the file size before it reads the content. The parser deserializes into typed collections and stops at the first limit. It does not build a JSON value tree, because a hostile 64 MiB file could then exceed the 512 MiB host reservation. It releases the mapping after construction.
 
 Control IDs come from literals: `<|begin_of_text|>` for BOS (the same token that the engine uses for a GGUF without a BOS key), `<|content_model_end_sampling|>` for EOS and end of turn, and `<|content_thinking|>` and `<|end_message|>` for the thinking span. The result passes through the same validation and merge table as the GGUF vocabulary.
 

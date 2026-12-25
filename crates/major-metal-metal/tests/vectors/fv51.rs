@@ -318,6 +318,20 @@ fn fv51_output_trellis_matches_fp64_at_every_batch() {
     }
 }
 
+/// Expert records for one stage, and its payload size. Other experts keep the lowest rate.
+fn expert_table(routed: &[(u32, u32)], stage: u32, width: u32) -> (Vec<u32>, u32) {
+    let mut meta = Vec::new();
+    let mut total = 0;
+    for id in 0..EXPERTS {
+        let rate = routed.iter().find(|(e, _)| *e == id).map_or(4, |(_, r)| *r);
+        // Each stage reads its own pair of columns.
+        let pair = |v: u32, other: u32| if stage == 0 { [v, other] } else { [other, v] };
+        meta.extend(pair(rate, 0).into_iter().chain(pair(total, 1)));
+        total += EMBEDDING * width * rate / 32;
+    }
+    (meta, total)
+}
+
 #[test]
 #[ignore = "requires Apple Silicon and Metal"]
 fn fv51_experts_match_fp64_for_every_rate() {
@@ -326,18 +340,13 @@ fn fv51_experts_match_fp64_for_every_rate() {
     let table = r.bytes(4096);
     // Routed experts and their rates. The others keep the lowest rate and are never read.
     let routed = [(0u32, 5u32), (3, 8), (64, 4), (99, 7), (127, 6)];
-    let slots = [127u32, 3, 0, 99, 64, 3, 128, u32::MAX];
+    // Three tokens, so that each one must read its own shared input row.
+    let mut slots = vec![127u32, 3, 0, 99, 64, 3, 128, u32::MAX];
+    slots.extend([3, 0, 127, 127, 99, 64, 0, 3, 64, 99, 128, 0, 3, 127, 99, 64]);
+    let count = slots.len();
     for (stage, width) in [(0u32, EMBEDDING), (1, EXPERT_DIM)] {
         let w = width as usize;
-        let mut meta = Vec::new();
-        let mut total = 0;
-        for id in 0..EXPERTS {
-            let rate = routed.iter().find(|(e, _)| *e == id).map_or(4, |(_, r)| *r);
-            // Each stage reads its own pair of columns.
-            let pair = |v: u32, other: u32| if stage == 0 { [v, other] } else { [other, v] };
-            meta.extend(pair(rate, 0).into_iter().chain(pair(total, 1)));
-            total += EMBEDDING * width * rate / 32;
-        }
+        let (meta, total) = expert_table(&routed, stage, width);
         let codes = region(&g, total as usize);
         let gains = r.halves(EXPERTS as usize * EDGE);
         let mut payloads = std::collections::HashMap::new();
@@ -348,11 +357,12 @@ fn fv51_experts_match_fp64_for_every_rate() {
             payloads.insert(id, (rate as usize, payload));
         }
         let shared = stage == 0;
-        let x = r.floats(if shared { w } else { 8 * w });
+        let share = if shared { ACTIVE_EXPERTS as usize } else { 1 };
+        let x = r.floats(count / share * w);
         let mut args = Args {
             width,
             height: EMBEDDING,
-            batch: 8,
+            batch: u32::try_from(count).unwrap(),
             experts: EXPERTS,
             flags: u32::from(shared),
             length: u64::from(total),
@@ -373,7 +383,7 @@ fn fv51_experts_match_fp64_for_every_rate() {
                 assert!(y.iter().all(|v| *v == 0.));
                 continue;
             };
-            let x = if shared { &x[..] } else { &x[slot * w..][..w] };
+            let x = &x[slot / share * w..][..w];
             let rows: Vec<_> = (0..33).chain(1140..1164).chain(2270..EDGE).collect();
             let expected: Vec<_> = rows
                 .iter()
@@ -388,13 +398,59 @@ fn fv51_experts_match_fp64_for_every_rate() {
     }
 }
 
+/// Tier and row of every token. Tokens outside the cases use the first row.
+fn token_tables(cases: &[(u32, u8, u32)]) -> (Vec<u8>, Vec<u32>) {
+    let mut tiers = vec![0u8; VOCAB as usize];
+    let mut rows = vec![0u32; VOCAB as usize];
+    for (id, tier, row) in cases.iter().filter(|(id, ..)| *id < VOCAB) {
+        tiers[*id as usize] = *tier;
+        rows[*id as usize] = *row;
+    }
+    (tiers, rows)
+}
+
+/// Decode one packed row and undo its rotation.
+fn embedding_row(
+    tier: usize,
+    codes: &[u8],
+    scales: &[u16],
+    table: &[u8],
+    signs: &[f32],
+    mix: &[f32],
+) -> Vec<f64> {
+    let width = 4 - tier.min(1);
+    let weight = |c: usize| {
+        let at = c * width;
+        let next = codes.get(at / 8 + 1).copied().unwrap_or(0);
+        let pair = u16::from_le_bytes([codes[at / 8], next]) >> (at % 8);
+        level(width, usize::from(pair) & ((1 << width) - 1)) * half(scales[c / 128])
+    };
+    let values: Vec<f64> = if tier < 2 {
+        (0..EDGE).map(weight).collect()
+    } else {
+        let unit = |p: &[u8; 2]| u16::from_be_bytes(*p);
+        let blocks = codes.as_chunks::<126>().0.iter();
+        blocks
+            .flat_map(|b| decode(&bits(b.as_chunks::<2>().0.iter().map(unit)), 7, table))
+            .map(|w| w * half(scales[0]))
+            .collect()
+    };
+    // The inverse rotation applies the transposed mixing matrix, then the signs.
+    let turned: Vec<f32> = (0..81).map(|i| mix[i % 9 * 9 + i / 9]).collect();
+    let values: Vec<_> = values.into_iter().map(|x| x as f32).collect();
+    let out = rotated(&values, &vec![1.; EDGE], &turned, 9);
+    out.iter()
+        .zip(signs)
+        .map(|(x, s)| x * f64::from(*s))
+        .collect()
+}
+
 #[test]
 #[ignore = "requires Apple Silicon and Metal"]
 fn fv51_embedding_reads_all_four_tables() {
     let g = Metal::new(Bytes(256 * MIB)).unwrap();
     let mut r = Random(19);
     let table = r.bytes(4096);
-    let vocab = VOCAB as usize;
     // Token, tier and row. The last three entries must produce zeros.
     let cases = [
         (0u32, 0u8, 16_383u32),
@@ -406,14 +462,10 @@ fn fv51_embedding_reads_all_four_tables() {
         (8, 2, 150_848),
         (VOCAB, 0, 0),
     ];
-    let mut tiers = vec![0u8; vocab];
-    let mut rows = vec![0u32; vocab];
-    for (id, tier, row) in cases.into_iter().filter(|(id, ..)| *id < VOCAB) {
-        tiers[id as usize] = tier;
-        rows[id as usize] = row;
-    }
+    let (tiers, rows) = token_tables(&cases);
     // Rows, code bytes per row and scales per row of the packed tables.
-    let sizes = [(16_384, 1152, 18), (32_768, 864, 18), (150_848, 504, 1)];
+    let [n4, n3, tail, _] = FV51_EMBED_ROWS.map(|n| n as usize);
+    let sizes = [(n4, 1152, 18), (n3, 864, 18), (tail, 504, 1)];
     let packed =
         sizes.map(|(n, bytes, scales)| (region(&g, n * bytes), region(&g, n * scales * 2)));
     let plain = region(&g, 58 * EDGE * 4);
@@ -437,47 +489,18 @@ fn fv51_embedding_reads_all_four_tables() {
         let raw: Vec<_> = scales.iter().flat_map(|x| x.to_le_bytes()).collect();
         put(&g, &packed[tier].0, row * bytes, &codes);
         put(&g, &packed[tier].1, row * raw.len(), &raw);
-        let width = 4 - tier.min(1);
-        let weight = |c: usize| {
-            let at = c * width;
-            let next = codes.get(at / 8 + 1).copied().unwrap_or(0);
-            let pair = u16::from_le_bytes([codes[at / 8], next]) >> (at % 8);
-            level(width, usize::from(pair) & ((1 << width) - 1)) * half(scales[c / 128])
-        };
-        let values: Vec<f64> = if tier < 2 {
-            (0..EDGE).map(weight).collect()
-        } else {
-            let unit = |p: &[u8; 2]| u16::from_be_bytes(*p);
-            let blocks = codes.as_chunks::<126>().0.iter();
-            blocks
-                .flat_map(|b| decode(&bits(b.as_chunks::<2>().0.iter().map(unit)), 7, &table))
-                .map(|w| w * half(scales[0]))
-                .collect()
-        };
-        // The inverse rotation applies the transposed mixing matrix, then the signs.
-        let turned: Vec<f32> = (0..81).map(|i| mix[i % 9 * 9 + i / 9]).collect();
-        let values: Vec<_> = values.into_iter().map(|x| x as f32).collect();
-        let out = rotated(&values, &vec![1.; EDGE], &turned, 9);
-        let out = out.iter().zip(&signs).map(|(x, s)| x * f64::from(*s));
-        expected.push(Some(out.collect()));
+        expected.push(Some(embedding_row(
+            tier, &codes, &scales, &table, &signs, &mix,
+        )));
     }
-    let [(q4, s4), (q3, s3), (tail, gain)] = packed;
     let ids: Vec<_> = cases.iter().map(|c| c.0).collect();
-    let inputs = [
-        u32s(&g, &ids),
-        buf(&g, &tiers),
-        u32s(&g, &rows),
-        q4,
-        s4,
-        q3,
-        s3,
-        tail,
-        gain,
-        plain,
-        buf(&g, &table),
-        f32s(&g, &signs),
-        f32s(&g, &mix),
-    ];
+    let mut inputs = vec![u32s(&g, &ids), buf(&g, &tiers), u32s(&g, &rows)];
+    inputs.extend(
+        packed
+            .into_iter()
+            .flat_map(|(codes, scales)| [codes, scales]),
+    );
+    inputs.extend([plain, buf(&g, &table), f32s(&g, &signs), f32s(&g, &mix)]);
     let args = Args {
         batch: u32::try_from(cases.len()).unwrap(),
         ..Default::default()

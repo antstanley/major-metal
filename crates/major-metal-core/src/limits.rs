@@ -28,6 +28,10 @@ pub const FV51_CONVERTED_BYTES: u64 = 1_703_936;
 pub const FV51_TILE_ROWS: u32 = 32;
 /// Input rows that share one decode in the tiled FV51 projection kernel.
 pub const FV51_SHARED_ROWS: u32 = 8;
+/// Rows of the 4-bit, 3-bit, trellis and plain FV51 embedding tables.
+pub const FV51_EMBED_ROWS: [u32; 4] = [16_384, 32_768, 150_848, 58];
+/// Rows of the 4-bit, 3-bit, trellis and plain FV51 output tables.
+pub const FV51_HEAD_ROWS: [u32; 4] = [32_768, 65_536, 101_696, 58];
 /// Bytes in one FV51 lookup table of 1024 four-weight entries.
 pub const FV51_LUT_BYTES: u64 = 4096;
 /// Maximum `tokenizer.json` size.

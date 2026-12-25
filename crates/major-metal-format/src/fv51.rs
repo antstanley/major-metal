@@ -20,12 +20,10 @@ const FORMAT: &str = "fermion_v51_mac_v1";
 const PARAMETERS: f64 = 26_070_742_528.0;
 const F32: u32 = 0;
 const F16: u32 = 1;
-const BYTE: u32 = 24;
+const SIGNED: u32 = 24;
 const U32: u32 = 26;
-/// Rows of the 4-bit, 3-bit, trellis and plain embedding tables.
-const EMBED_ROWS: [u64; 4] = [16_384, 32_768, 150_848, 58];
-/// Rows of the 4-bit, 3-bit, trellis and plain output tables.
-const HEAD_ROWS: [u64; 4] = [32_768, 65_536, 101_696, 58];
+/// Unsigned bytes, which have no GGML type number.
+const BYTE: u32 = 256;
 
 /// Attention projections: name, input width, output height and input rotation.
 pub const FV51_ATTENTION: [(&str, u64, u64, &str); 6] = [
@@ -69,7 +67,13 @@ pub fn fv51_attention_bits(layer: u32, name: &str) -> u32 {
 /// Report whether a file is a Neutrino-2 container, including one for another device.
 #[must_use]
 pub fn is_fv51(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC) || bytes.starts_with(SERVER_MAGIC)
+    bytes.starts_with(MAGIC) || is_fv51_server(bytes)
+}
+
+/// Report whether a file is the Neutrino-2 container for another device.
+#[must_use]
+pub fn is_fv51_server(bytes: &[u8]) -> bool {
+    bytes.starts_with(SERVER_MAGIC)
 }
 
 /// Parse an immutable mapping. The path is diagnostic metadata only.
@@ -158,7 +162,8 @@ fn header(bytes: &[u8]) -> Result<Value> {
 
 /// Read one required header value.
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
-    v.get(key).ok_or(Error::Missing)
+    let group = v.as_object().ok_or(Error::Encoding)?;
+    group.get(key).ok_or(Error::Missing)
 }
 fn number(v: &Value, key: &str) -> Result<u64> {
     field(v, key)?.as_u64().ok_or(Error::Encoding)
@@ -246,7 +251,7 @@ fn activations(model: &Value) -> Result<()> {
 
 /// Check the fields that select a payload layout.
 fn packing(header: &Value) -> Result<()> {
-    let [n4, n3, nt, n0] = HEAD_ROWS;
+    let [n4, n3, nt, n0] = FV51_HEAD_ROWS.map(u64::from);
     let head = [("n4", n4), ("n3", n3), ("nt", nt), ("n0", n0)];
     exact(field(header, "head_meta")?, &head)?;
     let embed = [("tail_r", 7), ("q4_g", 128), ("q3_g", 128)];
@@ -264,8 +269,8 @@ fn packing(header: &Value) -> Result<()> {
     if count != LAYERS as usize * FV51_ATTENTION.len() {
         return Err(Error::Geometry);
     }
-    assert_eq!(HEAD_ROWS.iter().sum::<u64>(), u64::from(VOCAB));
-    assert_eq!(EMBED_ROWS.iter().sum::<u64>(), u64::from(VOCAB));
+    assert_eq!(FV51_HEAD_ROWS.iter().sum::<u32>(), VOCAB);
+    assert_eq!(FV51_EMBED_ROWS.iter().sum::<u32>(), VOCAB);
     Ok(())
 }
 
@@ -278,7 +283,8 @@ fn entry(v: &Value) -> Result<(&str, Tensor)> {
         "<f4" => (F32, 4),
         "<f2" => (F16, 2),
         "<u4" => (U32, 4),
-        "|u1" | "|i1" => (BYTE, 1),
+        "|u1" => (BYTE, 1),
+        "|i1" => (SIGNED, 1),
         _ => return Err(Error::Type),
     };
     let shape = field(v, "shape")?.as_array().ok_or(Error::Encoding)?;
@@ -429,8 +435,8 @@ fn lookups(tiers: &[u8], rows: &[u8]) -> Result<()> {
         return Err(Error::Shape);
     }
     for (tier, row) in tiers.iter().zip(rows) {
-        let count = EMBED_ROWS.get(usize::from(*tier)).ok_or(Error::Integrity)?;
-        if u64::from(u32::from_le_bytes(*row)) >= *count {
+        let count = FV51_EMBED_ROWS.get(usize::from(*tier));
+        if u32::from_le_bytes(*row) >= *count.ok_or(Error::Integrity)? {
             return Err(Error::Integrity);
         }
     }
@@ -694,6 +700,8 @@ mod tests {
                 Error::Geometry,
             ),
             ("/config/text_config", json!({}), Error::Missing),
+            ("/config", json!(5), Error::Encoding),
+            ("/head_meta", json!([]), Error::Encoding),
         ] {
             let mut bad = config();
             *bad.pointer_mut(pointer).unwrap() = value;
@@ -772,8 +780,8 @@ mod tests {
     fn selector_guards() {
         assert!(lookups(&[0, 3], &ints(&[16_383, 57])).is_ok());
         assert_eq!(lookups(&[4], &ints(&[0])).err(), Some(Error::Integrity));
-        for (tier, rows) in EMBED_ROWS.iter().enumerate() {
-            let row = ints(&[u32::try_from(*rows).unwrap()]);
+        for (tier, rows) in FV51_EMBED_ROWS.iter().enumerate() {
+            let row = ints(&[*rows]);
             let tier = u8::try_from(tier).unwrap();
             assert_eq!(lookups(&[tier], &row).err(), Some(Error::Integrity));
         }
@@ -813,9 +821,9 @@ mod tests {
         assert_eq!(check(&good, [size[0] + 4, size[1]]), Some(Error::Integrity));
         assert_eq!(check(&good, [size[0], size[1] - 4]), Some(Error::Integrity));
         assert_eq!(check(&good[4..], size), Some(Error::Shape));
-        for rate in [3, 9] {
+        for (stage, rate) in [(4, 3), (4, 9), (5, 3), (5, 9)] {
             let mut bad = good.clone();
-            bad[5] = rate;
+            bad[stage] = rate;
             assert_eq!(check(&bad, size), Some(Error::Rate));
         }
         let mut bad = good.clone();
@@ -840,6 +848,203 @@ mod tests {
         assert_eq!(read(&out), [4, 0, 5, 1, 6, 2, 7, 3]);
         assert_eq!(transpose(&mut out, &source, 3, false), Err(Error::Shape));
         assert_eq!(convert(&[], &[]).err(), Some(Error::Shape));
+    }
+    /// A complete container with the smallest payloads. Untouched pages stay unallocated.
+    struct Sample {
+        data: Vec<u8>,
+        entries: Vec<Value>,
+        offsets: HashMap<String, usize>,
+    }
+    impl Sample {
+        fn new() -> Self {
+            let mut end = FV51_DATA_OFFSET_BYTES;
+            let mut entries = Vec::new();
+            let mut offsets = HashMap::new();
+            for item in expected() {
+                let mut shape: Vec<_> = item.dims.iter().rev().copied().collect();
+                if matches!(item.target, Target::Payload) {
+                    let width = if item.source.contains("gu") {
+                        2304
+                    } else {
+                        1152
+                    };
+                    shape = vec![128 * 2304 * width * u64::from(FV51_RATE_MIN) / 32];
+                }
+                let (dtype, width) = match item.tag {
+                    F32 => ("<f4", 4),
+                    F16 => ("<f2", 2),
+                    U32 => ("<u4", 4),
+                    BYTE => ("|u1", 1),
+                    _ => ("|i1", 1),
+                };
+                let nbytes = width * shape.iter().product::<u64>();
+                offsets.insert(item.source.clone(), usize::try_from(end).unwrap());
+                entries.push(json!({"name": item.source, "offset": end, "nbytes": nbytes,
+                    "dtype": dtype, "shape": shape}));
+                end = (end + nbytes).next_multiple_of(16);
+            }
+            let mut sample = Self {
+                data: vec![0; usize::try_from(end).unwrap()],
+                entries,
+                offsets,
+            };
+            sample.fill();
+            sample
+        }
+        /// Write the values that the loader checks. Zero is valid for the others.
+        fn fill(&mut self) {
+            let rows: Vec<_> = (0..VOCAB).collect();
+            self.put("head.inv_perm", 0, &ints(&rows));
+            for name in self.offsets.keys().cloned().collect::<Vec<_>>() {
+                if name.contains("sg") {
+                    let count = if name.contains("o_in") { 3072 } else { 2304 };
+                    let count = if name.contains("dn") { 1152 } else { count };
+                    self.put(&name, 0, &floats(&vec![1.0; count]));
+                } else if name.contains("Q") {
+                    let order = if name.contains("o_in") { 3 } else { 9 };
+                    for i in 0..order {
+                        self.put(&name, 4 * (order + 1) * i, &floats(&[1.0]));
+                    }
+                } else if name.ends_with("moe.meta") {
+                    let unit = [165_888 * FV51_RATE_MIN, 82_944 * FV51_RATE_MIN];
+                    let record = |i| [FV51_RATE_MIN, FV51_RATE_MIN, i * unit[0], i * unit[1]];
+                    let records: Vec<_> = (0..EXPERTS).flat_map(record).collect();
+                    self.put(&name, 0, &ints(&records));
+                }
+            }
+        }
+        fn put(&mut self, name: &str, at: usize, bytes: &[u8]) {
+            let start = self.offsets[name] + at;
+            self.data[start..start + bytes.len()].copy_from_slice(bytes);
+        }
+        /// Parse with the given entries and return the error.
+        fn parse(&mut self, entries: &[Value]) -> Option<Error> {
+            let mut fields = config();
+            fields["entries"] = json!(entries);
+            let head = container(&fields);
+            assert!(head.len() as u64 <= FV51_DATA_OFFSET_BYTES);
+            self.data[..head.len()].copy_from_slice(&head);
+            parse_fv51(&self.data, "x").err()
+        }
+    }
+    #[test]
+    fn a_complete_container_is_checked_tensor_by_tensor() {
+        let mut sample = Sample::new();
+        let entries = sample.entries.clone();
+        assert_eq!(sample.parse(&entries), None);
+        // Only the two expanded lookup tables are optional.
+        for (at, entry) in entries.iter().enumerate().step_by(97) {
+            let mut fewer = entries.clone();
+            fewer.remove(at);
+            assert!(!entry["name"].as_str().unwrap().contains("cb128k"));
+            assert_eq!(sample.parse(&fewer), Some(Error::Missing), "{entry}");
+        }
+        let expanded = |v: &&Value| !v["name"].as_str().unwrap().contains("cb128k");
+        let fewer: Vec<_> = entries.iter().filter(expanded).cloned().collect();
+        assert_eq!(fewer.len(), entries.len() - 2);
+        assert_eq!(sample.parse(&fewer), None);
+        let find = |name: &str| entries.iter().position(|v| v["name"] == name).unwrap();
+        for (name, key, value, error) in [
+            ("exp_lut_i8", "dtype", json!("|u1"), Error::Type),
+            ("embed.tier_of_tok", "dtype", json!("|i1"), Error::Type),
+            ("head.inv_perm", "dtype", json!("<f4"), Error::Type),
+            ("L00.moe.gu_al", "shape", json!([2304, 128]), Error::Shape),
+            ("embed.sg", "shape", json!([1, 2304]), Error::Shape),
+            ("exp_cb128k", "name", json!("exp_cb"), Error::Geometry),
+        ] {
+            let mut bad = entries.clone();
+            bad[find(name)][key] = value;
+            assert_eq!(sample.parse(&bad), Some(error), "{name} {key}");
+        }
+    }
+    #[test]
+    fn a_complete_container_has_checked_values() {
+        let mut sample = Sample::new();
+        let entries = sample.entries.clone();
+        assert_eq!(sample.parse(&entries), None);
+        // Tensor, byte offset, bad value and the error. Each check runs through the parser.
+        for (name, at, bad, error) in [
+            ("embed.tier_of_tok", 200_057, vec![4], Error::Integrity),
+            ("embed.row_of_tok", 40, ints(&[16_384]), Error::Integrity),
+            ("head.inv_perm", 0, ints(&[1]), Error::Integrity),
+            ("embed.sg", 0, floats(&[0.5]), Error::Integrity),
+            ("head.Q", 0, floats(&[1.1]), Error::Integrity),
+            ("L23.sg.dn", 4604, floats(&[0.0]), Error::Integrity),
+            ("L11.Q.o_in", 0, floats(&[f32::NAN]), Error::Integrity),
+            ("L07.moe.meta", 0, ints(&[9]), Error::Rate),
+            ("L07.moe.meta", 28, ints(&[4]), Error::Integrity),
+        ] {
+            let start = sample.offsets[name] + at;
+            let good = sample.data[start..start + bad.len()].to_vec();
+            sample.put(name, at, &bad);
+            assert_eq!(sample.parse(&entries), Some(error), "{name}");
+            sample.put(name, at, &good);
+        }
+        assert_eq!(sample.parse(&entries), None);
+    }
+    #[test]
+    fn converted_controls_are_transposed_and_filters_reversed() {
+        let mut sample = Sample::new();
+        let entries = sample.entries.clone();
+        let mut sources = Vec::new();
+        for i in 0..LAYERS {
+            let p = format!("side.layers.{i}.self_attn");
+            let bias = format!("{p}.relative_position_bias.proj");
+            sources.push((bias, format!("blk.{i}.attn_rel_bias.weight"), 16, 1024));
+            for axis in ["k", "v"].into_iter().filter(|_| i % 6 == 5) {
+                let filter = format!("{p}.{axis}_proj.sconv.static_weight");
+                sources.push((filter, format!("blk.{i}.attn_{axis}_conv.weight"), 4, 1024));
+            }
+        }
+        assert_eq!(sources.len(), 32);
+        // Each source value names its tensor, row and column.
+        let value = |k: usize, row: usize, col: usize| (k * 20_000 + row * 1024 + col) as f32;
+        for (k, (source, _, rows, cols)) in sources.iter().enumerate() {
+            let values: Vec<_> = (0..rows * cols)
+                .map(|i| value(k, i / cols, i % cols))
+                .collect();
+            sample.put(source, 0, &floats(&values));
+        }
+        assert_eq!(sample.parse(&entries), None);
+        let model = parse_fv51(&sample.data, "x").unwrap();
+        for (k, (_, name, rows, cols)) in sources.iter().enumerate() {
+            let t = &model.converted_directory[name];
+            assert_eq!(t.dims, [*rows as u64, *cols as u64]);
+            let newest_first = name.contains("_conv");
+            let expected: Vec<_> = (0..rows * cols)
+                .map(|i| {
+                    let row = i % rows;
+                    let row = if newest_first { rows - 1 - row } else { row };
+                    value(k, row, i / rows)
+                })
+                .collect();
+            assert!(
+                t.data(&model.converted).unwrap() == floats(&expected),
+                "{name}"
+            );
+        }
+    }
+    #[test]
+    fn limits_accept_their_exact_bounds() {
+        let mut full = container(&config());
+        let size = usize::try_from(FV51_HEADER_BYTES_MAX).unwrap();
+        full.resize(16 + size, b' ');
+        full[8..16].copy_from_slice(&FV51_HEADER_BYTES_MAX.to_le_bytes());
+        assert!(header(&full).is_ok());
+        let start = FV51_DATA_OFFSET_BYTES;
+        let count = u64::from(FV51_ENTRIES_MAX);
+        let file = vec![0u8; usize::try_from(start + 16 * count).unwrap()];
+        let long = |i: u64| format!("{i:0>width$}", width = FV51_NAME_BYTES_MAX as usize);
+        let entries: Vec<_> = (0..count)
+            .map(|i| tensor(&long(i), start + 16 * i, &[4]))
+            .collect();
+        assert!(table(&json!({ "entries": entries }), &file).is_ok());
+        let square = |error: f32| orthogonal(&floats(&[(1.0 + error).sqrt()]), 1);
+        assert!((FV51_ORTHOGONALITY_MAX - 0.001).abs() < f64::EPSILON);
+        for sign in [1.0, -1.0] {
+            assert!(square(sign * 0.000_999).is_ok());
+            assert_eq!(square(sign * 0.001_001).err(), Some(Error::Integrity));
+        }
     }
     proptest::proptest! {
         #[test]

@@ -85,7 +85,7 @@ The command spelling `serve-pool` maps to `CliSubcommand.serve_pool`, and `upgra
 
 **Effort.** `chat --effort` and `/generate` use the default of the loaded chat profile when the caller sets no effort. `/v1/chat/completions` always uses that default. `run` without `--effort` still means raw continuation.
 
-**`check`.** The command reads the model magic first. It rejects an `fv51` file with `invalid_argument` and the message `check has no reference engine for Neutrino-2.` It does this before it opens the reference file, loads the model or creates a Metal device.
+**`check`.** After the command validates its flags, it reads only the magic of the model file. It rejects an `fv51` file with `invalid_argument` and the message `check has no reference engine for Neutrino-2.` It does this before it opens the reference file, loads the model or creates a Metal device.
 
 `/info` and `/v1/models` report `weight_family = "fv51"`.
 

@@ -1,7 +1,5 @@
 //! The exact tensor set of a Neutrino-2 file and its mapping to engine names.
-use super::{
-    BYTE, EMBED_ROWS, F16, F32, FV51_ATTENTION, FV51_ROTATIONS, HEAD_ROWS, U32, fv51_attention_bits,
-};
+use super::{BYTE, F16, F32, FV51_ATTENTION, FV51_ROTATIONS, SIGNED, U32, fv51_attention_bits};
 use major_metal_core::limits::*;
 
 /// How a source tensor enters the model directory.
@@ -52,8 +50,8 @@ pub(super) fn expected() -> Vec<Expected> {
 
 fn globals() -> Vec<Expected> {
     let vocab = u64::from(VOCAB);
-    let [e4, e3, tail, plain] = EMBED_ROWS;
-    let [h4, h3, ht, h0] = HEAD_ROWS;
+    let [e4, e3, tail, plain] = FV51_EMBED_ROWS.map(u64::from);
+    let [h4, h3, ht, h0] = FV51_HEAD_ROWS.map(u64::from);
     let keep: [(&str, u32, &[u64]); 23] = [
         ("embed.sg", F32, &[2304]),
         ("embed.Q", F32, &[9, 9]),
@@ -76,8 +74,8 @@ fn globals() -> Vec<Expected> {
         ("head.t3_al", F16, &[ht]),
         ("head.t0_w", F16, &[h0, 2304]),
         ("head.inv_perm", U32, &[vocab]),
-        ("exp_lut_i8", BYTE, &[1024, 4]),
-        ("vocab_lut_i8", BYTE, &[1024, 4]),
+        ("exp_lut_i8", SIGNED, &[1024, 4]),
+        ("vocab_lut_i8", SIGNED, &[1024, 4]),
     ];
     let mut all: Vec<_> = keep
         .into_iter()
@@ -138,130 +136,165 @@ fn packed_layer(all: &mut Vec<Expected>, i: u32) {
     assert!(i < LAYERS);
 }
 
-fn control_layer(all: &mut Vec<Expected>, i: u32) {
-    let before = all.len();
-    let global = i % 6 == 5;
-    let mut add = |source: &str, tag: u32, shape: &[u64], name: &str, convert: bool| {
-        let name = format!("blk.{i}.{name}.weight");
-        let target = if convert {
-            Target::Convert(name)
-        } else {
-            Target::Rename(name)
-        };
-        all.push(item(
-            format!("side.layers.{i}.{source}"),
-            tag,
-            shape,
-            target,
-        ));
-    };
-    if global {
-        for axis in ["q", "k", "v"] {
-            let name = format!("attn_{axis}_inp_norm");
-            add(
-                &format!("{axis}_input_layernorm.weight"),
-                F32,
-                &[2304],
-                &name,
-                false,
-            );
-        }
-        add(
-            "attention_input.query",
-            F32,
-            &[3, 2304],
-            "attn_res_query",
-            false,
-        );
-    } else {
-        add("input_layernorm.weight", F32, &[2304], "attn_norm", false);
-        if i != 0 {
-            add(
-                "attention_input.query",
-                F32,
-                &[2304],
-                "attn_res_query",
-                false,
-            );
-        }
-    }
-    add("mlp_input.query", F32, &[2304], "ffn_res_query", false);
-    add(
+/// Source name, type, row-major shape, engine name and whether the stored order differs.
+type Control = (&'static str, u32, &'static [u64], &'static str, bool);
+const LOCAL_CONTROLS: [Control; 4] = [
+    ("input_layernorm.weight", F32, &[2304], "attn_norm", false),
+    (
+        "attention_input.query",
+        F32,
+        &[2304],
+        "attn_res_query",
+        false,
+    ),
+    (
+        "self_attn.k_proj.sconv.conv1d.weight",
+        F32,
+        &[1024, 1, 4],
+        "attn_k_conv",
+        false,
+    ),
+    (
+        "self_attn.v_proj.sconv.conv1d.weight",
+        F32,
+        &[1024, 1, 4],
+        "attn_v_conv",
+        false,
+    ),
+];
+const GLOBAL_CONTROLS: [Control; 8] = [
+    (
+        "q_input_layernorm.weight",
+        F32,
+        &[2304],
+        "attn_q_inp_norm",
+        false,
+    ),
+    (
+        "k_input_layernorm.weight",
+        F32,
+        &[2304],
+        "attn_k_inp_norm",
+        false,
+    ),
+    (
+        "v_input_layernorm.weight",
+        F32,
+        &[2304],
+        "attn_v_inp_norm",
+        false,
+    ),
+    (
+        "attention_input.query",
+        F32,
+        &[3, 2304],
+        "attn_res_query",
+        false,
+    ),
+    (
+        "self_attn.k_proj.sconv.static_weight",
+        F32,
+        &[4, 1024],
+        "attn_k_conv",
+        true,
+    ),
+    (
+        "self_attn.k_proj.sconv.weight_proj.weight",
+        F32,
+        &[32, 2304],
+        "attn_k_conv_proj",
+        false,
+    ),
+    (
+        "self_attn.v_proj.sconv.static_weight",
+        F32,
+        &[4, 1024],
+        "attn_v_conv",
+        true,
+    ),
+    (
+        "self_attn.v_proj.sconv.weight_proj.weight",
+        F32,
+        &[32, 2304],
+        "attn_v_conv_proj",
+        false,
+    ),
+];
+const LAYER_CONTROLS: [Control; 9] = [
+    ("mlp_input.query", F32, &[2304], "ffn_res_query", false),
+    (
         "post_attention_layernorm.weight",
         F32,
         &[2304],
         "ffn_norm",
         false,
-    );
-    for (source, name) in [("attention", "attn"), ("mlp", "ffn")] {
-        let source = format!("post_{source}_convolution.conv1d.weight");
-        add(
-            &source,
-            F32,
-            &[2304, 1, 4],
-            &format!("{name}_post_conv"),
-            false,
-        );
-    }
-    for axis in ["k", "v"] {
-        let source = format!("self_attn.{axis}_proj.sconv");
-        let name = format!("attn_{axis}_conv");
-        if global {
-            add(
-                &format!("{source}.static_weight"),
-                F32,
-                &[4, 1024],
-                &name,
-                true,
-            );
-            let proj = format!("{name}_proj");
-            add(
-                &format!("{source}.weight_proj.weight"),
-                F32,
-                &[32, 2304],
-                &proj,
-                false,
-            );
-        } else {
-            add(
-                &format!("{source}.conv1d.weight"),
-                F32,
-                &[1024, 1, 4],
-                &name,
-                false,
-            );
-        }
-    }
-    let rel = "self_attn.relative_position_bias";
-    add(
+    ),
+    (
+        "post_attention_convolution.conv1d.weight",
+        F32,
+        &[2304, 1, 4],
+        "attn_post_conv",
+        false,
+    ),
+    (
+        "post_mlp_convolution.conv1d.weight",
+        F32,
+        &[2304, 1, 4],
+        "ffn_post_conv",
+        false,
+    ),
+    (
         "self_attn.q_proj.norm.scale",
         F32,
         &[24, 128],
         "attn_q_clip",
         false,
-    );
-    add(
-        &format!("{rel}.norm.scale"),
+    ),
+    (
+        "self_attn.relative_position_bias.norm.scale",
         F32,
         &[24, 16],
         "attn_rel_clip",
         false,
-    );
-    add(
-        &format!("{rel}.proj"),
+    ),
+    (
+        "self_attn.relative_position_bias.proj",
         F32,
         &[16, 1024],
         "attn_rel_bias",
         true,
-    );
-    add(
+    ),
+    (
         "self_attn.sink_proj.weight",
         F32,
         &[24, 2304],
         "attn_sink_proj",
         false,
-    );
-    add("mlp.gate.weight", F16, &[128, 2304], "ffn_gate_inp", false);
+    ),
+    ("mlp.gate.weight", F16, &[128, 2304], "ffn_gate_inp", false),
+];
+
+fn control_layer(all: &mut Vec<Expected>, i: u32) {
+    let before = all.len();
+    let kind = if i % 6 == 5 {
+        &GLOBAL_CONTROLS[..]
+    } else {
+        &LOCAL_CONTROLS[..]
+    };
+    for (source, tag, shape, name, convert) in kind.iter().chain(&LAYER_CONTROLS) {
+        // The first layer has no history to query.
+        if i == 0 && *source == "attention_input.query" {
+            continue;
+        }
+        let name = format!("blk.{i}.{name}.weight");
+        let target = if *convert {
+            Target::Convert(name)
+        } else {
+            Target::Rename(name)
+        };
+        let source = format!("side.layers.{i}.{source}");
+        all.push(item(source, *tag, shape, target));
+    }
     assert!(all.len() > before);
     assert!(i < LAYERS);
 }

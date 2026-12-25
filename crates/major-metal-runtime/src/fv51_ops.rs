@@ -7,12 +7,15 @@ use major_metal_format::{FV51_ATTENTION, FV51_ROTATIONS, fv51_attention_bits};
 /// Layers whose query and output projections carry a low-rank correction.
 const LOW_RANK_LAYERS: std::ops::Range<u32> = 6..18;
 /// Output tables: names of the codes and scales, code width tag, rows and first output row.
-const HEAD_TABLES: [(&str, &str, u32, u32, u32); 3] = [
-    ("t1_pay", "t1_sc", 4, 32_768, 0),
-    ("t2_pay", "t2_sc", 3, 65_536, 32_768),
-    ("t3_pay", "t3_al", TRELLIS_TAG, 101_696, 98_304),
-];
-const HEAD_PLAIN_START: u32 = 200_000;
+const HEAD_TABLES: [(&str, &str, u32, u32, u32); 3] = {
+    let [n4, n3, trellis, _] = FV51_HEAD_ROWS;
+    [
+        ("t1_pay", "t1_sc", 4, n4, 0),
+        ("t2_pay", "t2_sc", 3, n3, n4),
+        ("t3_pay", "t3_al", TRELLIS_TAG, trellis, n4 + n3),
+    ]
+};
+const HEAD_PLAIN_START: u32 = VOCAB - FV51_HEAD_ROWS[3];
 /// `k_fv51_mm_*` tag for rate-8 trellis codes, which hold two bits per weight.
 const TRELLIS_TAG: u32 = 8;
 

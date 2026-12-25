@@ -65,6 +65,15 @@ pub(super) fn install(
     model: &Model,
     accept: impl FnOnce() -> Result<bool>,
 ) -> Result<Option<PathBuf>> {
+    install_with(models, model, accept, fetch)
+}
+
+fn install_with(
+    models: &Path,
+    model: &Model,
+    accept: impl FnOnce() -> Result<bool>,
+    fetch: impl Fn(&Path, &str, &Asset) -> Result<()>,
+) -> Result<Option<PathBuf>> {
     let dir = models.join(model.directory);
     let mut missing = Vec::new();
     for asset in model.files {
@@ -143,6 +152,38 @@ mod tests {
             }
             fs::write(&path, b"abc").unwrap();
         }
+    }
+    #[test]
+    fn a_failed_download_keeps_verified_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = pair();
+        let home = dir.path().join(model.directory);
+        let calls = std::cell::RefCell::new(Vec::new());
+        let run = |broken: &str| {
+            calls.borrow_mut().clear();
+            install_with(
+                dir.path(),
+                &model,
+                || Ok(true),
+                |to, _, asset| {
+                    calls.borrow_mut().push(asset.name);
+                    if asset.name == broken {
+                        return Err("Model download failed.".into());
+                    }
+                    Ok(fs::write(to.join(asset.name), b"abc")?)
+                },
+            )
+        };
+        // The first file fails, so nothing stays.
+        assert!(run("tokenizer.json").is_err());
+        assert!(!home.exists());
+        // The second file fails, so the first one stays and the next run skips it.
+        assert!(run("weights").is_err());
+        assert_eq!(*calls.borrow(), ["tokenizer.json", "weights"]);
+        assert_eq!(fs::read(home.join("tokenizer.json")).unwrap(), b"abc");
+        assert!(!home.join("weights").exists());
+        assert_eq!(run("").unwrap(), Some(home.join("weights")));
+        assert_eq!(*calls.borrow(), ["weights"]);
     }
     #[test]
     fn declined_terms_leave_no_trace() {

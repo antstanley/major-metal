@@ -25,7 +25,8 @@ case "$1" in
     "$base/$ASSET.sha256") cat "$DIST/$ASSET.sha256" ;;
     "$base/$ASSET") cp "$DIST/$ASSET" "$out"
         if [ -n "$CORRUPT" ]; then printf oops >> "$out"; fi ;;
-    https://huggingface.co/*/*.gguf|https://huggingface.co/*/tokenizer.json|https://huggingface.co/*/*.weights)
+    https://huggingface.co/*.gguf|https://huggingface.co/*/tokenizer.json|\
+    https://huggingface.co/*.weights)
         printf '%s' "$1" > "$HOME/model-url"
         printf truncated > "$out" ;;
     *) exit 2 ;;

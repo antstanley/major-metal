@@ -1,5 +1,6 @@
 //! Inkling text boundary. The tokenizer takes borrowed GGUF metadata through core
-//! types or a `tokenizer.json` file, then owns compact token bytes and pair ranks independently of the mapping.
+//! types or a `tokenizer.json` file. It then owns compact token bytes and pair ranks, so the
+//! mapping can be released.
 #![forbid(unsafe_code)]
 mod chat_codec;
 mod tokenizer;

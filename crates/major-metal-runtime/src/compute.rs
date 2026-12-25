@@ -75,65 +75,71 @@ pub(crate) struct ResolvedWeights {
     pub fv51: Option<crate::fv51_ops::Fv51Globals>,
 }
 
+impl LayerWeights {
+    fn resolve(model: &Weights, i: u32) -> Self {
+        assert!(i < LAYERS);
+        let p = format!("blk.{i}");
+        let proj = |name: &str| match model.manifest.weight_family {
+            WeightFamily::Trellis => model
+                .resolve_trellis(&format!("{p}.{name}"), None)
+                .ok()
+                .map(|w| ProjWeight::Trellis(Box::new(w))),
+            WeightFamily::BlockQuant => model
+                .resolve_quant(&format!("{p}.{name}.weight"))
+                .ok()
+                .map(ProjWeight::Quant),
+            WeightFamily::Fv51 => model.resolve_fv51(i, name).ok(),
+        };
+        let axes = ["q", "k", "v", "ffn"];
+        let slots = ["down", "forget", "gain"];
+        let loop_ctrl = std::array::from_fn(|a| {
+            std::array::from_fn(|s| {
+                model
+                    .resolve_quant(&format!("{p}.loop_{}_ctrl_{}.weight", axes[a], slots[s]))
+                    .ok()
+            })
+        });
+        LayerWeights {
+            attn_res_query: model.tensor(&format!("{p}.attn_res_query.weight")).ok(),
+            attn_norm: model.tensor(&format!("{p}.attn_norm.weight")).ok(),
+            attn_inp_norm: [
+                model.tensor(&format!("{p}.attn_q_inp_norm.weight")).ok(),
+                model.tensor(&format!("{p}.attn_k_inp_norm.weight")).ok(),
+                model.tensor(&format!("{p}.attn_v_inp_norm.weight")).ok(),
+            ],
+            attn_q_clip: model.tensor(&format!("{p}.attn_q_clip.weight")).ok(),
+            attn_rel_clip: model.tensor(&format!("{p}.attn_rel_clip.weight")).ok(),
+            attn_rel_bias: model.tensor(&format!("{p}.attn_rel_bias.weight")).ok(),
+            exp_probs_b: model.tensor(&format!("{p}.exp_probs_b.bias")).ok(),
+            loop_msg_query: model.tensor(&format!("{p}.loop_msg_query.weight")).ok(),
+            ffn_res_query: model.tensor(&format!("{p}.ffn_res_query.weight")).ok(),
+            ffn_norm: model.tensor(&format!("{p}.ffn_norm.weight")).ok(),
+            attn_sink_proj: model
+                .resolve_quant(&format!("{p}.attn_sink_proj.weight"))
+                .ok(),
+            ffn_gate_inp: model
+                .resolve_quant(&format!("{p}.ffn_gate_inp.weight"))
+                .ok(),
+            loop_ctrl,
+            attn_q: proj("attn_q"),
+            attn_k: proj("attn_k"),
+            attn_v: proj("attn_v"),
+            attn_gate: proj("attn_gate"),
+            attn_rel: proj("attn_rel"),
+            attn_output: proj("attn_output"),
+            attn_k_conv_proj: proj("attn_k_conv_proj"),
+            attn_v_conv_proj: proj("attn_v_conv_proj"),
+            ffn_gate_up_exps: proj("ffn_gate_up_exps"),
+            ffn_down_exps: proj("ffn_down_exps"),
+        }
+    }
+}
+
 impl ResolvedWeights {
     fn resolve(model: &Weights) -> Self {
-        let mut layers = Vec::with_capacity(LAYERS as usize);
-        for i in 0..LAYERS {
-            let p = format!("blk.{i}");
-            let proj = |name: &str| match model.manifest.weight_family {
-                WeightFamily::Trellis => model
-                    .resolve_trellis(&format!("{p}.{name}"), None)
-                    .ok()
-                    .map(|w| ProjWeight::Trellis(Box::new(w))),
-                WeightFamily::BlockQuant => model
-                    .resolve_quant(&format!("{p}.{name}.weight"))
-                    .ok()
-                    .map(ProjWeight::Quant),
-                WeightFamily::Fv51 => model.resolve_fv51(i, name).ok(),
-            };
-            let axes = ["q", "k", "v", "ffn"];
-            let slots = ["down", "forget", "gain"];
-            let loop_ctrl = std::array::from_fn(|a| {
-                std::array::from_fn(|s| {
-                    model
-                        .resolve_quant(&format!("{p}.loop_{}_ctrl_{}.weight", axes[a], slots[s]))
-                        .ok()
-                })
-            });
-            layers.push(LayerWeights {
-                attn_res_query: model.tensor(&format!("{p}.attn_res_query.weight")).ok(),
-                attn_norm: model.tensor(&format!("{p}.attn_norm.weight")).ok(),
-                attn_inp_norm: [
-                    model.tensor(&format!("{p}.attn_q_inp_norm.weight")).ok(),
-                    model.tensor(&format!("{p}.attn_k_inp_norm.weight")).ok(),
-                    model.tensor(&format!("{p}.attn_v_inp_norm.weight")).ok(),
-                ],
-                attn_q_clip: model.tensor(&format!("{p}.attn_q_clip.weight")).ok(),
-                attn_rel_clip: model.tensor(&format!("{p}.attn_rel_clip.weight")).ok(),
-                attn_rel_bias: model.tensor(&format!("{p}.attn_rel_bias.weight")).ok(),
-                exp_probs_b: model.tensor(&format!("{p}.exp_probs_b.bias")).ok(),
-                loop_msg_query: model.tensor(&format!("{p}.loop_msg_query.weight")).ok(),
-                ffn_res_query: model.tensor(&format!("{p}.ffn_res_query.weight")).ok(),
-                ffn_norm: model.tensor(&format!("{p}.ffn_norm.weight")).ok(),
-                attn_sink_proj: model
-                    .resolve_quant(&format!("{p}.attn_sink_proj.weight"))
-                    .ok(),
-                ffn_gate_inp: model
-                    .resolve_quant(&format!("{p}.ffn_gate_inp.weight"))
-                    .ok(),
-                loop_ctrl,
-                attn_q: proj("attn_q"),
-                attn_k: proj("attn_k"),
-                attn_v: proj("attn_v"),
-                attn_gate: proj("attn_gate"),
-                attn_rel: proj("attn_rel"),
-                attn_output: proj("attn_output"),
-                attn_k_conv_proj: proj("attn_k_conv_proj"),
-                attn_v_conv_proj: proj("attn_v_conv_proj"),
-                ffn_gate_up_exps: proj("ffn_gate_up_exps"),
-                ffn_down_exps: proj("ffn_down_exps"),
-            });
-        }
+        let layers = (0..LAYERS)
+            .map(|i| LayerWeights::resolve(model, i))
+            .collect();
         let token_embd_trellis = (|| -> Result<[BufferBinding; 6]> {
             Ok([
                 model.tensor("token_embd.trellis_codes")?,

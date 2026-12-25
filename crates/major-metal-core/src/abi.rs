@@ -631,6 +631,7 @@ impl Args {
         let n = u64::from(self.batch);
         let (w, h) = (u64::from(self.width), u64::from(self.height));
         let vocab = u64::from(VOCAB);
+        let [e4, e3, tail, plain] = FV51_EMBED_ROWS.map(u64::from);
         match name {
             "k_fv51_rot"
                 if matches!((self.height, self.block), (9, 256 | 128) | (3, 1024))
@@ -651,13 +652,13 @@ impl Args {
                     4 * n,
                     vocab,
                     4 * vocab,
-                    16_384 * 1152,
-                    16_384 * 36,
-                    32_768 * 864,
-                    32_768 * 36,
-                    150_848 * 504,
-                    150_848 * 2,
-                    58 * 4 * 2304,
+                    e4 * 1152,
+                    e4 * 36,
+                    e3 * 864,
+                    e3 * 36,
+                    tail * 504,
+                    tail * 2,
+                    plain * 4 * 2304,
                     FV51_LUT_BYTES,
                     4 * 2304,
                     4 * 81,

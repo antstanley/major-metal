@@ -211,10 +211,9 @@ fn chat(
         if n as u64 > CLI_PROMPT_FILE_BYTES_MAX {
             return Err("line too long".into());
         }
-        turns.push(ChatTurn {
-            role: Role::User,
-            content: line.trim_end().into(),
-        });
+        let content = line.trim_end().into();
+        let role = Role::User;
+        turns.push(ChatTurn { role, content });
         let all = tok.chat(&turns, effort, &[])?;
         // Re-encoding can canonicalize tool arguments or partial frames. Rebuild on mismatch.
         if !all.starts_with(lane.context()) {

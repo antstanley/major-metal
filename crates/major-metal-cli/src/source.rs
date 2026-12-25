@@ -1,7 +1,7 @@
 //! Model containers that the CLI opens. A GGUF holds its own vocabulary. The Neutrino-2 file
 //! needs the `tokenizer.json` that its publisher ships in the same directory.
 use crate::Result;
-use major_metal_core::{ports::*, *};
+use major_metal_core::{limits::*, ports::*, *};
 use major_metal_metal::open_mmap;
 use major_metal_runtime::{self as rt, *};
 use major_metal_text::Tokenizer;
@@ -26,17 +26,26 @@ fn open_vocabulary(weights: &Path) -> Result<Arc<dyn MappedFile>> {
     if !beside.try_exists()? {
         return Err(VOCABULARY_HINT.into());
     }
+    // The caller hashes the whole file, so check its size first.
+    let length = std::fs::metadata(&beside)?.len();
+    if !(1..=TOKENIZER_JSON_BYTES_MAX).contains(&length) {
+        return Err(major_metal_text::Error::Limit.into());
+    }
     Ok(open_mmap(&beside).map_err(rt::Error::from)?)
 }
 
 impl<'a> Source<'a> {
     /// Estimate the family before parsing. Both GGUF families share the smaller chunk tier.
-    pub fn family(file: &[u8]) -> WeightFamily {
-        if is_fv51(file) {
+    /// Reject the server file here, before its size can fail the memory check.
+    pub fn family(file: &[u8]) -> Result<WeightFamily> {
+        if is_fv51_server(file) {
+            return Err(FormatError::Unsupported.into());
+        }
+        Ok(if is_fv51(file) {
             WeightFamily::Fv51
         } else {
             WeightFamily::Trellis
-        }
+        })
     }
     /// Read the first bytes only. An unreadable file is left to the loader to report.
     pub fn is_fv51_path(path: &Path) -> bool {
@@ -108,7 +117,14 @@ mod tests {
         ] {
             std::fs::write(&path, bytes).unwrap();
             assert_eq!(Source::is_fv51_path(&path), fv51);
-            assert_eq!(Source::family(bytes) == WeightFamily::Fv51, fv51);
+            let family = Source::family(bytes).ok();
+            // Memory admission needs a family, so the server file cannot reach it.
+            let expected = match (fv51, bytes.starts_with(b"FERM")) {
+                (true, true) => None,
+                (true, false) => Some(WeightFamily::Fv51),
+                (false, _) => Some(WeightFamily::Trellis),
+            };
+            assert_eq!(family, expected);
         }
         assert!(!Source::is_fv51_path(&dir.path().join("absent")));
         assert!(!Source::is_fv51_path(dir.path()));
@@ -125,6 +141,22 @@ mod tests {
         assert_eq!(body["message"], VOCABULARY_HINT);
         std::fs::write(named.path().join(VOCABULARY_FILE), b"right").unwrap();
         assert_eq!(open_vocabulary(&link).unwrap().as_slice(), b"right");
+        // Check the size before the whole file is read.
+        let file = std::fs::File::create(named.path().join(VOCABULARY_FILE)).unwrap();
+        for (length, accepted) in [
+            (0, false),
+            (TOKENIZER_JSON_BYTES_MAX, true),
+            (TOKENIZER_JSON_BYTES_MAX + 1, false),
+        ] {
+            file.set_len(length).unwrap();
+            match open_vocabulary(&link) {
+                Ok(_) => assert!(accepted),
+                Err(e) => {
+                    assert!(!accepted);
+                    assert_eq!(e.envelope()["code"], "invalid_text");
+                }
+            }
+        }
     }
     #[test]
     fn check_rejects_neutrino_before_it_opens_the_reference() {
@@ -163,13 +195,16 @@ mod tests {
     }
     #[test]
     fn server_file_has_a_specific_message() {
-        let error = Source::parse(b"FERMV510........", Path::new("m"))
-            .err()
-            .unwrap();
-        let body = error.envelope();
-        assert_eq!(body["code"], "invalid_format");
+        let file = b"FERMV510........";
         let expected =
             "This is the Neutrino-2 server file. Download neutrino-2-mac.weights instead.";
-        assert_eq!(body["message"], expected);
+        for error in [
+            Source::family(file).err(),
+            Source::parse(file, Path::new("m")).err(),
+        ] {
+            let body = error.unwrap().envelope();
+            assert_eq!(body["code"], "invalid_format");
+            assert_eq!(body["message"], expected);
+        }
     }
 }
