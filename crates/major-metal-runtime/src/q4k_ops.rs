@@ -3,7 +3,7 @@ use major_metal_core::{WeightFamily, abi::Args, limits::*, ports::BufferBinding}
 
 impl Weights {
     pub(crate) fn resolve_quant(&self, name: &str) -> Result<QuantWeight> {
-        let t = self.directory.get(name).ok_or(Error::Missing)?;
+        let (_, t, _) = self.locate(name)?;
         let (w, h, experts) = match t.dims[..] {
             [w, h] => (w, h, 1),
             [w, h, e] => (w, h, e),
@@ -69,10 +69,16 @@ impl Commands<'_> {
             length: w.length,
             ..Args::default()
         };
+        // The half-precision tile would make batched FV51 rows differ from scalar rows.
+        let tiled = match self.model.manifest.weight_family {
+            WeightFamily::Trellis | WeightFamily::BlockQuant => true,
+            WeightFamily::Fv51 => false,
+        };
         let op = if w.is_output {
             "k_q6k_head"
-        } else if (w.experts == 1 && batch >= MOE_TILE_SIMT_THRESHOLD
-            || w.experts > 1 && batch >= MOE_TILE_SIMT_THRESHOLD * ACTIVE_EXPERTS)
+        } else if tiled
+            && (w.experts == 1 && batch >= MOE_TILE_SIMT_THRESHOLD
+                || w.experts > 1 && batch >= MOE_TILE_SIMT_THRESHOLD * ACTIVE_EXPERTS)
             && w.height.is_multiple_of(16)
             && w.width.is_multiple_of(16)
             && w.height <= 3072
@@ -107,7 +113,23 @@ impl Commands<'_> {
         match w {
             ProjWeight::Trellis(t) => self.trellis_resolved(t, x, ids, batch),
             ProjWeight::Quant(q) => self.quant_resolved(q, x, ids, batch),
+            ProjWeight::Fv51(w) => self.fv51_resolved(w, x, ids, batch),
         }
+    }
+    /// Lay out one normalized row per token as the first expert stage reads it.
+    pub(crate) fn expert_inputs(&mut self, x: &BufferBinding, batch: u32) -> Result<BufferBinding> {
+        let height = match self.model.manifest.weight_family {
+            WeightFamily::Trellis => 16,
+            WeightFamily::BlockQuant => 8,
+            // The eight slots of a token read one shared row.
+            WeightFamily::Fv51 => return Ok(x.clone()),
+        };
+        let args = Args {
+            height,
+            batch,
+            ..Args::default()
+        };
+        self.op("k_expand", args, std::slice::from_ref(x))
     }
     #[allow(dead_code)]
     pub(crate) fn project(
@@ -120,6 +142,15 @@ impl Commands<'_> {
         match self.model.manifest.weight_family {
             WeightFamily::Trellis => self.trellis(stem, x, ids, batch, None),
             WeightFamily::BlockQuant => self.quant(&format!("{stem}.weight"), x, ids, batch),
+            WeightFamily::Fv51 => {
+                let (layer, name) = stem
+                    .strip_prefix("blk.")
+                    .and_then(|s| s.split_once('.'))
+                    .ok_or(Error::Missing)?;
+                let layer = layer.parse().map_err(|_| Error::Missing)?;
+                let w = self.model.resolve_fv51(layer, name)?;
+                self.project_resolved(&w, x, ids, batch)
+            }
         }
     }
 }

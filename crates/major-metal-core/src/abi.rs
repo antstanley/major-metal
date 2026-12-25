@@ -146,6 +146,8 @@ impl Args {
             | "k_trellis_wdec_fp16"
             | "k_trellis_gemm_f16"
             | "k_trellis_mm_moe_tiled" => self.tiled(name),
+            "k_fv51_rot" | "k_fv51_mm_b1" | "k_fv51_mm_tiled" | "k_fv51_moe" | "k_fv51_embed"
+            | "k_fv51_gather" => self.fv51(name),
             "k_q4k_embed" => self.quant(true),
             "k_q4k_mm_dec" | "k_q4k_moe_dec" | "k_q6k_head" => self.quant(false),
             "k_attn_sparse" | "k_kv_wht4_pack" | "k_attn_swa_dec" | "k_attn_full_dec"
@@ -622,6 +624,135 @@ impl Args {
     }
 }
 
+impl Args {
+    /// Neutrino-2 projections. `tag` holds the code width of a dense matrix (3, 4 or 5 bits)
+    /// or 8 for the output trellis, and `block` holds the Hadamard order of a rotation.
+    fn fv51(&self, name: &str) -> Result<Signature> {
+        let n = u64::from(self.batch);
+        let (w, h) = (u64::from(self.width), u64::from(self.height));
+        let vocab = u64::from(VOCAB);
+        let [e4, e3, tail, plain] = FV51_EMBED_ROWS.map(u64::from);
+        match name {
+            "k_fv51_rot"
+                if matches!((self.height, self.block), (9, 256 | 128) | (3, 1024))
+                    && self.width == self.height * self.block =>
+            {
+                let row = 4 * w;
+                Signature::groups(1, self.batch, 256, vec![row * n, row * n, row, 4 * h * h])
+            }
+            "k_fv51_mm_b1" if self.batch == 1 => self.fv51_dense(1),
+            "k_fv51_mm_tiled" => self.fv51_dense(FV51_SHARED_ROWS),
+            "k_fv51_moe" => self.fv51_experts(),
+            "k_fv51_embed" => Signature::groups(
+                1,
+                self.batch,
+                256,
+                vec![
+                    4 * 2304 * n,
+                    4 * n,
+                    vocab,
+                    4 * vocab,
+                    e4 * 1152,
+                    e4 * 36,
+                    e3 * 864,
+                    e3 * 36,
+                    tail * 504,
+                    tail * 2,
+                    plain * 4 * 2304,
+                    FV51_LUT_BYTES,
+                    4 * 2304,
+                    4 * 81,
+                ],
+            ),
+            "k_fv51_gather" => Signature::groups(
+                VOCAB.div_ceil(32),
+                1,
+                32,
+                vec![4 * vocab, 4 * vocab, 4 * vocab],
+            ),
+            _ => Err(BackendError::Binding),
+        }
+    }
+    fn fv51_dense(&self, shared: u32) -> Result<Signature> {
+        // Bits per weight in quarters, and weights that share one scale.
+        let (quarter_bits, group) = match self.tag {
+            3 => (12, 128),
+            4 => (16, 128),
+            5 => (20, 64),
+            8 => (8, 0),
+            _ => return Err(BackendError::Binding),
+        };
+        let cyclic = self.tag != 8 || self.width.is_multiple_of(576);
+        if !matches!(self.width, 2304 | 3072)
+            || self.height == 0
+            || self.height > PADDED_VOCAB
+            || !self.height.is_multiple_of(FV51_TILE_ROWS)
+            || !cyclic
+        {
+            return Err(BackendError::Bounds);
+        }
+        let (w, h) = (u64::from(self.width), u64::from(self.height));
+        let n = u64::from(self.batch);
+        let scales = h * w.checked_div(group).unwrap_or(1);
+        assert!(shared > 0);
+        assert!(scales >= h);
+        Signature::groups(
+            self.height / FV51_TILE_ROWS,
+            self.batch.div_ceil(shared),
+            32,
+            vec![
+                4 * h * n,
+                4 * w * n,
+                w * h * quarter_bits / 32,
+                2 * scales,
+                FV51_LUT_BYTES,
+            ],
+        )
+    }
+    /// One group per 32 output rows and routed slot. Bit 0 of `flags` shares one input row
+    /// between the eight slots of a token.
+    fn fv51_experts(&self) -> Result<Signature> {
+        let stage = self.param[0];
+        let width = if stage == 0 { EMBEDDING } else { EXPERT_DIM };
+        let (w, h) = (u64::from(width), u64::from(EMBEDDING));
+        let experts = u64::from(EXPERTS);
+        // The lowest and highest rate bound every valid payload.
+        let sizes = [FV51_RATE_MIN, FV51_RATE_MAX].map(|r| experts * h * w * u64::from(r) / 32);
+        if stage > 1
+            || self.width != width
+            || self.height != EMBEDDING
+            || self.experts != EXPERTS
+            || self.flags > 1
+            || !self.batch.is_multiple_of(ACTIVE_EXPERTS)
+            || !(sizes[0]..=sizes[1]).contains(&self.length)
+        {
+            return Err(BackendError::Bounds);
+        }
+        let n = u64::from(self.batch);
+        let rows = if self.flags == 1 {
+            n / u64::from(ACTIVE_EXPERTS)
+        } else {
+            n
+        };
+        assert!(rows > 0);
+        assert!(sizes[0] < sizes[1]);
+        Signature::groups(
+            EMBEDDING / FV51_TILE_ROWS,
+            self.batch,
+            32,
+            vec![
+                4 * h * n,
+                4 * w * rows,
+                self.length,
+                2 * experts * h,
+                16 * experts,
+                FV51_LUT_BYTES,
+                4 * n,
+            ],
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,5 +905,120 @@ mod tests {
             paged.signature("k_attn_sparse_paged").unwrap().threads,
             [256, 1, 1]
         );
+    }
+
+    #[test]
+    fn fv51_dense_footprints_follow_the_code_width() {
+        let base = Args {
+            width: 2304,
+            height: 1024,
+            batch: 1,
+            tag: 4,
+            ..Default::default()
+        };
+        let sig = base.signature("k_fv51_mm_b1").unwrap();
+        assert_eq!(sig.grid, [32 * 32, 1, 1]);
+        assert_eq!(sig.bytes[2..5], [1_179_648, 36_864, 4096]);
+        let five = Args { tag: 5, ..base }.signature("k_fv51_mm_b1").unwrap();
+        assert_eq!(five.bytes[2..4], [1_474_560, 73_728]);
+        let head = |tag, height| {
+            Args {
+                tag,
+                height,
+                ..base
+            }
+            .signature("k_fv51_mm_b1")
+            .unwrap()
+        };
+        assert_eq!(head(3, 65_536).bytes[2..4], [56_623_104, 2_359_296]);
+        assert_eq!(head(8, 101_696).bytes[2..4], [58_576_896, 203_392]);
+        for (batch, groups) in [(1, 1), (8, 1), (9, 2), (16, 2)] {
+            let sig = Args { batch, ..base }.signature("k_fv51_mm_tiled").unwrap();
+            assert_eq!(sig.grid[1], groups);
+        }
+        for bad in [
+            Args { batch: 2, ..base },
+            Args { tag: 6, ..base },
+            Args {
+                width: 2300,
+                ..base
+            },
+            Args { height: 0, ..base },
+            Args {
+                height: 1040,
+                ..base
+            },
+            Args {
+                height: PADDED_VOCAB + 32,
+                ..base
+            },
+            Args {
+                width: 3072,
+                tag: 8,
+                ..base
+            },
+        ] {
+            assert!(bad.signature("k_fv51_mm_b1").is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn fv51_routed_and_rotated_footprints_are_exact() {
+        let lowest = 128 * 2304 * 2304 / 8;
+        let base = Args {
+            width: 2304,
+            height: 2304,
+            batch: 16,
+            experts: 128,
+            flags: 1,
+            length: lowest,
+            ..Default::default()
+        };
+        let sig = base.signature("k_fv51_moe").unwrap();
+        assert_eq!(sig.grid, [72 * 32, 16, 1]);
+        assert_eq!(sig.bytes[1], 2 * 4 * 2304);
+        let own = Args { flags: 0, ..base }.signature("k_fv51_moe").unwrap();
+        assert_eq!(own.bytes[1], 16 * 4 * 2304);
+        for bad in [
+            Args {
+                length: lowest - 1,
+                ..base
+            },
+            Args {
+                length: 2 * lowest + 1,
+                ..base
+            },
+            Args { batch: 9, ..base },
+            Args { flags: 2, ..base },
+            Args { experts: 1, ..base },
+            Args {
+                param: [1, 0, 0, 0],
+                ..base
+            },
+            Args {
+                param: [2, 0, 0, 0],
+                ..base
+            },
+        ] {
+            assert!(bad.signature("k_fv51_moe").is_err(), "{bad:?}");
+        }
+        let rot = |height, block| Args {
+            width: height * block,
+            height,
+            block,
+            batch: 1,
+            ..Default::default()
+        };
+        for (n, k) in [(9, 256), (9, 128), (3, 1024)] {
+            let sig = rot(n, k).signature("k_fv51_rot").unwrap();
+            assert_eq!(sig.bytes[3], 4 * u64::from(n * n));
+            assert_eq!(sig.bytes[0], 4 * u64::from(n * k));
+        }
+        assert!(rot(3, 256).signature("k_fv51_rot").is_err());
+        let narrow = Args {
+            width: 256,
+            ..rot(9, 256)
+        };
+        assert!(narrow.signature("k_fv51_rot").is_err());
     }
 }

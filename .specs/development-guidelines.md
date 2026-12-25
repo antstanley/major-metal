@@ -1,6 +1,6 @@
 # Development Guidelines
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** Repo-wide
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** antstanley · **Scope:** Repo-wide
 
 These are the rules of the road for everyone — humans and AI agents — writing code in `major-metal`. The discipline rests on four pillars: **Tiger Style** defensive engineering (safety, performance, developer experience — in that order), **safe Rust** with `#![forbid(unsafe_code)]` outside the isolated Metal/OS adapter, **explicit bounds** on every resource and loop, and **jujutsu (`jj`)** version control.
 
@@ -48,10 +48,11 @@ Validate at every boundary where data crosses from a place you do not control in
 | Boundary | What to validate | How |
 |---|---|---|
 | External HTTP / CLI request → handler | JSON shape, token counts, prompt byte size, enum values, sampling ranges | Typed boundary parser validated against `canonical-types.schema.json` before `major-metal-runtime` sees the request |
-| Disk / `mmap` GGUF, `IKV1`, `IRX1` read | Magic, format version, alignment, range overlap, checked offsets and format-specific integrity fields | Validate every read using checked slices in `major-metal-format`, including files produced locally |
+| Disk / `mmap` GGUF, `FV51MAC1`, `IKV1`, `IRX1` read | Magic, format version, alignment, range overlap, checked offsets and format-specific integrity fields | Validate every read using checked slices in `major-metal-format`, including files produced locally |
+| Disk `tokenizer.json` read | File size, entry counts, token length, contiguous IDs and the exact pre-tokenizer | Validate while deserializing into typed collections in `major-metal-text` |
 | Core → `major-metal-metal` adapter | Buffer bounds, 16-byte / page alignment, grid dimensions, threadgroup memory cap, `MemoryBudget` headroom | Precondition assertions on Rust entry plus checked byte-range arithmetic before any `unsafe` FFI call |
 | `major-metal-metal` adapter → core | Command buffer completion status, non-zero device limits, finite output logits | Inspect `MTLCommandBufferStatus` and `NSError`; return typed `BackendError` on failure |
-| Core → GPU kernel arguments | Non-zero dimensions, tile bounds, valid quant/trellis bit-rate tags (`R in 1..=4`) | Compile-time struct size assertions (`size_of::<Args>()`) paired with runtime precondition checks before dispatch |
+| Core → GPU kernel arguments | Non-zero dimensions, tile bounds, valid quant/trellis bit-rate tags (`R in 1..=4`, or `4..=8` per four-weight step for `fv51`) | Compile-time struct size assertions (`size_of::<Args>()`) paired with runtime precondition checks before dispatch |
 
 ### Assertions in Rust
 

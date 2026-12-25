@@ -3,11 +3,15 @@ use major_metal_core::*;
 use major_metal_runtime::*;
 use serde_json::{Value, json};
 use std::time::Instant;
+/// Neutrino-2 has no engine that can produce an independent dump.
+pub const NO_REFERENCE: &str = "check has no reference engine for Neutrino-2.";
+
 pub fn check(app: &App, file: std::fs::File, max_kl: f64) -> Result<()> {
     let mut kv = app.resident_cache(false)?;
     let (reference, name) = match app.weights.manifest.weight_family {
         WeightFamily::Trellis => (ReferenceEngine::LlamaCppMach, "llama_cpp_mach"),
         WeightFamily::BlockQuant => (ReferenceEngine::LlamaCpp, "llama_cpp"),
+        WeightFamily::Fv51 => return Err(NO_REFERENCE.into()),
     };
     let r = check_dump(&app.weights, &mut kv, file, reference, max_kl)?;
     let report = json!({"id":r.id.to_string(),"reference_engine":name,

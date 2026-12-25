@@ -8,6 +8,34 @@ pub const GGUF_TENSORS_MAX: u32 = 8192;
 pub const GGUF_KV_PAIRS_MAX: u32 = 4096;
 /// Maximum single GGUF metadata string length.
 pub const GGUF_STRING_BYTES_MAX: u64 = 1_048_576;
+/// Maximum JSON header length in an `FV51MAC1` container.
+pub const FV51_HEADER_BYTES_MAX: u64 = 1_048_576;
+/// Maximum tensor entries in an `FV51MAC1` container.
+pub const FV51_ENTRIES_MAX: u32 = 2048;
+/// Maximum tensor name length in an `FV51MAC1` container.
+pub const FV51_NAME_BYTES_MAX: u32 = 96;
+/// Fixed start of tensor data in an `FV51MAC1` container.
+pub const FV51_DATA_OFFSET_BYTES: u64 = 4_194_304;
+/// Minimum trellis bits per four-weight step.
+pub const FV51_RATE_MIN: u32 = 4;
+/// Maximum trellis bits per four-weight step.
+pub const FV51_RATE_MAX: u32 = 8;
+/// Largest entry of `abs(Q * transpose(Q) - I)` for an FV51 mixing matrix.
+pub const FV51_ORTHOGONALITY_MAX: f64 = 1e-3;
+/// Controls copied at load because the kernels read them in another order.
+pub const FV51_CONVERTED_BYTES: u64 = 1_703_936;
+/// Output rows owned by one SIMD group of the FV51 projection kernels.
+pub const FV51_TILE_ROWS: u32 = 32;
+/// Input rows that share one decode in the tiled FV51 projection kernel.
+pub const FV51_SHARED_ROWS: u32 = 8;
+/// Rows of the 4-bit, 3-bit, trellis and plain FV51 embedding tables.
+pub const FV51_EMBED_ROWS: [u32; 4] = [16_384, 32_768, 150_848, 58];
+/// Rows of the 4-bit, 3-bit, trellis and plain FV51 output tables.
+pub const FV51_HEAD_ROWS: [u32; 4] = [32_768, 65_536, 101_696, 58];
+/// Bytes in one FV51 lookup table of 1024 four-weight entries.
+pub const FV51_LUT_BYTES: u64 = 4096;
+/// Maximum `tokenizer.json` size.
+pub const TOKENIZER_JSON_BYTES_MAX: u64 = 67_108_864;
 /// Maximum `trellis.weight_names` entries.
 pub const TRELLIS_TENSORS_MAX: u32 = 512;
 /// Valid trellis tile bit rates.

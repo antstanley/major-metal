@@ -17,7 +17,7 @@ pub struct Cli {
 }
 #[derive(Subcommand)]
 pub enum CliSubcommand {
-    /// Choose a GGUF for this Mac and create a server config.
+    /// Choose a model for this Mac and create a server config.
     Init {
         /// Write settings here instead of ~/.config/major-metal/config.toml.
         #[arg(long, value_name = "FILE")]
@@ -79,8 +79,9 @@ pub enum CliSubcommand {
         system: Option<String>,
         #[arg(long)]
         hide_thinking: bool,
-        #[arg(long, default_value = "high")]
-        effort: Effort,
+        /// Reasoning effort. The default is medium for Neutrino-2 and high for other models.
+        #[arg(long)]
+        effort: Option<Effort>,
     },
     /// Measure cold load, prefill and decode with one or more lanes.
     Bench {

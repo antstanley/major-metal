@@ -5,7 +5,8 @@ mod parity;
 mod sampler;
 mod schedule;
 pub use major_metal_format::{
-    Directory, Error as FormatError, Gguf, Tensor, parse_gguf, parse_named,
+    Directory, Error as FormatError, Fv51, Gguf, Tensor, is_fv51, is_fv51_server, parse_fv51,
+    parse_gguf, parse_named,
 };
 pub use parity::*;
 pub use sampler::*;
@@ -60,6 +61,7 @@ pub use compute::*;
 mod cards;
 mod emeans;
 mod engine;
+mod fv51_ops;
 mod prefill;
 mod sparse;
 pub use sparse::*;

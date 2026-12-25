@@ -6,6 +6,8 @@ use std::collections::HashMap;
 pub enum WeightFamily {
     Trellis,
     BlockQuant,
+    /// Neutrino-2 scalar and trellis codes in an `FV51MAC1` container.
+    Fv51,
 }
 /// GGML type tags supported for ordinary weights and controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

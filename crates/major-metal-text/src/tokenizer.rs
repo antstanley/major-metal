@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{ChatProfile, Error, Result};
 use major_metal_core::{TokenizerData, TokenizerVocab, limits::*};
 use regex_automata::{Anchored, Input, meta::Regex};
 use std::cmp::Reverse;
@@ -10,8 +10,21 @@ const UPPER: &str = r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]";
 const LOWER: &str = r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]";
 const REST_MAIN: &str = r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+";
 const TRAILING_WS: &str = r"\s+";
+/// Whitespace before a word leaves its last scalar to that word.
+const LOOKAHEAD_WS: &str = r"\s+(?!\S)";
 const PIECE_BYTES_MAX: usize = 2 * BPE_MERGE_STEPS_MAX as usize;
 const CONTROL_TOKEN_LEN_MIN: usize = 4;
+
+fn main_pattern() -> String {
+    format!(
+        "{PREFIX}{UPPER}*{LOWER}+{CONTRACTION}|\
+         {PREFIX}{UPPER}+{LOWER}*{CONTRACTION}|{REST_MAIN}"
+    )
+}
+/// The complete expression as `tokenizer.json` declares it.
+pub(crate) fn published_pattern() -> String {
+    format!("{}|{LOOKAHEAD_WS}|{TRAILING_WS}", main_pattern())
+}
 
 /// GPT-4o byte remapping keeps whitespace out of the serialized merge pairs.
 fn byte_table() -> HashMap<char, u8> {
@@ -121,7 +134,7 @@ impl Utf8Stream {
 type Pairs = HashMap<(u32, u32), (u32, u32)>;
 type Candidates = BinaryHeap<Reverse<(u32, usize, usize, u32)>>;
 
-fn is_control_literal(s: &str) -> bool {
+pub(crate) fn is_control_literal(s: &str) -> bool {
     s.len() >= CONTROL_TOKEN_LEN_MIN && s.starts_with("<|") && s.ends_with("|>")
 }
 
@@ -183,11 +196,22 @@ pub struct Tokenizer {
     pairs: Pairs,
     controls: HashMap<String, u32>,
     control_ids: Vec<u32>,
+    /// Pieces that encode to one token before any merge. Empty for GGUF vocabularies.
+    whole: HashMap<Vec<u8>, u32>,
     pattern: Regex,
+    pub(crate) profile: ChatProfile,
 }
 impl Tokenizer {
     /// Reject duplicate tokens, invalid control IDs, and merges referencing control tokens.
     pub fn from_gguf(data: &TokenizerData<'_>) -> Result<Self> {
+        Self::build(data, ChatProfile::Inkling, false)
+    }
+    /// `whole_pieces` lets a complete piece match a token that merges cannot produce.
+    pub(crate) fn build(
+        data: &TokenizerData<'_>,
+        profile: ChatProfile,
+        whole_pieces: bool,
+    ) -> Result<Self> {
         let v = &data.vocab;
         if v.vocab_size as usize != data.tokens.len()
             || v.vocab_size > VOCAB
@@ -209,12 +233,16 @@ impl Tokenizer {
         }
         let parsed = parse_vocab(&data.tokens)?;
         let pairs = merge_ranks(&data.merges, &parsed.merge_ids)?;
-        let main_pattern = format!(
-            "{PREFIX}{UPPER}*{LOWER}+{CONTRACTION}|\
-             {PREFIX}{UPPER}+{LOWER}*{CONTRACTION}|{REST_MAIN}"
-        );
         let pattern =
-            Regex::new_many(&[main_pattern.as_str(), TRAILING_WS]).map_err(|_| Error::Unicode)?;
+            Regex::new_many(&[main_pattern().as_str(), TRAILING_WS]).map_err(|_| Error::Unicode)?;
+        let whole = if whole_pieces {
+            let ordinary = parsed.merge_ids.values().copied();
+            ordinary
+                .map(|id| (parsed.pieces[id as usize].clone(), id))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         assert_eq!(parsed.control_ids.len(), parsed.controls.len());
         assert_eq!(pairs.len(), data.merges.len());
         Ok(Self {
@@ -224,7 +252,9 @@ impl Tokenizer {
             pairs,
             controls: parsed.controls,
             control_ids: parsed.control_ids,
+            whole,
             pattern,
+            profile,
         })
     }
 
@@ -274,6 +304,14 @@ impl Tokenizer {
                 break;
             }
             let (piece, next_pos) = self.next_piece(text, pos)?;
+            pos = next_pos;
+            if let Some(id) = self.whole.get(piece.as_bytes()) {
+                if result.len() >= max_tokens {
+                    return Err(Error::Limit);
+                }
+                result.push(*id);
+                continue;
+            }
             self.merge(
                 piece.as_bytes(),
                 &mut result,
@@ -281,7 +319,6 @@ impl Tokenizer {
                 &mut heap,
                 max_tokens,
             )?;
-            pos = next_pos;
         }
         if pos != text.len() {
             return Err(Error::Unicode);
@@ -430,8 +467,17 @@ fn merge_ranks(merges: &[&str], ids: &HashMap<&str, u32>) -> Result<Pairs> {
     Ok(pairs)
 }
 
+/// Serialized names of the 256 byte tokens, in byte order.
+#[cfg(test)]
+pub(crate) fn byte_names() -> Vec<String> {
+    let mut bytes: Vec<_> = byte_table().into_iter().collect();
+    bytes.sort_by_key(|(_, b)| *b);
+    bytes.iter().map(|(c, _)| c.to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::byte_names as base_tokens;
     use super::*;
     use major_metal_core::{IdSource, TokenizerId};
     use std::sync::LazyLock;
@@ -443,11 +489,6 @@ mod tests {
         fn entropy(&self) -> u64 {
             2
         }
-    }
-    fn base_tokens() -> Vec<String> {
-        let mut bytes: Vec<_> = byte_table().into_iter().collect();
-        bytes.sort_by_key(|(_, b)| *b);
-        bytes.iter().map(|(c, _)| c.to_string()).collect()
     }
     fn sample(merges: &[&str]) -> Result<Tokenizer> {
         let mut strings = base_tokens();

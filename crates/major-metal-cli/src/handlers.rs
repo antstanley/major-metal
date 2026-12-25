@@ -5,7 +5,7 @@ use crate::{
 };
 use major_metal_core::{limits::*, *};
 use major_metal_runtime::{ActiveSet, SamplingParams};
-use major_metal_text::{Effort, Tokenizer, Tool};
+use major_metal_text::{Tokenizer, Tool};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,7 +279,7 @@ fn tokenize_input(
         }
         let level = match v.get("effort") {
             Some(x) => nonempty(x)?.parse().map_err(|_| Failure::Bad)?,
-            None => Effort::default(),
+            None => tok.default_effort(),
         };
         let turn = ChatTurn {
             role: Role::User,
@@ -304,7 +304,7 @@ fn tokenize_input(
         .content
         .clone();
     let tokens = tok
-        .chat_bounded(&turns, Effort::default(), tools, max_ctx)
+        .chat_bounded(&turns, tok.default_effort(), tools, max_ctx)
         .map_err(|_| Failure::Bad)?;
     Ok((tokens, query))
 }

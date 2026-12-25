@@ -1,6 +1,6 @@
 # major-metal — Engine Design Overview
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** antstanley · **Scope:** crates/*
 
 **Read first:** This spec set layers on top of [`.specs/architecture-principles.md`](../../architecture-principles.md) and [`.specs/development-guidelines.md`](../../development-guidelines.md). Global layering, `#![forbid(unsafe_code)]` boundaries, Tiger Style rules, and clean-room licensing are defined there and not restated here.
 
@@ -10,7 +10,7 @@ This page is the entry point for the Apple Silicon inference engine specificatio
 
 ## Problem
 
-The target is local text inference and retrieval on Apple Silicon with a shared memory pool. Weight storage competes with the KV cache, scratch space, corpus pages and macOS. The specifications cover Syzygy Research Majorana-1 (`1.716 bpw`), Majorana-1S (`1.500 bpw`) and Thinking Machines Inkling 2 Mini (`inkling2_loop`, `Q4_K_M`).
+The target is local text inference and retrieval on Apple Silicon with a shared memory pool. Weight storage competes with the KV cache, scratch space, corpus pages and macOS. The specifications cover Syzygy Research Majorana-1 (`1.716 bpw`), Majorana-1S (`1.500 bpw`), Thinking Machines Inkling 2 Mini (`inkling2_loop`, `Q4_K_M`) and Fermion Research Neutrino-2 (`fermion_v51_mac_v1`, `1.486 bpw`, text only).
 
 The design problem is to support different weight formats across `M1` through `M5+` hosts while isolating device-specific operations and keeping memory limits explicit. Reference systems include `Eriskii/erisinky`, `antstanley/inky-lambda` and `SyzygyResearch/llama.cpp-mach`. Their performance and compatibility require separate verification on each target.
 
@@ -69,6 +69,7 @@ Architecture policy + development rules + shared schema
 | Repo-wide architecture & coding policy | Adopted | [Architecture](../../architecture-principles.md) and [development](../../development-guidelines.md) |
 | Domain model, GGUF/trellis loader, tokenizer, memory budget | Implemented, Majorana-1S fixture checked | [`01-domain-model.md`](01-domain-model.md), [`02-gguf-and-tokenizer.md`](02-gguf-and-tokenizer.md) |
 | Metal 3 / Metal 4 runtime, trellis & Q4_K kernels, sampler, parity harness | Implemented, M2 tested. Larger models and M5 execution pending | [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md) |
+| Neutrino-2 (`fv51`) loader, kernels, tokenizer and chat profile | Implemented, M2 tested with the published file | [`02-gguf-and-tokenizer.md`](02-gguf-and-tokenizer.md), [`03-metal-trellis-runtime.md`](03-metal-trellis-runtime.md) |
 | `WHT-KV4`, Lossless #3 sparse, 4L/IVF, `IKV1` cartridges, `Router v2` Macro-RAG | Implemented, local cartridge round trips tested. Independent writer validation pending | [`04-kv-sparse-and-ikv.md`](04-kv-sparse-and-ikv.md), [`05-macro-rag-and-router.md`](05-macro-rag-and-router.md) |
 | CLI subcommands, OpenAI HTTP/SSE server, macOS memory-pressure guard | Implemented, M2 loopback and pressure tests | [`06-cli-and-http-server.md`](06-cli-and-http-server.md) |
 
@@ -78,8 +79,10 @@ Architecture policy + development rules + shared schema
 
 **Assumptions**
 
-- The `4.67 GiB` and `5.32 GiB` trellis models and the `16.28 GiB` block-quantized model are planning inputs. Host fit includes additional allocations and requires device validation.
+- The `4.67 GiB` and `5.32 GiB` trellis models, the `4.51 GiB` `fv51` model and the `16.28 GiB` block-quantized model are planning inputs. Host fit includes additional allocations and requires device validation.
 - `SyzygyResearch/Majorana-1-GGUF` (`main` and `1.5bpw` branches) and `thinkingmachines/Inkling-2-Mini` GGUF distributions remain stable in tensor naming and `trellis.*` metadata keys.
+
+- Neutrino-2 weights are under the Fermion Community License 1.1, which is separate from the licence of this repository.
 
 **Decisions**
 
@@ -89,4 +92,5 @@ Architecture policy + development rules + shared schema
 **Open questions**
 
 - *Hardware validation.* Which model, cache and context combinations fit the entry-level target in measured runs?
+- *Neutrino-2 variants.* Should a later change cover the speculative draft head (`Neutrino-2-Draft`)? The NVIDIA file (`neutrino-2-server.weights`) is out of scope.
 - *DSpark speculative decoding.* `Majorana-1` supports Inkling 2 Mini's official DSpark drafter (`mtp.safetensors`) in `llama.cpp-mach`; should DSpark speculative decoding become a change spec after the base runtime lands?

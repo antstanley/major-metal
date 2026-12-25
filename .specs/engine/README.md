@@ -12,7 +12,7 @@ Read the repo-wide global specifications first:
 |---|---|
 | [`specs/00-overview.md`](specs/00-overview.md) | Engine overview, problem statement, system shape, and scope summary |
 | [`specs/01-domain-model.md`](specs/01-domain-model.md) | Domain entities, ID scheme, relationships and session lifecycle |
-| [`specs/02-gguf-and-tokenizer.md`](specs/02-gguf-and-tokenizer.md) | GGUF v3 / trellis loader, `MemoryBudget` planner, BPE tokenizer and Inkling chat/tool codec |
+| [`specs/02-gguf-and-tokenizer.md`](specs/02-gguf-and-tokenizer.md) | GGUF v3 / trellis and `FV51MAC1` loaders, `MemoryBudget` planner, BPE tokenizer and Inkling and Neutrino-2 chat/tool codec |
 | [`specs/03-metal-trellis-runtime.md`](specs/03-metal-trellis-runtime.md) | Metal 3 / Metal 4 adapter, trellis and `Q4_K` kernels, `inkling2_loop` scheduler, sampler and parity harness |
 | [`specs/04-kv-sparse-and-ikv.md`](specs/04-kv-sparse-and-ikv.md) | `WHT-KV4`, sparse attention and `IKV1` cartridge mounts |
 | [`specs/05-macro-rag-and-router.md`](specs/05-macro-rag-and-router.md) | `Router v2` routing and paged retrieval |

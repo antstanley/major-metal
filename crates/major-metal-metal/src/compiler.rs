@@ -22,7 +22,8 @@ const SOURCE: &str = concat!(
     include_str!("../../../shaders/quant_q4k.metal"),
     include_str!("../../../shaders/fwht.metal"),
     include_str!("../../../shaders/trellis_decode.metal"),
-    include_str!("../../../shaders/trellis_prefill.metal")
+    include_str!("../../../shaders/trellis_prefill.metal"),
+    include_str!("../../../shaders/fv51.metal")
 );
 const KERNELS: &[&str] = &[
     "k_trellis_rot_in",
@@ -72,6 +73,12 @@ const KERNELS: &[&str] = &[
     "k_sparse_top",
     "k_sparse_background",
     "k_attn_sparse",
+    "k_fv51_rot",
+    "k_fv51_mm_b1",
+    "k_fv51_mm_tiled",
+    "k_fv51_moe",
+    "k_fv51_embed",
+    "k_fv51_gather",
 ];
 
 fn compile(device: &ProtocolDevice, accelerate: bool) -> Result<Pipelines> {

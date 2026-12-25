@@ -85,6 +85,7 @@ pub fn check_dump(
             (model.manifest.weight_family, engine),
             (WeightFamily::Trellis, ReferenceEngine::LlamaCpp)
                 | (WeightFamily::BlockQuant, ReferenceEngine::LlamaCppMach)
+                | (WeightFamily::Fv51, _)
         )
     {
         return Err(Error::Reference);

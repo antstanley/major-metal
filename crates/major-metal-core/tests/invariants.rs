@@ -61,7 +61,11 @@ fn tiers_and_rounding() {
             (limit * GIB, low),
             (limit * GIB + 1, high),
         ] {
-            for (family, factor) in [(WeightFamily::Trellis, 1), (WeightFamily::BlockQuant, 2)] {
+            for (family, factor) in [
+                (WeightFamily::Trellis, 1),
+                (WeightFamily::BlockQuant, 2),
+                (WeightFamily::Fv51, 1),
+            ] {
                 let b = MemoryBudget::admit(
                     &device(cap),
                     Bytes(1),

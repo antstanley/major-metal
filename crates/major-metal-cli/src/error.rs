@@ -35,6 +35,11 @@ impl CliError {
                 )
             }
             Self::Runtime(Error::Budget(reason)) => ("memory_budget", reason.to_string()),
+            Self::Runtime(Error::Format(FormatError::Unsupported)) => (
+                "invalid_format",
+                "This is the Neutrino-2 server file. Download neutrino-2-mac.weights instead."
+                    .into(),
+            ),
             Self::Runtime(Error::Format(reason)) => ("invalid_format", reason.to_string()),
             Self::Runtime(Error::Backend(BackendError::Mapping)) => (
                 "mapping_failed",

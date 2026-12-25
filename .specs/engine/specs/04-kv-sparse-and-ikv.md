@@ -1,6 +1,6 @@
 # 04 — KV Compression, Sparse Attention, and IKV1 Cartridges
 
-**Status:** Draft · **Date:** 2026-12-14 · **Owner:** antstanley · **Scope:** crates/*
+**Status:** Draft · **Date:** 2026-12-25 · **Owner:** antstanley · **Scope:** crates/*
 
 **Implementation:** The runtime and format crates implement the local IKV1 profile. Independent writer verification remains open. The [scope summary](00-overview.md#scope-summary) tracks implementation status.
 
@@ -68,14 +68,17 @@ are little-endian. Runtime IDs never go on disk.
 | 48 | FNV-1a-64 over the entire file with bytes 48 through 55 treated as zero |
 | 56 | Four u64 offsets for global rows, SWA rows, convolution history and token IDs |
 | 88 | UTF-8 label followed by zero bytes through offset 343 |
-| 344 | Layout tag `MMKV0001`, then 32 raw BLAKE3 bytes for the full source GGUF |
+| 344 | Layout tag `MMKV0001`, then the 32 raw bytes of the source fingerprint |
 | 384 | Zero padding up to the first section |
 
 Each section starts at the next 4096-byte boundary. The token array ends at EOF.
 Global and SWA rows are chronological, then slot, K before V, then head.
 The convolution section stores the last three unnormalized inputs, oldest first,
 each with 48 executions of 6656 little-endian f32 values. Missing rows are zero.
-Token IDs are u32. The provenance digest includes vocabulary, merges and weights.
+Token IDs are u32.
+
+The source fingerprint covers vocabulary, merges and weights. For a GGUF, it is the BLAKE3 digest of the full file. For `fv51`, it is the BLAKE3 digest of 83 bytes: the 18 ASCII bytes `major-metal/fv51/1` followed by one zero byte, the 32 raw BLAKE3 bytes of the weights file and the 32 raw BLAKE3 bytes of `tokenizer.json`. A cartridge therefore cannot be mounted with another vocabulary.
+
 The parser keeps this evidence separate from the public header projection. A different
 digest requires independently established compatibility. No cross-model pairs ship enabled.
 

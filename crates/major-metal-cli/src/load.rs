@@ -1,4 +1,4 @@
-use crate::{Result, cli::Model};
+use crate::{Result, cli::Model, source::Source};
 use major_metal_core::{limits::*, ports::*, *};
 use major_metal_metal::{MemoryProbe, Metal, open_mmap};
 use major_metal_runtime::{self as rt, *};
@@ -49,25 +49,20 @@ impl App {
             .transpose()
             .map_err(rt::Error::from)?;
         let mut cfg = reservations(args, lanes, sparse, &device, &prefix, serve)?;
-        MemoryBudget::admit(
-            &device,
-            file.len_bytes(),
-            WeightFamily::Trellis,
-            &cfg,
-            &SystemIds,
-        )?;
-        let model = parse_named(
-            file.as_slice(),
-            args.model.to_str().ok_or("invalid model path")?,
-        )?;
+        let family = Source::family(file.as_slice())?;
+        cfg.params_bytes.0 += device.rounded(converted_bytes(family))?.0;
+        MemoryBudget::admit(&device, file.len_bytes(), family, &cfg, &SystemIds)?;
+        let model = Source::parse(file.as_slice(), &args.model)?;
+        // Validate the vocabulary before the pool builds an index from this model.
+        let tokenizer = model.tokenizer()?;
         if let Some(setup) = pool {
-            setup.prepare(&device, &model.manifest, file.as_slice())?;
+            let fingerprint = || model.fingerprint(file.as_slice());
+            setup.prepare(&device, model.manifest(), fingerprint)?;
             setup.reserve(&mut cfg, &device, args, lanes)?;
         }
-        let budget = MemoryBudget::plan(&device, &model.manifest, &cfg)?;
-        let tokenizer = Tokenizer::from_gguf(&model.tokenizer)?;
+        let budget = MemoryBudget::plan(&device, model.manifest(), &cfg)?;
         let gpu = Arc::new(Metal::new(budget.effective_wired_cap_bytes).map_err(rt::Error::from)?);
-        let weights = Weights::bind(gpu.clone(), file.clone(), model)?;
+        let weights = model.bind(gpu.clone(), file.clone())?;
         let mount = prefix
             .map(|p| SharedPrefixMount::open(&weights, p, lanes, config))
             .transpose()?;
@@ -153,6 +148,14 @@ impl App {
     pub fn stops(&self) -> [u32; 2] {
         let vocab = &self.tokenizer.vocab;
         [vocab.eos_token_id, vocab.eot_token_id]
+    }
+}
+
+/// Shared memory that a family needs beside its mapped file.
+pub(crate) fn converted_bytes(family: WeightFamily) -> Bytes {
+    match family {
+        WeightFamily::Trellis | WeightFamily::BlockQuant => Bytes(0),
+        WeightFamily::Fv51 => Bytes(FV51_CONVERTED_BYTES),
     }
 }
 

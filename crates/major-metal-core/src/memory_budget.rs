@@ -149,7 +149,7 @@ impl MemoryBudget {
             512
         };
         let chunk = match family {
-            WeightFamily::Trellis => base,
+            WeightFamily::Trellis | WeightFamily::Fv51 => base,
             WeightFamily::BlockQuant => 2 * base,
         };
         assert!(required <= physical);

@@ -181,6 +181,78 @@ a wrapped sliding window and a shared prefix. The attention reference uses
 analytical keys and values with FP64 softmax accumulation. Use the CPU
 oracle above to check rounding across the whole model.
 
+## Neutrino-2
+
+Use these steps to check [Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2)
+by Fermion Research on your Mac. You need `neutrino-2-mac.weights` and
+`tokenizer.json` in one directory, and the Majorana-1S GGUF for comparison.
+The Fermion Community License covers the Neutrino-2 files.
+
+```sh
+export MAJOR_METAL_NEUTRINO2="$PWD/models/Neutrino-2/neutrino-2-mac.weights"
+export MAJOR_METAL_MODEL="$MODEL"
+cargo test --release -p major-metal-cli --test neutrino -- --ignored --test-threads=1 --nocapture
+```
+
+All four tests passed on an 8 GB M2 with Metal 3 and WHT-KV4:
+
+| Test | Result |
+| --- | --- |
+| Six short factual questions, greedy | All six answers correct |
+| Mean negative log-likelihood of a 953-token passage | Neutrino-2 2.489 nats, Majorana-1S 2.613 nats |
+| 48-token prefill in 16-row tiles against scalar execution, then 16 decode steps | Largest logit difference 0 |
+| Vocabulary and merges against the Majorana-1S GGUF | Equal |
+
+The passage is a public domain text by Charles Darwin. Lower values are better.
+One passage shows that the weights decode correctly. It does not rank the models.
+
+Speed on the same Mac, from one `bench` run for each model with
+`-c 2048 --kv4 -n 32` and a 481-token prompt:
+
+| Measurement | Neutrino-2 | Majorana-1S |
+| --- | ---: | ---: |
+| Decode (tokens/s) | 8.82 | 9.02 |
+| Prefill (tokens/s) | 10.35 | 12.21 |
+| Load (ms) | 402 | 473 |
+
+The GPU vectors compare every Neutrino-2 kernel with an FP64 calculation.
+They cover each code width, each trellis rate, each embedding and output table,
+and full and partial batches.
+
+### Trellis scale
+
+The file does not state the scale of its trellis codes. The engine divides each
+table value by 36. That value reproduces the embedding rows of the base model
+exactly (fitted gain 1.0000), but no direct check exists for the experts and
+the output rows. To test them, we scored the same passage with other divisors:
+
+| Divisor | Experts changed (nats) | Output rows changed (nats) |
+| ---: | ---: | ---: |
+| 35 | 2.4955 | 2.4902 |
+| 36 | 2.4892 | 2.4892 |
+| 37 | 2.4845 | 2.4889 |
+| 38 | 2.5111 | 2.4893 |
+
+We then applied the same relative change to the experts of Majorana-1S, whose
+scale is known to be correct:
+
+| Model and text | At 36 (nats) | As if 37 (nats) |
+| --- | ---: | ---: |
+| Majorana-1S, Darwin passage | 2.6126 | 2.6319 |
+| Majorana-1S, project documentation | 1.5940 | 1.5802 |
+| Neutrino-2, project documentation | 1.5933 | 1.5814 |
+
+A correct model can also score better with a slightly wrong scale. This test
+therefore cannot separate 36 from 37. It shows only that an error of this size
+changes the likelihood by about 0.02 nats or less.
+
+These checks are still outstanding for Neutrino-2:
+
+- **Reference logits.** No independent engine supplies them, so `check` rejects
+  this model. They would also settle the trellis scale.
+- **Long contexts.** The longest tested input has 953 tokens.
+- **Other hardware.** Only an 8 GB M2 has run the model.
+
 ## Observed results and remaining checks
 
 On an 8 GB M2 with the default wired limit, the three prefixes of

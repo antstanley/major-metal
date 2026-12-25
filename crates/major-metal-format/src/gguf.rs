@@ -120,7 +120,7 @@ fn directory(c: &mut Cursor<'_>, count: u64, alignment: u64) -> Result<Directory
     Ok(tensors)
 }
 
-fn quant(name: &str, t: &Tensor) -> Result<QuantTensorDesc> {
+pub(crate) fn quant(name: &str, t: &Tensor) -> Result<QuantTensorDesc> {
     use QuantFormat::*;
     let ggml_type = match t.tag {
         0 => F32,
@@ -274,7 +274,7 @@ fn control(dir: &Directory, name: &str, dims: &[u64], projection: bool) -> Resul
     assert!(projection || t.length == 4 * dims.iter().product::<u64>());
     Ok(())
 }
-fn validate_controls(dir: &Directory) -> Result<()> {
+pub(crate) fn validate_controls(dir: &Directory) -> Result<()> {
     for name in ["output_res_query", "token_embd_norm", "output_norm"] {
         control(dir, &format!("{name}.weight"), &[2304], false)?;
     }
